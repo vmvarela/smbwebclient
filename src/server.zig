@@ -9,7 +9,8 @@ const web = @import("web_assets.zig");
 
 const max_connection_threads: u32 = 16;
 const idle_timeout_ms: i32 = 5 * 60 * 1000;
-const max_body_bytes: usize = 8 * 1024;
+const max_json_body_bytes: usize = 32 * 1024;
+const max_upload_bytes: u64 = 536870912; // 512 MiB
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
 const max_sessions: usize = 64;
 const download_chunk_bytes: usize = 1024 * 1024;
@@ -157,6 +158,8 @@ const SessionStore = struct {
 };
 
 var sessions: SessionStore = .{};
+// Single mutex serializing delete/restore/purge handlers (frozen pass 2).
+var trash_mu: std.Io.Mutex = .init;
 
 fn zeroize(s: []u8) void {
     for (s) |*b| {
@@ -254,6 +257,13 @@ fn route(
         if (std.mem.eql(u8, path, "/api/list")) return handleList(req, io, alloc, query);
         if (std.mem.eql(u8, path, "/api/download")) return handleDownload(req, io, alloc, query);
         if (std.mem.eql(u8, path, "/api/logout")) return handleLogout(req, io, alloc);
+        if (std.mem.eql(u8, path, "/api/upload")) return handleUpload(req, io, alloc, query);
+        if (std.mem.eql(u8, path, "/api/mkdir")) return handleMkdir(req, io, alloc);
+        if (std.mem.eql(u8, path, "/api/rename")) return handleRename(req, io, alloc);
+        if (std.mem.eql(u8, path, "/api/delete")) return handleDelete(req, io, alloc);
+        if (std.mem.eql(u8, path, "/api/trash")) return handleTrashList(req, io, alloc, query);
+        if (std.mem.eql(u8, path, "/api/trash/restore")) return handleTrashRestore(req, io, alloc);
+        if (std.mem.eql(u8, path, "/api/trash/purge")) return handleTrashPurge(req, io, alloc);
         return respondError(req, alloc, .not_found, "not found");
     }
 
@@ -296,6 +306,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.LogonFailed => return respondError(req, alloc, .unauthorized, "unauthorized"),
         error.AccessDenied => return respondError(req, alloc, .forbidden, "forbidden"),
         error.NotFound => return respondError(req, alloc, .not_found, "not found"),
+        error.Conflict => return respondError(req, alloc, .conflict, "conflict"),
         error.OutOfMemory, error.Unavailable => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }
@@ -387,11 +398,11 @@ const BodyRead = union(enum) {
 
 fn readBodyChecked(req: *std.http.Server.Request, alloc: std.mem.Allocator) BodyRead {
     if (req.head.content_length) |len| {
-        if (len > max_body_bytes) return .too_large;
+        if (len > max_json_body_bytes) return .too_large;
     }
     var tmp: [4096]u8 = undefined;
     const reader = req.readerExpectContinue(&tmp) catch return .bad;
-    const body = reader.allocRemaining(alloc, .limited(max_body_bytes)) catch |err| switch (err) {
+    const body = reader.allocRemaining(alloc, .limited(max_json_body_bytes)) catch |err| switch (err) {
         error.StreamTooLong => return .too_large,
         error.OutOfMemory => return .oom,
         else => return .bad,
@@ -537,6 +548,298 @@ fn handleLogout(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     if (!sessions.remove(io, token, nowMs(io))) return respondError(req, alloc, .unauthorized, "unauthorized");
     const OkResp = struct { ok: bool };
     return respondJson(req, alloc, .ok, OkResp{ .ok = true });
+}
+
+const AuthResult = union(enum) {
+    ok: Creds,
+    unauthorized: void,
+    server_error: void,
+};
+
+fn authRequest(req: *const std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) AuthResult {
+    var token: [32]u8 = undefined;
+    if (!bearerToken(req, &token)) return .unauthorized;
+    const creds_opt = sessions.copy(io, token, alloc, nowMs(io)) catch return .server_error;
+    const creds = creds_opt orelse return .unauthorized;
+    return .{ .ok = creds };
+}
+
+fn formatIsoUtc(alloc: std.mem.Allocator, epoch_secs: i64) ![]u8 {
+    const secs: u64 = if (epoch_secs > 0) @intCast(epoch_secs) else 0;
+    const es: std.time.epoch.EpochSeconds = .{ .secs = secs };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.allocPrint(alloc, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,
+        md.month.numeric(),
+        @as(u32, md.day_index) + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    });
+}
+
+fn deletedByField(alloc: std.mem.Allocator, creds: *const Creds) ![]u8 {
+    if (creds.domain.len == 0) return smb.sanitizeUtf8(alloc, creds.user) catch error.OutOfMemory;
+    const raw = try std.fmt.allocPrint(alloc, "{s}\\{s}", .{ creds.domain, creds.user });
+    return smb.sanitizeUtf8(alloc, raw) catch error.OutOfMemory;
+}
+
+fn drainBody(req: *std.http.Server.Request) void {
+    var tmp: [16 * 1024]u8 = undefined;
+    const reader = req.readerExpectContinue(&tmp) catch return;
+    _ = reader.discardRemaining() catch {};
+}
+
+fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
+    if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
+    const creds = switch (authRequest(req, io, alloc)) {
+        .ok => |c| c,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    defer if (creds.password.len > 0) zeroize(creds.password);
+
+    // Content-Length required and capped before opening SMB.
+    const cl = req.head.content_length orelse
+        return respondError(req, alloc, .bad_request, "content-length required");
+    if (req.head.transfer_encoding != .none)
+        return respondError(req, alloc, .bad_request, "bad request");
+    if (cl > max_upload_bytes)
+        return respondError(req, alloc, .payload_too_large, "payload too large");
+
+    const share = (queryParam(alloc, query, "share") catch return respondError(req, alloc, .bad_request, "bad request")) orelse
+        return respondError(req, alloc, .bad_request, "bad request");
+    const path = (queryParam(alloc, query, "path") catch return respondError(req, alloc, .bad_request, "bad request")) orelse "";
+    const name = (queryParam(alloc, query, "name") catch return respondError(req, alloc, .bad_request, "bad request")) orelse
+        return respondError(req, alloc, .bad_request, "bad request");
+
+    var rand: [8]u8 = undefined;
+    io.randomSecure(&rand) catch return respondError(req, alloc, .bad_gateway, "request failed");
+    const suffix = std.fmt.bytesToHex(rand, .lower);
+    const temp_name = std.fmt.allocPrint(alloc, ".smbwebclient-tmp-{s}", .{suffix[0..]}) catch
+        return respondError(req, alloc, .bad_gateway, "request failed");
+
+    var upload = smb.openUpload(alloc, toSmb(&creds), share, path, name, temp_name) catch |err| {
+        if (err == error.Conflict) {
+            drainBody(req);
+            return respondError(req, alloc, .conflict, "conflict");
+        }
+        return respondSmbError(req, alloc, err);
+    };
+    defer upload.abort();
+
+    const chunk = alloc.alloc(u8, upload.chunkSize()) catch {
+        upload.abort();
+        return respondError(req, alloc, .bad_gateway, "request failed");
+    };
+    var scratch: [16 * 1024]u8 = undefined;
+    const reader = req.readerExpectContinue(&scratch) catch {
+        upload.abort();
+        return respondError(req, alloc, .bad_request, "bad request");
+    };
+
+    var total: u64 = 0;
+    var early_eof = false;
+    while (total < cl) {
+        const remaining = cl - total;
+        const want: usize = if (remaining < chunk.len) @intCast(remaining) else chunk.len;
+        const n = reader.readSliceShort(chunk[0..want]) catch {
+            early_eof = true;
+            break;
+        };
+        if (n == 0) {
+            early_eof = true;
+            break;
+        }
+        upload.write(chunk[0..n]) catch |err| {
+            upload.abort();
+            return respondSmbError(req, alloc, err);
+        };
+        total += @intCast(n);
+    }
+    if (early_eof) {
+        upload.abort();
+        respondError(req, alloc, .bad_request, "bad request") catch {};
+        return;
+    }
+
+    upload.finish(cl) catch |err| return respondSmbError(req, alloc, err);
+
+    const Resp = struct { ok: bool, name: []const u8, size: u64 };
+    return respondJson(req, alloc, .ok, Resp{ .ok = true, .name = name, .size = cl });
+}
+
+fn handleMkdir(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
+    if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
+    if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
+    const creds = switch (authRequest(req, io, alloc)) {
+        .ok => |c| c,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    defer if (creds.password.len > 0) zeroize(creds.password);
+    const body = switch (readBodyChecked(req, alloc)) {
+        .body => |b| b,
+        .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
+        .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
+    };
+    const Req = struct { share: []const u8, path: []const u8 };
+    var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    defer parsed.deinit();
+    smb.mkdir(alloc, toSmb(&creds), parsed.value.share, parsed.value.path) catch |err|
+        return respondSmbError(req, alloc, err);
+    const Ok = struct { ok: bool };
+    return respondJson(req, alloc, .ok, Ok{ .ok = true });
+}
+
+fn handleRename(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
+    if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
+    if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
+    const creds = switch (authRequest(req, io, alloc)) {
+        .ok => |c| c,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    defer if (creds.password.len > 0) zeroize(creds.password);
+    const body = switch (readBodyChecked(req, alloc)) {
+        .body => |b| b,
+        .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
+        .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
+    };
+    const Req = struct { share: []const u8, from: []const u8, to: []const u8 };
+    var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    defer parsed.deinit();
+    smb.rename(alloc, toSmb(&creds), parsed.value.share, parsed.value.from, parsed.value.to) catch |err|
+        return respondSmbError(req, alloc, err);
+    const Ok = struct { ok: bool };
+    return respondJson(req, alloc, .ok, Ok{ .ok = true });
+}
+
+fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
+    if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
+    if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
+    const creds = switch (authRequest(req, io, alloc)) {
+        .ok => |c| c,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    defer if (creds.password.len > 0) zeroize(creds.password);
+    const body = switch (readBodyChecked(req, alloc)) {
+        .body => |b| b,
+        .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
+        .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
+    };
+    const Req = struct { share: []const u8, path: []const u8 };
+    var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    defer parsed.deinit();
+
+    var id_bytes: [16]u8 = undefined;
+    io.randomSecure(&id_bytes) catch return respondError(req, alloc, .bad_gateway, "request failed");
+    const id = std.fmt.bytesToHex(id_bytes, .lower);
+    const deleted_at = formatIsoUtc(alloc, std.Io.Clock.real.now(io).toSeconds()) catch
+        return respondError(req, alloc, .bad_gateway, "request failed");
+    const deleted_by = deletedByField(alloc, &creds) catch
+        return respondError(req, alloc, .bad_gateway, "request failed");
+
+    var op_err: ?smb.Error = null;
+    {
+        trash_mu.lockUncancelable(io);
+        defer trash_mu.unlock(io);
+        smb.delete(alloc, toSmb(&creds), parsed.value.share, parsed.value.path, id[0..], deleted_at, deleted_by) catch |err| {
+            op_err = err;
+        };
+    }
+    if (op_err) |err| return respondSmbError(req, alloc, err);
+
+    const Resp = struct { ok: bool, id: []const u8 };
+    return respondJson(req, alloc, .ok, Resp{ .ok = true, .id = id[0..] });
+}
+
+fn handleTrashList(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
+    if (req.head.method != .GET) return respondError(req, alloc, .bad_request, "bad request");
+    const creds = switch (authRequest(req, io, alloc)) {
+        .ok => |c| c,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    defer if (creds.password.len > 0) zeroize(creds.password);
+    const share = (queryParam(alloc, query, "share") catch return respondError(req, alloc, .bad_request, "bad request")) orelse
+        return respondError(req, alloc, .bad_request, "bad request");
+    const entries = smb.trashList(alloc, toSmb(&creds), share) catch |err|
+        return respondSmbError(req, alloc, err);
+    const Resp = struct { entries: []const smb.TrashEntry };
+    return respondJson(req, alloc, .ok, Resp{ .entries = entries });
+}
+
+fn handleTrashRestore(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
+    if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
+    if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
+    const creds = switch (authRequest(req, io, alloc)) {
+        .ok => |c| c,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    defer if (creds.password.len > 0) zeroize(creds.password);
+    const body = switch (readBodyChecked(req, alloc)) {
+        .body => |b| b,
+        .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
+        .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
+    };
+    const Req = struct { share: []const u8, id: []const u8 };
+    var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    defer parsed.deinit();
+    if (!smb.validTrashId(parsed.value.id)) return respondError(req, alloc, .bad_request, "bad request");
+
+    var op_err: ?smb.Error = null;
+    {
+        trash_mu.lockUncancelable(io);
+        defer trash_mu.unlock(io);
+        smb.restore(alloc, toSmb(&creds), parsed.value.share, parsed.value.id) catch |err| {
+            op_err = err;
+        };
+    }
+    if (op_err) |err| return respondSmbError(req, alloc, err);
+    const Ok = struct { ok: bool };
+    return respondJson(req, alloc, .ok, Ok{ .ok = true });
+}
+
+fn handleTrashPurge(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
+    if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
+    if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
+    const creds = switch (authRequest(req, io, alloc)) {
+        .ok => |c| c,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    defer if (creds.password.len > 0) zeroize(creds.password);
+    const body = switch (readBodyChecked(req, alloc)) {
+        .body => |b| b,
+        .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
+        .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
+    };
+    const Req = struct { share: []const u8, id: []const u8 };
+    var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    defer parsed.deinit();
+    if (!smb.validTrashId(parsed.value.id)) return respondError(req, alloc, .bad_request, "bad request");
+
+    var op_err: ?smb.Error = null;
+    {
+        trash_mu.lockUncancelable(io);
+        defer trash_mu.unlock(io);
+        smb.purge(alloc, toSmb(&creds), parsed.value.share, parsed.value.id) catch |err| {
+            op_err = err;
+        };
+    }
+    if (op_err) |err| return respondSmbError(req, alloc, err);
+    const Ok = struct { ok: bool };
+    return respondJson(req, alloc, .ok, Ok{ .ok = true });
 }
 
 fn percentDecode(allocator: std.mem.Allocator, s: []const u8, plus_as_space: bool) ![]u8 {

@@ -42,7 +42,53 @@
       breadcrumb: 'Ruta',
       fileList: 'Lista de ficheros',
       openFolder: 'Abrir carpeta {name}',
-      downloadNamed: 'Descargar {name}'
+      downloadNamed: 'Descargar {name}',
+      conflict: 'Ya existe algo con ese nombre.',
+      upload: 'Subir',
+      uploading: 'Subiendo {name}…',
+      uploaded: '«{name}» subido.',
+      chooseFile: 'Elegir fichero',
+      fileTooLarge: 'El fichero supera el máximo de 512 MiB.',
+      newFolder: 'Nueva carpeta',
+      newFolderPrompt: 'Nombre de la carpeta nueva:',
+      rename: 'Renombrar',
+      renamePrompt: 'Nuevo nombre:',
+      renameNamed: 'Renombrar {name}',
+      delete: 'Eliminar',
+      deleteNamed: 'Eliminar {name}',
+      deleteConfirm: '¿Mover «{name}» a la papelera? Podrás restaurarlo desde la Papelera.',
+      trash: 'Papelera',
+      trashTitle: 'Papelera',
+      backToFiles: 'Volver a los ficheros',
+      trashEmpty: 'La papelera está vacía.',
+      originalPath: 'Ruta original',
+      deletedAt: 'Eliminado el',
+      deletedBy: 'Eliminado por',
+      restore: 'Restaurar',
+      restoreNamed: 'Restaurar {name}',
+      purge: 'Eliminar definitivo',
+      purgeNamed: 'Eliminar definitivamente {name}',
+      purgeConfirm: '¿Eliminar definitivamente «{name}»? Esta acción no se puede deshacer.',
+      forward: 'Adelante',
+      refresh: 'Refrescar',
+      search: 'Buscar',
+      searchPlaceholder: 'Buscar en esta carpeta',
+      commands: 'Comandos',
+      new: 'Nuevo',
+      uploadFile: 'Subir fichero',
+      open: 'Abrir',
+      sort: 'Ordenar',
+      sortName: 'Nombre',
+      sortSize: 'Tamaño',
+      sortDate: 'Fecha de modificación',
+      sortType: 'Tipo',
+      view: 'Vista',
+      viewDetails: 'Detalles',
+      viewIcons: 'Iconos grandes',
+      modified: 'Modificado',
+      oneItem: '1 elemento',
+      oneSelected: '1 elemento seleccionado',
+      noResults: 'Sin resultados para «{q}»'
     },
     en: {
       appTitle: 'SMB · File browser',
@@ -83,7 +129,53 @@
       breadcrumb: 'Path',
       fileList: 'File list',
       openFolder: 'Open folder {name}',
-      downloadNamed: 'Download {name}'
+      downloadNamed: 'Download {name}',
+      conflict: 'Something with that name already exists.',
+      upload: 'Upload',
+      uploading: 'Uploading {name}…',
+      uploaded: '"{name}" uploaded.',
+      chooseFile: 'Choose file',
+      fileTooLarge: 'The file exceeds the 512 MiB limit.',
+      newFolder: 'New folder',
+      newFolderPrompt: 'Name of the new folder:',
+      rename: 'Rename',
+      renamePrompt: 'New name:',
+      renameNamed: 'Rename {name}',
+      delete: 'Delete',
+      deleteNamed: 'Delete {name}',
+      deleteConfirm: 'Move "{name}" to the trash? You can restore it from the Trash.',
+      trash: 'Trash',
+      trashTitle: 'Trash',
+      backToFiles: 'Back to files',
+      trashEmpty: 'The trash is empty.',
+      originalPath: 'Original path',
+      deletedAt: 'Deleted at',
+      deletedBy: 'Deleted by',
+      restore: 'Restore',
+      restoreNamed: 'Restore {name}',
+      purge: 'Delete forever',
+      purgeNamed: 'Delete {name} forever',
+      purgeConfirm: 'Delete "{name}" forever? This cannot be undone.',
+      forward: 'Forward',
+      refresh: 'Refresh',
+      search: 'Search',
+      searchPlaceholder: 'Search this folder',
+      commands: 'Commands',
+      new: 'New',
+      uploadFile: 'Upload file',
+      open: 'Open',
+      sort: 'Sort',
+      sortName: 'Name',
+      sortSize: 'Size',
+      sortDate: 'Date modified',
+      sortType: 'Type',
+      view: 'View',
+      viewDetails: 'Details',
+      viewIcons: 'Large icons',
+      modified: 'Modified',
+      oneItem: '1 item',
+      oneSelected: '1 item selected',
+      noResults: 'No results for "{q}"'
     }
   };
 
@@ -128,6 +220,30 @@
   const wasmNoteEl = $('wasm-note');
   const btnBack = $('btn-back');
   const btnLogout = $('btn-logout');
+  const filesWrap = $('files-view');
+  const detailsWrap = $('details-wrap');
+  const iconsGrid = $('icons-view');
+  const detailsPane = $('details-pane');
+  const uploadInput = $('upload-input');
+  const mkdirBtn = $('btn-mkdir');
+  const newBtn = $('btn-new');
+  const trashBtn = $('btn-trash');
+  const trashView = $('trash-view');
+  const trashBody = $('trash-body');
+  const trashShareName = $('trash-share-name');
+  const closeTrashBtn = $('btn-close-trash');
+  const renameBtn = $('btn-rename');
+  const deleteCmdBtn = $('btn-delete');
+  const downloadCmdBtn = $('btn-download');
+  const restoreBtn = $('btn-restore');
+  const purgeBtn = $('btn-purge');
+  const trashCmdBtn = $('btn-trash-cmd');
+  const cmdFiles = $('cmd-files');
+  const cmdTrash = $('cmd-trash');
+  const wrapView = $('wrap-view');
+  const refreshBtn = $('btn-refresh');
+  const searchInput = $('search-input');
+  const statusCountEl = $('status-count');
 
   /* ── State ── */
   let token = '';
@@ -136,6 +252,17 @@
   let cachedEntries = [];
   let jsHistory = [];
   let busy = false;
+  // Trash is plain JS state (per share), never WASM navigation.
+  let viewMode = 'files';
+  let trashShare = '';
+  let cachedTrash = [];
+  // Explorer selection / sort / search / view (client-side only)
+  let selectedName = '';
+  let selectedTrashId = '';
+  let sortMode = 'name';
+  let sortDir = 1;
+  let viewKind = 'details';
+  let searchText = '';
 
   function setStatus(text, isError) {
     statusEl.textContent = text;
@@ -146,6 +273,30 @@
     busy = v;
     busyEl.hidden = !v;
     listWrap.setAttribute('aria-busy', v ? 'true' : 'false');
+    syncActionButtons();
+  }
+
+  function syncActionButtons() {
+    const hasShare = !!current.share;
+    newBtn.disabled = busy || !hasShare || viewMode !== 'files';
+    mkdirBtn.disabled = busy || !hasShare || viewMode !== 'files';
+    trashBtn.disabled = busy || !hasShare;
+    trashCmdBtn.disabled = busy || !hasShare;
+    const sel = viewMode === 'trash' ? getSelectedTrash() : getSelectedEntry();
+    renameBtn.disabled = busy || viewMode !== 'files' || !sel;
+    deleteCmdBtn.disabled = busy || viewMode !== 'files' || !sel;
+    downloadCmdBtn.disabled = busy || viewMode !== 'files' || !sel || !!(sel && sel.is_dir);
+    restoreBtn.disabled = busy || viewMode !== 'trash' || !sel;
+    purgeBtn.disabled = busy || viewMode !== 'trash' || !sel;
+  }
+
+  function syncViewChrome() {
+    cmdFiles.hidden = viewMode !== 'files';
+    cmdTrash.hidden = viewMode !== 'trash';
+    wrapView.hidden = viewMode !== 'files';
+    trashBtn.setAttribute('aria-pressed', String(viewMode === 'trash'));
+    trashBtn.classList.toggle('active', viewMode === 'trash');
+    trashCmdBtn.setAttribute('aria-pressed', String(viewMode === 'trash'));
   }
 
   function showWasmNotice() {
@@ -307,15 +458,32 @@
     let data = null;
     try { data = await res.json(); } catch (e) { data = null; }
     if (!res.ok) {
+      // 409 is mapped by STATUS to localized copy: never show the
+      // server's English "conflict" string for it.
       const msg =
-        data && typeof data.error === 'string' && data.error.trim()
-          ? data.error
-          : t('genericError', { status: res.status });
+        res.status === 409
+          ? t('conflict')
+          : data && typeof data.error === 'string' && data.error.trim()
+            ? data.error
+            : t('genericError', { status: res.status });
       const err = new Error(msg);
       err.status = res.status;
       throw err;
     }
     return data;
+  }
+
+  function postJson(url, body) {
+    return fetchJson(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  }
+
+  function handleApiError(err) {
+    if (err && err.status === 401) expireSession(err.message);
+    else setStatus(err && err.message ? err.message : t('genericError', { status: 0 }), true);
   }
 
   function expireSession(message, isError) {
@@ -327,8 +495,14 @@
     token = '';
     shares = [];
     cachedEntries = [];
+    cachedTrash = [];
+    trashShare = '';
+    selectedName = '';
+    selectedTrashId = '';
     current = { share: '', path: '' };
     jsHistory = [];
+    uploadInput.value = '';
+    showFilesView();
     appView.hidden = true;
     loginView.hidden = false;
     loginError.hidden = true;
@@ -336,6 +510,9 @@
     renderShares();
     renderBreadcrumb();
     renderEntries();
+    renderTrash();
+    renderDetails();
+    syncActionButtons();
     setStatus(message || t('sessionExpired'), isError !== false);
     serverInput.focus();
   }
@@ -360,8 +537,10 @@
       const li = document.createElement('li');
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'share-btn' + (share.name === current.share ? ' active' : '');
+      btn.className = 'nav-item share-btn' + (share.name === current.share ? ' active' : '');
       if (share.hidden || share.type === 'ipc') btn.classList.add('is-hidden-share');
+      btn.setAttribute('aria-label', share.name);
+      btn.appendChild(iconSpan(shareIconName(share.type), 18));
       const nameEl = document.createElement('span');
       nameEl.className = 'share-name';
       nameEl.textContent = share.name;
@@ -396,7 +575,8 @@
       const sep = document.createElement('span');
       sep.className = 'sep';
       sep.setAttribute('aria-hidden', 'true');
-      sep.textContent = '›';
+      const chev = svgIcon('chevR', 14);
+      if (chev) sep.appendChild(chev);
       breadcrumbEl.appendChild(sep);
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -422,85 +602,268 @@
     return text + ' ' + units[unit];
   }
 
+  /* ── Fluent-style line icons (inline SVG, stroke = currentColor) ──
+     Built from hardcoded path data only; no user data reaches the markup. */
+  const ICONS = {
+    folder: [['path', 'M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z']],
+    file: [['path', 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'], ['path', 'M14 3v5h5']],
+    text: [['path', 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'], ['path', 'M14 3v5h5'], ['path', 'M9 13h6'], ['path', 'M9 17h4']],
+    image: [['rect', 3, 4, 18, 16, 2], ['circle', 9, 9.5, 1.8], ['path', 'M20 16l-5-5-7 7']],
+    pdf: [['path', 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'], ['path', 'M14 3v5h5']],
+    archive: [['path', 'M3 4a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z'], ['path', 'M5 9v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9'], ['path', 'M10 13h4']],
+    video: [['rect', 2, 6, 20, 12, 2], ['path', 'M10.5 9.8l5 2.2-5 2.2z']],
+    audio: [['path', 'M9 18.5V6l10-2v11.5'], ['circle', 6.5, 18, 2.5], ['circle', 16.5, 15.5, 2.5]],
+    app: [['rect', 3, 4, 18, 16, 3], ['circle', 12, 12, 2.6], ['path', 'M12 4v2M12 18v2M4 12h2M18 12h2']],
+    drive: [['rect', 2, 7, 20, 10, 2], ['path', 'M6.5 12h.01'], ['path', 'M10.5 12h.01']],
+    printer: [['path', 'M6 9V4h12v5'], ['rect', 3, 9, 18, 7, 2], ['path', 'M6 14h12v7H6z']],
+    trash: [['path', 'M4 7h16'], ['path', 'M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3'], ['path', 'M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13'], ['path', 'M10 11v6M14 11v6']],
+    upload: [['path', 'M12 15V4'], ['path', 'M6 9l6-6 6 6'], ['path', 'M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4']],
+    download: [['path', 'M12 4v11'], ['path', 'M6 11l6 6 6-6'], ['path', 'M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4']],
+    folderPlus: [['path', 'M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'], ['path', 'M12 11v5M9.5 13.5h5']],
+    pencil: [['path', 'M17 3a2.83 2.83 0 1 1 4 4L8 20l-5 1 1-5z'], ['path', 'M15 5l4 4']],
+    restore: [['path', 'M3 12a9 9 0 1 0 2.6-6.4L3 8'], ['path', 'M3 3v5h5']],
+    sort: [['path', 'M7 4v13'], ['path', 'M4 14l3 3 3-3'], ['path', 'M17 20V7'], ['path', 'M14 10l3-3 3 3']],
+    grid: [['rect', 3, 3, 7, 7, 1.5], ['rect', 14, 3, 7, 7, 1.5], ['rect', 3, 14, 7, 7, 1.5], ['rect', 14, 14, 7, 7, 1.5]],
+    list: [['path', 'M9 6h12M9 12h12M9 18h12'], ['path', 'M4 6h.01M4 12h.01M4 18h.01']],
+    search: [['circle', 11, 11, 7], ['path', 'M20.5 20.5L16.8 16.8']],
+    refresh: [['path', 'M21 12a9 9 0 1 1-2.6-6.3'], ['path', 'M21 3v6h-6']],
+    chevR: [['path', 'M9 5l7 7-7 7']],
+    chevD: [['path', 'M5 9l7 7 7-7']],
+    arrowLeft: [['path', 'M19 12H5'], ['path', 'M11 6l-6 6 6 6']],
+    person: [['circle', 12, 8.5, 3.8], ['path', 'M4.5 20a7.5 7.5 0 0 1 15 0']]
+  };
+
+  function iconMarkup(spec) {
+    const tag = spec[0];
+    if (tag === 'path') return '<path d="' + spec[1] + '"/>';
+    if (tag === 'circle') return '<circle cx="' + spec[1] + '" cy="' + spec[2] + '" r="' + spec[3] + '"/>';
+    if (tag === 'rect') return '<rect x="' + spec[1] + '" y="' + spec[2] + '" width="' + spec[3] + '" height="' + spec[4] + '" rx="' + spec[5] + '"/>';
+    return '';
+  }
+
+  function svgIcon(name, size) {
+    const spec = ICONS[name] || ICONS.file;
+    let inner = '';
+    spec.forEach((part) => { inner += iconMarkup(part); });
+    if (name === 'pdf') {
+      inner += '<text x="12" y="16.8" text-anchor="middle" font-size="5.2" font-weight="700" fill="currentColor" stroke="none">PDF</text>';
+    }
+    const markup =
+      '<svg width="' + (size || 18) + '" height="' + (size || 18) + '" viewBox="0 0 24 24" fill="none"' +
+      ' stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"' +
+      ' aria-hidden="true" focusable="false" class="icon-svg">' + inner + '</svg>';
+    const doc = new DOMParser().parseFromString(markup, 'text/html');
+    return doc.querySelector('svg');
+  }
+
+  function fillIcons() {
+    document.querySelectorAll('[data-icon]').forEach((el) => {
+      el.textContent = '';
+      const svg = svgIcon(el.getAttribute('data-icon'), 18);
+      if (svg) el.appendChild(svg);
+    });
+  }
+
+  function extOf(name) {
+    const base = String(name).split('/').pop() || '';
+    const i = base.lastIndexOf('.');
+    return i > 0 ? base.slice(i + 1).toLowerCase() : '';
+  }
+
+  const EXT_ICONS = {
+    txt: 'text', md: 'text', log: 'text', csv: 'text', json: 'text', xml: 'text', html: 'text', htm: 'text',
+    png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', svg: 'image', bmp: 'image', ico: 'image',
+    pdf: 'pdf',
+    zip: 'archive', rar: 'archive', '7z': 'archive', tar: 'archive', gz: 'archive',
+    mp4: 'video', mkv: 'video', webm: 'video', mov: 'video', avi: 'video',
+    mp3: 'audio', wav: 'audio', flac: 'audio', ogg: 'audio', m4a: 'audio',
+    exe: 'app', msi: 'app', dmg: 'app'
+  };
+
+  function fileIconName(entry) {
+    if (entry.is_dir) return 'folder';
+    return EXT_ICONS[extOf(entry.name || entry.original_path || '')] || 'file';
+  }
+
+  function shareIconName(type) {
+    if (type === 'print') return 'printer';
+    if (type === 'disk') return 'drive';
+    return 'folder';
+  }
+
+  function iconSpan(name, size) {
+    const span = document.createElement('span');
+    span.className = 'icon';
+    span.setAttribute('aria-hidden', 'true');
+    const svg = svgIcon(name, size || 18);
+    if (svg) span.appendChild(svg);
+    return span;
+  }
+
+  /* ── Client-side sort + search filter ── */
+  function entryDateOf(entry, getDate) {
+    const v = getDate(entry);
+    return typeof v === 'string' ? v : '';
+  }
+
+  function compareByMode(a, b, getName, getDate) {
+    let r = 0;
+    if (sortMode === 'size') {
+      r = (a.size || 0) - (b.size || 0);
+    } else if (sortMode === 'date') {
+      r = entryDateOf(a, getDate).localeCompare(entryDateOf(b, getDate));
+    } else if (sortMode === 'type') {
+      const ea = a.is_dir ? '' : extOf(getName(a));
+      const eb = b.is_dir ? '' : extOf(getName(b));
+      r = ea.localeCompare(eb);
+    } else {
+      r = getName(a).localeCompare(getName(b), undefined, { sensitivity: 'base', numeric: true });
+    }
+    if (r === 0) r = getName(a).localeCompare(getName(b), undefined, { sensitivity: 'base', numeric: true });
+    r *= sortDir;
+    if (!!a.is_dir !== !!b.is_dir) return a.is_dir ? -1 : 1;
+    return r;
+  }
+
+  function fileDate(entry) {
+    if (typeof entry.modified === 'string') return entry.modified;
+    if (typeof entry.mtime === 'string') return entry.mtime;
+    return '';
+  }
+
+  function visibleEntries() {
+    const list = cachedEntries.filter(
+      (e) => !searchText || e.name.toLowerCase().includes(searchText)
+    );
+    list.sort((a, b) => compareByMode(a, b, (e) => e.name, fileDate));
+    return list;
+  }
+
+  function visibleTrash() {
+    const list = cachedTrash.filter(
+      (e) => !searchText || e.original_path.toLowerCase().includes(searchText)
+    );
+    list.sort((a, b) => compareByMode(a, b, (e) => e.original_path, (e) => e.deleted_at || ''));
+    return list;
+  }
+
+  function getSelectedEntry() {
+    return cachedEntries.find((e) => e.name === selectedName) || null;
+  }
+
+  function getSelectedTrash() {
+    return cachedTrash.find((e) => e.id === selectedTrashId) || null;
+  }
+
+  function updateStatusCount() {
+    const list = viewMode === 'trash' ? visibleTrash() : visibleEntries();
+    let text = list.length === 1 ? t('oneItem') : t('itemsCount', { count: list.length });
+    const sel = viewMode === 'trash' ? getSelectedTrash() : getSelectedEntry();
+    if (sel) text += ' · ' + t('oneSelected');
+    statusCountEl.textContent = text;
+  }
+
+  function selectEntry(entry) {
+    if (selectedName === entry.name) return;
+    selectedName = entry.name;
+    renderEntries();
+    renderDetails();
+  }
+
+  function openEntry(entry, entryPath) {
+    if (entry.is_dir) goTo(current.share, entryPath);
+    else downloadEntry(entry, entryPath);
+  }
+
+  function emptyRow(body, message, colSpan) {
+    const tr = document.createElement('tr');
+    tr.className = 'row-empty';
+    const td = document.createElement('td');
+    td.colSpan = colSpan;
+    td.textContent = message;
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
+
   function renderEntries() {
     entriesBody.textContent = '';
+    iconsGrid.textContent = '';
+    const list = visibleEntries();
     if (!current.share) {
-      const tr = document.createElement('tr');
-      tr.className = 'row-empty';
-      const td = document.createElement('td');
-      td.colSpan = 4;
-      td.textContent = t('noShareSelected');
-      tr.appendChild(td);
-      entriesBody.appendChild(tr);
-      return;
+      emptyRow(entriesBody, t('noShareSelected'), 4);
+    } else if (!list.length) {
+      emptyRow(
+        entriesBody,
+        searchText ? t('noResults', { q: searchInput.value.trim() }) : t('emptyFolder'),
+        4
+      );
+    } else {
+      const basePath = current.path;
+      list.forEach((entry) => {
+        const isDir = !!entry.is_dir;
+        const entryPath = joinPath(basePath, entry.name);
+        const isSelected = entry.name === selectedName;
+
+        const tr = document.createElement('tr');
+        if (isDir) tr.classList.add('row-dir');
+        if (isSelected) tr.classList.add('selected');
+        tr.tabIndex = 0;
+        if (isSelected) tr.setAttribute('aria-selected', 'true');
+
+        const nameTd = document.createElement('td');
+        nameTd.className = 'entry-name-cell';
+        nameTd.appendChild(iconSpan(fileIconName(entry), 18));
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = entry.name;
+        nameTd.appendChild(nameSpan);
+        tr.appendChild(nameTd);
+
+        const sizeTd = document.createElement('td');
+        sizeTd.className = 'num';
+        sizeTd.textContent = isDir ? '—' : formatSize(entry.size);
+        tr.appendChild(sizeTd);
+
+        const typeTd = document.createElement('td');
+        typeTd.textContent = isDir ? t('folder') : t('file');
+        tr.appendChild(typeTd);
+
+        const dateTd = document.createElement('td');
+        dateTd.textContent = fileDate(entry) || '—';
+        tr.appendChild(dateTd);
+
+        tr.addEventListener('click', () => { selectEntry(entry); });
+        tr.addEventListener('dblclick', () => { openEntry(entry, entryPath); });
+        tr.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); openEntry(entry, entryPath); }
+          else if (e.key === ' ') { e.preventDefault(); selectEntry(entry); }
+        });
+        entriesBody.appendChild(tr);
+
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'item-card' + (isSelected ? ' selected' : '');
+        card.appendChild(iconSpan(fileIconName(entry), 42));
+        const cardName = document.createElement('span');
+        cardName.className = 'item-name';
+        cardName.textContent = entry.name;
+        card.appendChild(cardName);
+        card.setAttribute('aria-label', isDir ? t('openFolder', { name: entry.name }) : t('downloadNamed', { name: entry.name }));
+        card.addEventListener('click', () => { selectEntry(entry); });
+        card.addEventListener('dblclick', () => { openEntry(entry, entryPath); });
+        card.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); openEntry(entry, entryPath); }
+        });
+        iconsGrid.appendChild(card);
+      });
     }
-    if (!cachedEntries.length) {
-      const tr = document.createElement('tr');
-      tr.className = 'row-empty';
-      const td = document.createElement('td');
-      td.colSpan = 4;
-      td.textContent = t('emptyFolder');
-      tr.appendChild(td);
-      entriesBody.appendChild(tr);
-      return;
-    }
-    const shareName = current.share;
-    const basePath = current.path;
-    cachedEntries.forEach((entry) => {
-      const isDir = !!entry.is_dir;
-      const entryPath = joinPath(basePath, entry.name);
-      const tr = document.createElement('tr');
-      if (isDir) tr.className = 'row-dir';
-
-      const nameTd = document.createElement('td');
-      nameTd.className = 'entry-name-cell';
-      const icon = document.createElement('span');
-      icon.className = 'icon';
-      icon.setAttribute('aria-hidden', 'true');
-      icon.textContent = isDir ? '📁' : '📄';
-      nameTd.appendChild(icon);
-      if (isDir) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'name-btn';
-        btn.textContent = entry.name;
-        btn.setAttribute('aria-label', t('openFolder', { name: entry.name }));
-        btn.addEventListener('click', () => { goTo(shareName, entryPath); });
-        nameTd.appendChild(btn);
-        tr.addEventListener('dblclick', () => { goTo(shareName, entryPath); });
-      } else {
-        const span = document.createElement('span');
-        span.textContent = entry.name;
-        nameTd.appendChild(span);
-      }
-      tr.appendChild(nameTd);
-
-      const sizeTd = document.createElement('td');
-      sizeTd.className = 'num';
-      sizeTd.textContent = isDir ? '—' : formatSize(entry.size);
-      tr.appendChild(sizeTd);
-
-      const typeTd = document.createElement('td');
-      typeTd.textContent = isDir ? t('folder') : t('file');
-      tr.appendChild(typeTd);
-
-      const actionTd = document.createElement('td');
-      if (!isDir) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.textContent = t('download');
-        btn.setAttribute('aria-label', t('downloadNamed', { name: entry.name }));
-        btn.addEventListener('click', () => { downloadEntry(entry, entryPath); });
-        actionTd.appendChild(btn);
-      }
-      tr.appendChild(actionTd);
-
-      entriesBody.appendChild(tr);
-    });
+    updateStatusCount();
+    syncActionButtons();
+    renderDetails();
   }
 
   /* ── Listing & download ── */
   async function loadList() {
+    selectedName = '';
     if (!current.share) {
       cachedEntries = [];
       renderEntries();
@@ -518,7 +881,7 @@
           ? data.entries.filter((e) => e && typeof e.name === 'string')
           : [];
       renderEntries();
-      setStatus(t('itemsCount', { count: cachedEntries.length }));
+      setStatus(t('ready'));
     } catch (err) {
       cachedEntries = [];
       renderEntries();
@@ -531,6 +894,7 @@
 
   async function goTo(share, path) {
     if (busy) return;
+    showFilesView();
     navigateTo(share, path);
     renderShares();
     renderBreadcrumb();
@@ -580,6 +944,427 @@
     }
   }
 
+  /* ── File actions & trash (pass 2) ──
+     All POSTs are JSON via postJson (Bearer added by fetchJson); 401 ->
+     expireSession via handleApiError, 409 -> localized copy in fetchJson. */
+  const MAX_UPLOAD = 512 * 1024 * 1024;
+
+  async function runPost(url, body) {
+    setBusy(true);
+    setStatus(t('loading'));
+    try {
+      await postJson(url, body);
+      setBusy(false);
+      return true;
+    } catch (err) {
+      setBusy(false);
+      handleApiError(err);
+      return false;
+    }
+  }
+
+  async function uploadFile() {
+    if (busy || !current.share) return;
+    const file = uploadInput.files && uploadInput.files[0];
+    if (!file) return;
+    if (file.size > MAX_UPLOAD) {
+      setStatus(t('fileTooLarge'), true);
+      return;
+    }
+    const qs =
+      '?share=' + encodeURIComponent(current.share) +
+      '&path=' + encodeURIComponent(current.path) +
+      '&name=' + encodeURIComponent(file.name);
+    setBusy(true);
+    setStatus(t('uploading', { name: file.name }));
+    let ok = false;
+    try {
+      // Raw File body: the browser sets Content-Length automatically.
+      // Never logs the token or any credential.
+      await fetchJson('/api/upload' + qs, { method: 'POST', body: file });
+      ok = true;
+    } catch (err) {
+      handleApiError(err);
+    }
+    uploadInput.value = '';
+    setBusy(false);
+    if (ok) {
+      await loadList();
+      if (token) setStatus(t('uploaded', { name: file.name }));
+    }
+  }
+
+  async function createFolder() {
+    if (busy || !current.share) return;
+    const name = window.prompt(t('newFolderPrompt'));
+    if (name === null) return;
+    const seg = name.trim();
+    if (!seg) return;
+    if (await runPost('/api/mkdir', { share: current.share, path: joinPath(current.path, seg) })) {
+      await loadList();
+    }
+  }
+
+  async function renameEntry(entry, entryPath, basePath, share) {
+    if (busy) return;
+    const next = window.prompt(t('renamePrompt'), entry.name);
+    if (next === null) return;
+    const seg = next.trim();
+    if (!seg || seg === entry.name) return;
+    if (await runPost('/api/rename', { share, from: entryPath, to: joinPath(basePath, seg) })) {
+      await loadList();
+    }
+  }
+
+  async function deleteEntry(entry, entryPath, share) {
+    if (busy) return;
+    if (!window.confirm(t('deleteConfirm', { name: entry.name }))) return;
+    if (await runPost('/api/delete', { share, path: entryPath })) {
+      await loadList();
+    }
+  }
+
+  /* Trash view: JS state per share, no WASM navigation involved. Sidecar
+     fields are untrusted input: textContent only, like entry names. */
+  function showFilesView() {
+    viewMode = 'files';
+    trashView.hidden = true;
+    filesWrap.hidden = false;
+    searchInput.value = '';
+    searchText = '';
+    syncViewChrome();
+    syncActionButtons();
+    renderDetails();
+  }
+
+  async function openTrash() {
+    if (busy || !current.share) return;
+    viewMode = 'trash';
+    trashShare = current.share;
+    trashShareName.textContent = trashShare;
+    searchInput.value = '';
+    searchText = '';
+    filesWrap.hidden = true;
+    trashView.hidden = false;
+    syncViewChrome();
+    await loadTrash();
+  }
+
+  async function loadTrash() {
+    selectedTrashId = '';
+    if (!trashShare) return;
+    setBusy(true);
+    setStatus(t('loading'));
+    try {
+      const data = await fetchJson('/api/trash?share=' + encodeURIComponent(trashShare));
+      cachedTrash =
+        data && Array.isArray(data.entries)
+          ? data.entries.filter(
+              (e) => e && typeof e.id === 'string' && typeof e.original_path === 'string'
+            )
+          : [];
+      renderTrash();
+      setStatus(t('ready'));
+    } catch (err) {
+      cachedTrash = [];
+      renderTrash();
+      handleApiError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function selectTrash(entry) {
+    if (selectedTrashId === entry.id) return;
+    selectedTrashId = entry.id;
+    renderTrash();
+    renderDetails();
+  }
+
+  function renderTrash() {
+    trashBody.textContent = '';
+    const list = visibleTrash();
+    if (!list.length) {
+      emptyRow(
+        trashBody,
+        searchText ? t('noResults', { q: searchInput.value.trim() }) : t('trashEmpty'),
+        5
+      );
+    } else {
+      const share = trashShare;
+      list.forEach((entry) => {
+        const isDir = !!entry.is_dir;
+        const tr = document.createElement('tr');
+        if (entry.id === selectedTrashId) tr.classList.add('selected');
+        tr.tabIndex = 0;
+
+        const pathTd = document.createElement('td');
+        pathTd.appendChild(iconSpan(fileIconName(entry), 18));
+        const pathSpan = document.createElement('span');
+        pathSpan.className = 'wrap-anywhere';
+        pathSpan.textContent = entry.original_path;
+        pathTd.appendChild(pathSpan);
+        tr.appendChild(pathTd);
+
+        const atTd = document.createElement('td');
+        atTd.textContent = typeof entry.deleted_at === 'string' ? entry.deleted_at : '—';
+        tr.appendChild(atTd);
+
+        const byTd = document.createElement('td');
+        byTd.className = 'wrap-anywhere';
+        byTd.textContent = typeof entry.deleted_by === 'string' ? entry.deleted_by : '—';
+        tr.appendChild(byTd);
+
+        const sizeTd = document.createElement('td');
+        sizeTd.className = 'num';
+        sizeTd.textContent =
+          isDir || typeof entry.size !== 'number' ? '—' : formatSize(entry.size);
+        tr.appendChild(sizeTd);
+
+        const typeTd = document.createElement('td');
+        typeTd.textContent = isDir ? t('folder') : t('file');
+        tr.appendChild(typeTd);
+
+        tr.addEventListener('click', () => { selectTrash(entry); });
+        tr.addEventListener('dblclick', () => { restoreEntry(entry, share); });
+        tr.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); restoreEntry(entry, share); }
+          else if (e.key === ' ') { e.preventDefault(); selectTrash(entry); }
+        });
+        trashBody.appendChild(tr);
+      });
+    }
+    updateStatusCount();
+    syncActionButtons();
+    renderDetails();
+  }
+
+  /* Details pane (right, Win11 style): selection properties + actions. */
+  function detailRow(list, label, value) {
+    const wrap = document.createElement('div');
+    wrap.className = 'detail-row';
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    wrap.appendChild(dt);
+    wrap.appendChild(dd);
+    list.appendChild(wrap);
+  }
+
+  function detailsAction(label, iconName, handler, danger) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    if (danger) btn.className = 'danger';
+    const svg = svgIcon(iconName, 16);
+    if (svg) btn.appendChild(svg);
+    const text = document.createElement('span');
+    text.textContent = label;
+    btn.appendChild(text);
+    btn.addEventListener('click', handler);
+    return btn;
+  }
+
+  function renderDetails() {
+    detailsPane.textContent = '';
+    if (viewMode === 'trash') {
+      const entry = getSelectedTrash();
+      if (!entry) { detailsPane.hidden = true; return; }
+      const share = trashShare;
+      const tile = document.createElement('div');
+      tile.className = 'details-tile';
+      const tileSvg = svgIcon(fileIconName(entry), 52);
+      if (tileSvg) tile.appendChild(tileSvg);
+      detailsPane.appendChild(tile);
+      const title = document.createElement('h3');
+      title.className = 'details-name';
+      title.textContent = entry.original_path;
+      detailsPane.appendChild(title);
+      const list = document.createElement('dl');
+      list.className = 'details-list';
+      detailRow(list, t('originalPath'), entry.original_path);
+      detailRow(list, t('deletedAt'), typeof entry.deleted_at === 'string' ? entry.deleted_at : '—');
+      detailRow(list, t('deletedBy'), typeof entry.deleted_by === 'string' ? entry.deleted_by : '—');
+      detailRow(list, t('size'), entry.is_dir || typeof entry.size !== 'number' ? '—' : formatSize(entry.size));
+      detailRow(list, t('type'), entry.is_dir ? t('folder') : t('file'));
+      detailsPane.appendChild(list);
+      const actions = document.createElement('div');
+      actions.className = 'details-actions';
+      actions.appendChild(detailsAction(t('restore'), 'restore', () => { restoreEntry(entry, share); }));
+      actions.appendChild(detailsAction(t('purge'), 'trash', () => { purgeEntry(entry, share); }, true));
+      detailsPane.appendChild(actions);
+    } else {
+      const entry = getSelectedEntry();
+      if (!entry) { detailsPane.hidden = true; return; }
+      const entryPath = joinPath(current.path, entry.name);
+      const basePath = current.path;
+      const share = current.share;
+      const tile = document.createElement('div');
+      tile.className = 'details-tile';
+      const tileSvg = svgIcon(fileIconName(entry), 52);
+      if (tileSvg) tile.appendChild(tileSvg);
+      detailsPane.appendChild(tile);
+      const title = document.createElement('h3');
+      title.className = 'details-name';
+      title.textContent = entry.name;
+      detailsPane.appendChild(title);
+      const list = document.createElement('dl');
+      list.className = 'details-list';
+      detailRow(list, t('size'), entry.is_dir ? '—' : formatSize(entry.size));
+      detailRow(list, t('type'), entry.is_dir ? t('folder') : t('file'));
+      detailRow(list, t('modified'), fileDate(entry) || '—');
+      detailsPane.appendChild(list);
+      const actions = document.createElement('div');
+      actions.className = 'details-actions';
+      actions.appendChild(detailsAction(
+        entry.is_dir ? t('open') : t('download'),
+        entry.is_dir ? 'folder' : 'download',
+        () => { openEntry(entry, entryPath); }
+      ));
+      actions.appendChild(detailsAction(t('rename'), 'pencil', () => { renameEntry(entry, entryPath, basePath, share); }));
+      actions.appendChild(detailsAction(t('delete'), 'trash', () => { deleteEntry(entry, entryPath, share); }, true));
+      detailsPane.appendChild(actions);
+    }
+    detailsPane.hidden = false;
+  }
+
+  async function restoreEntry(entry, share) {
+    if (busy) return;
+    if (await runPost('/api/trash/restore', { share, id: entry.id })) {
+      await loadList();
+      await loadTrash();
+    }
+  }
+
+  async function purgeEntry(entry, share) {
+    if (busy) return;
+    if (!window.confirm(t('purgeConfirm', { name: entry.original_path }))) return;
+    if (await runPost('/api/trash/purge', { share, id: entry.id })) {
+      await loadTrash();
+    }
+  }
+
+  /* Choosing a file from the Nuevo menu uploads it right away. */
+  uploadInput.addEventListener('change', () => {
+    if (uploadInput.files && uploadInput.files.length) uploadFile();
+  });
+  $('btn-upload-menu').addEventListener('click', () => { uploadInput.click(); });
+  mkdirBtn.addEventListener('click', createFolder);
+  trashBtn.addEventListener('click', openTrash);
+  trashCmdBtn.addEventListener('click', () => {
+    if (viewMode === 'trash') {
+      showFilesView();
+      setStatus(t('ready'));
+    } else {
+      openTrash();
+    }
+  });
+  closeTrashBtn.addEventListener('click', () => {
+    showFilesView();
+    setStatus(t('ready'));
+  });
+  renameBtn.addEventListener('click', () => {
+    const entry = getSelectedEntry();
+    if (entry) renameEntry(entry, joinPath(current.path, entry.name), current.path, current.share);
+  });
+  deleteCmdBtn.addEventListener('click', () => {
+    const entry = getSelectedEntry();
+    if (entry) deleteEntry(entry, joinPath(current.path, entry.name), current.share);
+  });
+  downloadCmdBtn.addEventListener('click', () => {
+    const entry = getSelectedEntry();
+    if (entry && !entry.is_dir) downloadEntry(entry, joinPath(current.path, entry.name));
+  });
+  restoreBtn.addEventListener('click', () => {
+    const entry = getSelectedTrash();
+    if (entry) restoreEntry(entry, trashShare);
+  });
+  purgeBtn.addEventListener('click', () => {
+    const entry = getSelectedTrash();
+    if (entry) purgeEntry(entry, trashShare);
+  });
+  refreshBtn.addEventListener('click', () => {
+    if (busy) return;
+    if (viewMode === 'trash') loadTrash();
+    else loadList();
+  });
+  searchInput.addEventListener('input', () => {
+    searchText = searchInput.value.trim().toLowerCase();
+    selectedName = '';
+    selectedTrashId = '';
+    renderEntries();
+    renderTrash();
+    renderDetails();
+  });
+
+  /* Floating menus (Nuevo / Ordenar / Vista) */
+  function closeAllMenus() {
+    document.querySelectorAll('.menu').forEach((m) => { m.hidden = true; });
+    document.querySelectorAll('.menu-wrap > button').forEach((b) => {
+      b.setAttribute('aria-expanded', 'false');
+    });
+  }
+
+  function wireMenu(btnId, menuId) {
+    const btn = $(btnId);
+    const menu = $(menuId);
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const willOpen = menu.hidden;
+      closeAllMenus();
+      menu.hidden = !willOpen;
+      btn.setAttribute('aria-expanded', String(willOpen));
+    });
+    menu.addEventListener('click', () => { closeAllMenus(); });
+  }
+
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.menu-wrap')) closeAllMenus();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeAllMenus();
+  });
+
+  wireMenu('btn-new', 'menu-new');
+  wireMenu('btn-sort', 'menu-sort');
+  wireMenu('btn-view', 'menu-view');
+
+  function updateMenuMarks() {
+    document.querySelectorAll('[data-sort]').forEach((b) => {
+      const mark = b.querySelector('.menu-check');
+      if (mark) mark.textContent = b.getAttribute('data-sort') === sortMode ? '✓' : '';
+    });
+    document.querySelectorAll('[data-view]').forEach((b) => {
+      const mark = b.querySelector('.menu-check');
+      if (mark) mark.textContent = b.getAttribute('data-view') === viewKind ? '✓' : '';
+    });
+  }
+
+  document.querySelectorAll('[data-sort]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const mode = b.getAttribute('data-sort');
+      if (mode === sortMode) sortDir = -sortDir;
+      else { sortMode = mode; sortDir = 1; }
+      updateMenuMarks();
+      renderEntries();
+      renderTrash();
+    });
+  });
+
+  function applyViewKind() {
+    detailsWrap.hidden = viewKind !== 'details';
+    iconsGrid.hidden = viewKind !== 'icons';
+  }
+
+  document.querySelectorAll('[data-view]').forEach((b) => {
+    b.addEventListener('click', () => {
+      viewKind = b.getAttribute('data-view');
+      updateMenuMarks();
+      applyViewKind();
+      renderEntries();
+    });
+  });
+
   /* ── Login / logout ──
      The password goes straight to the API over fetch and never enters
      WASM; only the returned token is handed over with set_token. */
@@ -614,8 +1399,11 @@
       jsHistory = [];
       current = { share: '', path: '' };
       cachedEntries = [];
+      cachedTrash = [];
+      trashShare = '';
       loginView.hidden = true;
       appView.hidden = false;
+      showFilesView();
       renderShares();
       const first = visibleShares()[0] || shares[0];
       if (first) {
@@ -659,6 +1447,7 @@
   btnBack.addEventListener('click', async () => {
     if (busy) return;
     if (goBack()) {
+      showFilesView();
       renderShares();
       renderBreadcrumb();
       await loadList();
@@ -673,13 +1462,21 @@
     renderShares();
     renderBreadcrumb();
     renderEntries();
+    renderTrash();
+    renderDetails();
     if (wasmSettled && !wasmOk) showWasmNotice();
   });
 
   /* ── Boot ── */
+  fillIcons();
   applyI18n();
+  updateMenuMarks();
+  applyViewKind();
   renderBreadcrumb();
   renderEntries();
+  renderTrash();
+  renderDetails();
+  syncActionButtons();
   initWasm();
   serverInput.focus();
 })();

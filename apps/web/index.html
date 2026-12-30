@@ -22,83 +22,176 @@
       </div>
     </header>
 
-    <main>
-      <!-- Login view (shown when there is no session) -->
-      <section id="login-view" class="login-view">
-        <form id="login-form" class="login-card" autocomplete="off">
-          <h2 data-i18n="loginTitle">Conectar a un servidor SMB</h2>
-          <p class="subtitle" data-i18n="loginSubtitle">Introduce los datos del servidor. Tu contraseña solo se usa para iniciar sesión.</p>
+    <div class="shell">
+      <main>
+        <!-- Login view (shown when there is no session) -->
+        <section id="login-view" class="login-view">
+          <form id="login-form" class="login-card" autocomplete="off">
+            <h2 data-i18n="loginTitle">Conectar a un servidor SMB</h2>
+            <p class="subtitle" data-i18n="loginSubtitle">Introduce los datos del servidor. Tu contraseña solo se usa para iniciar sesión.</p>
 
-          <div class="field">
-            <label for="server" data-i18n="server">Servidor</label>
-            <input id="server" name="server" type="text" required
-                   data-i18n-placeholder="serverPlaceholder" placeholder="NAS.local o 192.168.1.10">
-          </div>
-
-          <div class="field">
-            <label for="domain" data-i18n="domain">Dominio (opcional)</label>
-            <input id="domain" name="domain" type="text"
-                   data-i18n-placeholder="domainPlaceholder" placeholder="WORKGROUP">
-          </div>
-
-          <div class="field">
-            <label for="user" data-i18n="user">Usuario</label>
-            <input id="user" name="user" type="text" required autocomplete="username">
-          </div>
-
-          <div class="field">
-            <label for="password" data-i18n="password">Contraseña</label>
-            <input id="password" name="password" type="password" required autocomplete="current-password">
-          </div>
-
-          <p id="login-error" class="login-error" role="alert" hidden></p>
-
-          <button id="login-btn" class="primary" type="submit" data-i18n="login">Entrar</button>
-        </form>
-      </section>
-
-      <!-- File browser (shown after login) -->
-      <section id="app-view" hidden>
-        <div class="toolbar">
-          <button id="btn-back" class="ghost" type="button" data-i18n="back">← Atrás</button>
-          <nav id="breadcrumb" class="breadcrumb" data-i18n-aria="breadcrumb" aria-label="Ruta"></nav>
-          <button id="btn-logout" class="ghost" type="button" data-i18n="logout">Cerrar sesión</button>
-        </div>
-
-        <div class="layout">
-          <aside class="sidebar">
-            <h2 data-i18n="shares">Recursos compartidos</h2>
-            <label class="toggle">
-              <input id="show-hidden" type="checkbox">
-              <span data-i18n="showHidden">Mostrar ocultos e IPC</span>
-            </label>
-            <ul id="shares-list" class="shares"></ul>
-          </aside>
-
-          <section id="list-wrap" class="main-pane" aria-busy="false" data-i18n-aria="fileList" aria-label="Lista de ficheros">
-            <div class="table-wrap">
-              <table class="file-table">
-                <thead>
-                  <tr>
-                    <th scope="col" data-i18n="name">Nombre</th>
-                    <th scope="col" class="num" data-i18n="size">Tamaño</th>
-                    <th scope="col" data-i18n="type">Tipo</th>
-                    <th scope="col" data-i18n="actions">Acción</th>
-                  </tr>
-                </thead>
-                <tbody id="entries-body"></tbody>
-              </table>
+            <div class="field">
+              <label for="server" data-i18n="server">Servidor</label>
+              <input id="server" name="server" type="text" required
+                     data-i18n-placeholder="serverPlaceholder" placeholder="NAS.local o 192.168.1.10">
             </div>
-          </section>
-        </div>
-      </section>
-    </main>
 
-    <footer class="status-bar">
-      <span id="busy-indicator" class="spinner" aria-hidden="true" hidden></span>
-      <p id="status" class="status" role="status" aria-live="polite" data-i18n="ready">Listo</p>
-      <span id="wasm-note" class="wasm-note"></span>
-    </footer>
+            <div class="field">
+              <label for="domain" data-i18n="domain">Dominio (opcional)</label>
+              <input id="domain" name="domain" type="text"
+                     data-i18n-placeholder="domainPlaceholder" placeholder="WORKGROUP">
+            </div>
+
+            <div class="field">
+              <label for="user" data-i18n="user">Usuario</label>
+              <input id="user" name="user" type="text" required autocomplete="username">
+            </div>
+
+            <div class="field">
+              <label for="password" data-i18n="password">Contraseña</label>
+              <input id="password" name="password" type="password" required autocomplete="current-password">
+            </div>
+
+            <p id="login-error" class="login-error" role="alert" hidden></p>
+
+            <button id="login-btn" class="primary" type="submit" data-i18n="login">Entrar</button>
+          </form>
+        </section>
+
+        <!-- File browser (shown after login): Windows 11 Explorer layout -->
+        <section id="app-view" hidden>
+          <div class="address-row">
+            <button id="btn-back" class="icon-btn" type="button" data-i18n-aria="back" aria-label="Atrás"><span data-icon="arrowLeft"></span></button>
+            <button id="btn-forward" class="icon-btn" type="button" disabled data-i18n-aria="forward" aria-label="Adelante"><span data-icon="chevR"></span></button>
+            <div class="address-bar">
+              <span class="addr-icon" data-icon="folder"></span>
+              <nav id="breadcrumb" class="breadcrumb" data-i18n-aria="breadcrumb" aria-label="Ruta"></nav>
+              <button id="btn-refresh" class="icon-btn addr-refresh" type="button" data-i18n-aria="refresh" aria-label="Refrescar"><span data-icon="refresh"></span></button>
+            </div>
+            <div class="search-box">
+              <span class="addr-icon" data-icon="search"></span>
+              <input id="search-input" type="search" data-i18n-placeholder="searchPlaceholder" data-i18n-aria="search" placeholder="Buscar en esta carpeta" aria-label="Buscar">
+            </div>
+          </div>
+
+          <div class="command-bar" role="toolbar" data-i18n-aria="commands" aria-label="Comandos">
+            <div id="cmd-files" class="cmd-group">
+              <div class="menu-wrap">
+                <button id="btn-new" class="cmd-btn" type="button" aria-haspopup="menu" aria-expanded="false">
+                  <span data-icon="folderPlus"></span><span data-i18n="new">Nuevo</span><span class="chev" data-icon="chevD"></span>
+                </button>
+                <div id="menu-new" class="menu" role="menu" hidden>
+                  <button id="btn-mkdir" type="button" role="menuitem"><span data-icon="folderPlus"></span><span data-i18n="newFolder">Nueva carpeta</span></button>
+                  <button id="btn-upload-menu" type="button" role="menuitem"><span data-icon="upload"></span><span data-i18n="uploadFile">Subir fichero</span></button>
+                </div>
+              </div>
+              <button id="btn-rename" class="cmd-btn" type="button" disabled><span data-icon="pencil"></span><span data-i18n="rename">Renombrar</span></button>
+              <button id="btn-delete" class="cmd-btn danger" type="button" disabled><span data-icon="trash"></span><span data-i18n="delete">Eliminar</span></button>
+              <button id="btn-download" class="cmd-btn" type="button" disabled><span data-icon="download"></span><span data-i18n="download">Descargar</span></button>
+            </div>
+            <div id="cmd-trash" class="cmd-group" hidden>
+              <button id="btn-restore" class="cmd-btn" type="button" disabled><span data-icon="restore"></span><span data-i18n="restore">Restaurar</span></button>
+              <button id="btn-purge" class="cmd-btn danger" type="button" disabled><span data-icon="trash"></span><span data-i18n="purge">Eliminar definitivo</span></button>
+            </div>
+            <span class="cmd-sep" aria-hidden="true"></span>
+            <div class="menu-wrap">
+              <button id="btn-sort" class="cmd-btn" type="button" aria-haspopup="menu" aria-expanded="false">
+                <span data-icon="sort"></span><span data-i18n="sort">Ordenar</span><span class="chev" data-icon="chevD"></span>
+              </button>
+              <div id="menu-sort" class="menu" role="menu" hidden>
+                <button type="button" role="menuitemradio" data-sort="name"><span class="menu-check"></span><span data-i18n="sortName">Nombre</span></button>
+                <button type="button" role="menuitemradio" data-sort="size"><span class="menu-check"></span><span data-i18n="sortSize">Tamaño</span></button>
+                <button type="button" role="menuitemradio" data-sort="date"><span class="menu-check"></span><span data-i18n="sortDate">Fecha de modificación</span></button>
+                <button type="button" role="menuitemradio" data-sort="type"><span class="menu-check"></span><span data-i18n="sortType">Tipo</span></button>
+              </div>
+            </div>
+            <div class="menu-wrap" id="wrap-view">
+              <button id="btn-view" class="cmd-btn" type="button" aria-haspopup="menu" aria-expanded="false">
+                <span data-icon="grid"></span><span data-i18n="view">Vista</span><span class="chev" data-icon="chevD"></span>
+              </button>
+              <div id="menu-view" class="menu" role="menu" hidden>
+                <button type="button" role="menuitemradio" data-view="details"><span class="menu-check"></span><span data-icon="list"></span><span data-i18n="viewDetails">Detalles</span></button>
+                <button type="button" role="menuitemradio" data-view="icons"><span class="menu-check"></span><span data-icon="grid"></span><span data-i18n="viewIcons">Iconos grandes</span></button>
+              </div>
+            </div>
+            <span class="spacer"></span>
+            <button id="btn-trash-cmd" class="cmd-btn" type="button" aria-pressed="false"><span data-icon="trash"></span><span data-i18n="trash">Papelera</span></button>
+          </div>
+
+          <div class="content-row">
+            <aside class="nav-pane">
+              <h2 class="nav-heading" data-i18n="shares">Recursos compartidos</h2>
+              <ul id="shares-list" class="shares"></ul>
+              <button id="btn-trash" class="nav-item" type="button" aria-pressed="false">
+                <span data-icon="trash"></span><span class="nav-label" data-i18n="trash">Papelera</span>
+              </button>
+              <div class="nav-foot">
+                <label class="toggle nav-toggle">
+                  <input id="show-hidden" type="checkbox" data-i18n-aria="showHidden" aria-label="Mostrar ocultos e IPC">
+                  <span class="nav-label" data-i18n="showHidden">Mostrar ocultos e IPC</span>
+                </label>
+                <button id="btn-logout" class="nav-item" type="button">
+                  <span data-icon="person"></span><span class="nav-label" data-i18n="logout">Cerrar sesión</span>
+                </button>
+              </div>
+            </aside>
+
+            <section id="list-wrap" class="main-pane" aria-busy="false" data-i18n-aria="fileList" aria-label="Lista de ficheros">
+              <div id="files-view" class="files-view">
+                <div id="details-wrap" class="table-wrap">
+                  <table class="file-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" data-i18n="name">Nombre</th>
+                        <th scope="col" class="num" data-i18n="size">Tamaño</th>
+                        <th scope="col" data-i18n="type">Tipo</th>
+                        <th scope="col" data-i18n="modified">Modificado</th>
+                      </tr>
+                    </thead>
+                    <tbody id="entries-body"></tbody>
+                  </table>
+                </div>
+                <div id="icons-view" class="items-grid" hidden></div>
+              </div>
+
+              <section id="trash-view" class="trash-view" hidden>
+                <div class="trash-head">
+                  <h2 data-i18n="trashTitle">Papelera</h2>
+                  <span id="trash-share-name" class="trash-share"></span>
+                  <span class="spacer"></span>
+                  <button id="btn-close-trash" class="cmd-btn" type="button" data-i18n="backToFiles">Volver a los ficheros</button>
+                </div>
+                <div class="table-wrap">
+                  <table class="file-table trash-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" data-i18n="originalPath">Ruta original</th>
+                        <th scope="col" data-i18n="deletedAt">Eliminado el</th>
+                        <th scope="col" data-i18n="deletedBy">Eliminado por</th>
+                        <th scope="col" class="num" data-i18n="size">Tamaño</th>
+                        <th scope="col" data-i18n="type">Tipo</th>
+                      </tr>
+                    </thead>
+                    <tbody id="trash-body"></tbody>
+                  </table>
+                </div>
+              </section>
+            </section>
+
+            <aside id="details-pane" class="details-pane" hidden></aside>
+          </div>
+
+          <input id="upload-input" class="visually-hidden" type="file">
+        </section>
+      </main>
+
+      <footer class="status-bar">
+        <span id="busy-indicator" class="spinner" aria-hidden="true" hidden></span>
+        <span id="status-count" class="status-count"></span>
+        <p id="status" class="status" role="status" aria-live="polite" data-i18n="ready">Listo</p>
+        <span id="wasm-note" class="wasm-note"></span>
+      </footer>
+    </div>
   </div>
 
   <script src="app.js"></script>
