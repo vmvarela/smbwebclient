@@ -21,16 +21,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build & stage draft release
+  guard:
+    name: Check release tag
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     outputs:
       skip: ${{ steps.guard.outputs.skip }}
       tag: ${{ steps.guard.outputs.tag }}
       prerelease: ${{ steps.guard.outputs.prerelease }}
-      dist_count: ${{ steps.assets.outputs.count }}
     steps:
       - name: Check release tag
         id: guard
@@ -54,21 +53,119 @@ jobs:
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
+  build:
+    name: Build ${{ matrix.triple }}
+    needs: guard
+    if: needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: x86_64-linux-musl
+            arch: x86_64
+            os: linux
+            ext: ""
+          - triple: aarch64-linux-musl
+            arch: aarch64
+            os: linux
+            ext: ""
+          - triple: riscv64-linux-musl
+            arch: riscv64
+            os: linux
+            ext: ""
+          - triple: x86_64-macos
+            arch: x86_64
+            os: macos
+            ext: ""
+          - triple: aarch64-macos
+            arch: aarch64
+            os: macos
+            ext: ""
+          - triple: x86_64-windows-gnu
+            arch: x86_64
+            os: windows
+            ext: ".exe"
+          - triple: aarch64-windows-gnu
+            arch: aarch64
+            os: windows
+            ext: ".exe"
+          - triple: x86_64-freebsd
+            arch: x86_64
+            os: freebsd
+            ext: ""
+          - triple: aarch64-freebsd
+            arch: aarch64
+            os: freebsd
+            ext: ""
+    steps:
       - name: Checkout
-        if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Zig
-        if: steps.guard.outputs.skip != 'true'
         uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
 
       - name: Cache Zig
-        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/zig
+          key: zig-cache-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: zig-cache-${{ runner.os }}-
+
+      - name: Build target artifacts
+        env:
+          TARGET: ${{ matrix.triple }}
+          ARCH: ${{ matrix.arch }}
+          OS: ${{ matrix.os }}
+          EXT: ${{ matrix.ext }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          VERSION="${TAG:-$(git describe --tags --always 2>/dev/null || echo dev)}"
+          zig build -Dtarget="$TARGET" -Doptimize=ReleaseSafe -Dversion="$VERSION"
+          zig build objects -Dtarget="$TARGET" -Doptimize=ReleaseSafe
+          mkdir -p stage
+          cp "zig-out/bin/smbwebclient${EXT}" "stage/smbwebclient-${ARCH}-${OS}${EXT}"
+          cp zig-out/lib/smbwebclient.o "stage/smbwebclient-${ARCH}-${OS}.o"
+          cp zig-out/lib/libsmb2.a "stage/libsmb2-${ARCH}-${OS}.a"
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zig-target-${{ matrix.arch }}-${{ matrix.os }}
+          path: stage/
+
+  assemble:
+    name: Assemble dist & stage draft release
+    needs: [guard, build]
+    if: needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      skip: ${{ needs.guard.outputs.skip }}
+      tag: ${{ needs.guard.outputs.tag }}
+      prerelease: ${{ needs.guard.outputs.prerelease }}
+      dist_count: ${{ steps.assets.outputs.count }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig
         uses: actions/cache@v6
         with:
           path: ~/.cache/zig
@@ -76,42 +173,115 @@ jobs:
           restore-keys: zig-cache-${{ runner.os }}-
 
       - name: Install scdoc (to generate man page)
-        if: steps.guard.outputs.skip != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y scdoc
 
-      - name: Build release artifacts
-        if: steps.guard.outputs.skip != 'true'
-        run: ./packaging/release-local.sh
+      - name: Download target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zig-target-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Build native licence and man page
+        run: |
+          zig build objects -Doptimize=ReleaseSafe
+          zig build man
+
+      - name: Stage release dist
+        run: |
+          mkdir -p dist
+          cp artifacts/* dist/
+          cp LICENSE dist/LICENSE
+          cp zig-out/lib/LICENCE-LGPL-2.1.txt dist/LICENCE-LGPL-2.1.txt
+          cp zig-out/share/man/man1/smbwebclient.1.gz dist/smbwebclient.1.gz
+
+      - name: Generate sha256sums.txt
+        run: |
+          (
+            cd dist
+            if command -v shasum >/dev/null 2>&1; then
+              hash_cmd=(shasum -a 256)
+            else
+              hash_cmd=(sha256sum)
+            fi
+            files=$(find . -maxdepth 1 -type f ! -name sha256sums.txt -print | sed 's|^\./||' | LC_ALL=C sort)
+            "${hash_cmd[@]}" $files > sha256sums.txt
+          )
+
+      - name: Verify dist completeness
+        run: |
+          expected="$(cat <<'EOF'
+          LICENCE-LGPL-2.1.txt
+          LICENSE
+          libsmb2-aarch64-freebsd.a
+          libsmb2-aarch64-linux.a
+          libsmb2-aarch64-macos.a
+          libsmb2-aarch64-windows.a
+          libsmb2-riscv64-linux.a
+          libsmb2-x86_64-freebsd.a
+          libsmb2-x86_64-linux.a
+          libsmb2-x86_64-macos.a
+          libsmb2-x86_64-windows.a
+          sha256sums.txt
+          smbwebclient-aarch64-freebsd
+          smbwebclient-aarch64-freebsd.o
+          smbwebclient-aarch64-linux
+          smbwebclient-aarch64-linux.o
+          smbwebclient-aarch64-macos
+          smbwebclient-aarch64-macos.o
+          smbwebclient-aarch64-windows.exe
+          smbwebclient-aarch64-windows.o
+          smbwebclient-riscv64-linux
+          smbwebclient-riscv64-linux.o
+          smbwebclient-x86_64-freebsd
+          smbwebclient-x86_64-freebsd.o
+          smbwebclient-x86_64-linux
+          smbwebclient-x86_64-linux.o
+          smbwebclient-x86_64-macos
+          smbwebclient-x86_64-macos.o
+          smbwebclient-x86_64-windows.exe
+          smbwebclient-x86_64-windows.o
+          smbwebclient.1.gz
+          EOF
+          )"
+          actual="$(find dist -maxdepth 1 -type f | sed 's|^dist/||' | LC_ALL=C sort)"
+          if [ "$actual" != "$expected" ]; then
+            echo "error: staged dist/ does not match expected 31-file layout" >&2
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
+            exit 1
+          fi
 
       - name: LGPL relink test
-        if: steps.guard.outputs.skip != 'true'
         run: ./test/relink-lgpl.sh
 
       - name: Record staged asset count
         id: assets
-        if: steps.guard.outputs.skip != 'true'
         run: echo "count=$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifacts
-        if: steps.guard.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: zig-release-dist
           path: dist/
 
       - name: Create draft release
-        if: github.event_name == 'push' && steps.guard.outputs.skip == 'false'
+        if: github.event_name == 'push' && needs.guard.outputs.skip == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.guard.outputs.tag }}
-          PRERELEASE: ${{ steps.guard.outputs.prerelease }}
+          TAG: ${{ needs.guard.outputs.tag }}
+          PRERELEASE: ${{ needs.guard.outputs.prerelease }}
         run: |
           pre_flag=""
           if [ "$PRERELEASE" = "true" ]; then pre_flag="--prerelease"; fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Draft/native release $TAG already exists; uploading assets (rerun reuse)"
+            gh release edit "$TAG" --draft=true --repo "$GITHUB_REPOSITORY"
+            # A retried draft must not keep assets from an earlier attempt.
+            for name in $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do
+              [ -e "dist/$name" ] || gh release delete-asset "$TAG" "$name" --repo "$GITHUB_REPOSITORY" --yes
+            done
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" dist/* --draft --generate-notes $pre_flag
@@ -119,8 +289,8 @@ jobs:
 
   packages:
     name: Build Linux packages (deb/rpm/apk)
-    needs: build
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: assemble
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -130,8 +300,8 @@ jobs:
       - name: Check stable tag
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             echo "::notice::Prerelease $TAG: skipping Linux packages (receivers reject prereleases)"
@@ -164,7 +334,7 @@ jobs:
       - name: Build Linux packages
         if: steps.gate.outputs.stable == 'true'
         env:
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           VERSION="${TAG#v}"
           mkdir -p out
@@ -207,7 +377,7 @@ jobs:
         if: steps.gate.outputs.stable == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Record package count
@@ -221,8 +391,8 @@ jobs:
 
   checksums:
     name: Regenerate sha256sums.txt over all release assets
-    needs: [build, packages]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, packages]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -230,7 +400,7 @@ jobs:
       - name: Regenerate and upload sha256sums.txt
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           mkdir -p assets && cd assets
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir .
@@ -241,8 +411,8 @@ jobs:
 
   publish:
     name: Verify assets & publish release
-    needs: [build, packages, checksums]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, packages, checksums]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -250,8 +420,8 @@ jobs:
       - name: Verify release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
-          DIST_COUNT: ${{ needs.build.outputs.dist_count }}
+          TAG: ${{ needs.assemble.outputs.tag }}
+          DIST_COUNT: ${{ needs.assemble.outputs.dist_count }}
           PACKAGES_COUNT: ${{ needs.packages.outputs.packages_count }}
         run: |
           pkg="${PACKAGES_COUNT:-0}"
@@ -270,7 +440,7 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: gh release edit "$TAG" --draft=false
 
   # ── Distribution channels (stable tags only) ────────────────────────
@@ -279,8 +449,8 @@ jobs:
 
   update-homebrew:
     name: Update Homebrew tap
-    needs: [build, publish]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -290,8 +460,8 @@ jobs:
       - name: Check stable tag
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             echo "::notice::Prerelease $TAG: skipping Homebrew (receivers reject prereleases)"
@@ -315,7 +485,7 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_HOMEBREW_TOKEN == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           VERSION="${TAG#v}"
 
@@ -408,8 +578,8 @@ jobs:
 
   update-aur:
     name: Update AUR package
-    needs: [build, publish]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -420,8 +590,8 @@ jobs:
       - name: Check stable tag
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             echo "::notice::Prerelease $TAG: skipping AUR (receivers reject prereleases)"
@@ -444,7 +614,7 @@ jobs:
       - name: Generate PKGBUILD
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_AUR_KEY == 'true' }}
         env:
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           VERSION="${TAG#v}"
 
@@ -500,12 +670,12 @@ jobs:
           commit_username: vmvarela
           commit_email: vmvarela@gmail.com
           ssh_private_key: ${{ secrets.PACKAGE_SSH_KEY }}
-          commit_message: "Update to ${{ needs.build.outputs.tag }}"
+          commit_message: "Update to ${{ needs.assemble.outputs.tag }}"
 
   update-winget:
     name: Update WinGet manifest
-    needs: [build, publish]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -515,8 +685,8 @@ jobs:
       - name: Check stable tag
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             echo "::notice::Prerelease $TAG: skipping WinGet (receivers reject prereleases)"
@@ -539,8 +709,8 @@ jobs:
 
   publish-npm:
     name: Publish to npm
-    needs: [build, publish]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -549,8 +719,8 @@ jobs:
       - name: Check stable tag and trusted publishing
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
           NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
@@ -589,8 +759,8 @@ jobs:
 
   update-scoop:
     name: Update Scoop bucket
-    needs: [build, publish]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -600,8 +770,8 @@ jobs:
       - name: Check stable tag
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             echo "::notice::Prerelease $TAG: skipping Scoop (receivers reject prereleases)"
@@ -618,7 +788,7 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_SCOOP_TOKEN == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           VERSION="${TAG#v}"
           gh api repos/vmvarela/scoop-bucket/dispatches \
@@ -629,8 +799,8 @@ jobs:
 
   update-nix:
     name: Update Nix package
-    needs: [build, publish]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -640,8 +810,8 @@ jobs:
       - name: Check stable tag
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             echo "::notice::Prerelease $TAG: skipping Nix (receivers reject prereleases)"
@@ -658,7 +828,7 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_NIX_TOKEN == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           VERSION="${TAG#v}"
           gh api repos/vmvarela/nix-packages/dispatches \
@@ -669,8 +839,8 @@ jobs:
 
   update-apt:
     name: Update APT repository
-    needs: [build, publish]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -680,8 +850,8 @@ jobs:
       - name: Check stable tag
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             echo "::notice::Prerelease $TAG: skipping APT (receivers reject prereleases)"
@@ -698,7 +868,7 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_APT_TOKEN == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           VERSION="${TAG#v}"
           gh api repos/vmvarela/apt-packages/dispatches \
@@ -709,8 +879,8 @@ jobs:
 
   update-rpm:
     name: Update RPM repository
-    needs: [build, publish]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -720,8 +890,8 @@ jobs:
       - name: Check stable tag
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             echo "::notice::Prerelease $TAG: skipping RPM (receivers reject prereleases)"
@@ -738,7 +908,7 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_RPM_TOKEN == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           VERSION="${TAG#v}"
           gh api repos/vmvarela/rpm-packages/dispatches \
@@ -749,8 +919,8 @@ jobs:
 
   update-apk:
     name: Update APK repository
-    needs: [build, publish]
-    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -760,8 +930,8 @@ jobs:
       - name: Check stable tag
         id: gate
         env:
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
             echo "::notice::Prerelease $TAG: skipping APK (receivers reject prereleases)"
@@ -778,7 +948,7 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_APK_TOKEN == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
           VERSION="${TAG#v}"
           gh api repos/vmvarela/apk-packages/dispatches \
