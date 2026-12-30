@@ -19,3 +19,6 @@ REFACTORING.md
 /zig-out/
 /zig-pkg/
 /out-*/
+
+# Local release staging (packaging/release-local.sh)
+/dist/

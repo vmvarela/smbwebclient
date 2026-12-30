@@ -1,5 +1,6 @@
 const std = @import("std");
 const server = @import("server.zig");
+const build_options = @import("build_options");
 
 const default_port: u16 = 8080;
 
@@ -24,7 +25,8 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    std.debug.print("smbwebclient en http://127.0.0.1:{d} — Ctrl-C para salir\n", .{port});
+    std.debug.print("smbwebclient {s} en http://127.0.0.1:{d} — Ctrl-C para salir\n", .{ build_options.version, port });
+    std.debug.print("AVISO: HTTP sin cifrar, solo loopback; no exponer a la red. Para HTTPS usa un proxy TLS delante (ver docs/https-proxy.md).\n", .{});
     try server.serve(port);
 }
 

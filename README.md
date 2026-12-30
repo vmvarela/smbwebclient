@@ -354,3 +354,14 @@ Victor M. Varela <vmvarela@gmail.com>
 - Use FrankenPHP for best performance
 - Enable OPcache in production
 - Consider using `SMB_ROOT_PATH` to limit browsing scope
+
+## Zig backend (next)
+
+The `next` branch carries a native Zig rewrite of the backend (single binary,
+libsmb2 static, embedded web UI) while the PHP backend above remains the
+default. See:
+
+- [spike/README.md](spike/README.md) — phase 0 feasibility spike and cross-compile notes
+- [docs/compat-matrix.md](docs/compat-matrix.md) — Samba version compatibility matrix
+- [docs/https-proxy.md](docs/https-proxy.md) — HTTPS with external TLS termination (Caddy)
+- [packaging/release-local.sh](packaging/release-local.sh) — local multi-target release build (binaries, LGPL static libs, checksums)

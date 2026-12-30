@@ -24,6 +24,7 @@ const smb2_sources = [_][]const u8{
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const version = b.option([]const u8, "version", "Version string shown in the startup banner (default: dev)") orelse "dev";
 
     const native = target.result.cpu.arch == builtin.cpu.arch and
         target.result.os.tag == builtin.target.os.tag;
@@ -95,8 +96,25 @@ pub fn build(b: *std.Build) void {
     exe_mod.addIncludePath(dep.path("include/smb2"));
     exe_mod.linkLibrary(lib);
     exe_mod.addAnonymousImport("app_wasm", .{ .root_source_file = wasm_lp });
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", version);
+    exe_mod.addOptions("build_options", build_options);
     const exe = b.addExecutable(.{ .name = "smbwebclient", .root_module = exe_mod });
     b.installArtifact(exe);
+
+    // LGPL objects step: only when explicitly requested, install the static
+    // libsmb2 library and its licence alongside the binary. The default
+    // `zig build` does not install the library.
+    const objects_step = b.step("objects", "Install libsmb2.a and LGPL licence into zig-out/lib");
+    const install_lib = b.addInstallArtifact(lib, .{
+        .dest_sub_path = "libsmb2.a",
+        .pdb_dir = .disabled,
+        .implib_dir = .disabled,
+        .h_dir = .disabled,
+    });
+    objects_step.dependOn(&install_lib.step);
+    const install_licence = b.addInstallFileWithDir(dep.path("LICENCE-LGPL-2.1.txt"), .lib, "LICENCE-LGPL-2.1.txt");
+    objects_step.dependOn(&install_licence.step);
 
     const test_step = b.step("test", "Run unit tests (native)");
     if (native) {

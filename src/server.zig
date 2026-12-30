@@ -8,7 +8,7 @@ const smb = @import("smb.zig");
 const web = @import("web_assets.zig");
 
 const max_connection_threads: u32 = 16;
-const idle_timeout_ms: i32 = 5 * 60 * 1000;
+const idle_timeout_ms: i32 = 60 * 1000;
 const max_json_body_bytes: usize = 32 * 1024;
 const max_upload_bytes: u64 = 536870912; // 512 MiB
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
@@ -175,6 +175,43 @@ const SessionStore = struct {
 var sessions: SessionStore = .{};
 // Single mutex serializing delete/restore/purge handlers (frozen pass 2).
 var trash_mu: std.Io.Mutex = .init;
+
+const login_max_failures: u32 = 5;
+const login_lockout_ms: i64 = 30_000;
+var login_mu: std.Io.Mutex = .init;
+var login_failures: u32 = 0;
+var login_blocked_until_ms: i64 = 0;
+
+fn loginBlocked(io: std.Io) bool {
+    const now = nowMs(io);
+    login_mu.lockUncancelable(io);
+    defer login_mu.unlock(io);
+    if (login_blocked_until_ms > now) return true;
+    if (login_blocked_until_ms != 0) {
+        // Lockout window elapsed: reset the consecutive-failure budget.
+        login_blocked_until_ms = 0;
+        login_failures = 0;
+    }
+    return false;
+}
+
+fn loginRecordFailure(io: std.Io) void {
+    const now = nowMs(io);
+    login_mu.lockUncancelable(io);
+    defer login_mu.unlock(io);
+    if (login_blocked_until_ms > now) return;
+    if (login_failures < login_max_failures) login_failures += 1;
+    if (login_failures >= login_max_failures) {
+        login_blocked_until_ms = now + login_lockout_ms;
+    }
+}
+
+fn loginRecordSuccess(io: std.Io) void {
+    login_mu.lockUncancelable(io);
+    defer login_mu.unlock(io);
+    login_failures = 0;
+    login_blocked_until_ms = 0;
+}
 
 const JobState = enum { queued, running, cancelling, done, @"error", cancelled };
 
@@ -658,20 +695,35 @@ fn route(
 
     if (method == .GET or method == .HEAD) {
         if (web.get(path)) |asset| {
-            const headers = [_]std.http.Header{.{ .name = "content-type", .value = asset.content_type }};
+            const headers = [_]std.http.Header{
+                .{ .name = "content-type", .value = asset.content_type },
+                nosniff_header,
+                static_cache_header,
+            };
             try req.respond(asset.content, .{ .status = .ok, .keep_alive = false, .extra_headers = &headers });
             return;
         }
     }
+    const not_found_headers = [_]std.http.Header{
+        .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
+        nosniff_header,
+    };
     try req.respond("not found", .{
         .status = .not_found,
         .keep_alive = false,
-        .extra_headers = &.{.{ .name = "content-type", .value = "text/plain; charset=utf-8" }},
+        .extra_headers = &not_found_headers,
     });
 }
 
 const ErrBody = struct { @"error": []const u8 };
-const json_headers = [_]std.http.Header{.{ .name = "content-type", .value = "application/json" }};
+const nosniff_header = std.http.Header{ .name = "x-content-type-options", .value = "nosniff" };
+const api_cache_header = std.http.Header{ .name = "cache-control", .value = "no-store" };
+const static_cache_header = std.http.Header{ .name = "cache-control", .value = "no-cache" };
+const json_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json" },
+    nosniff_header,
+    api_cache_header,
+};
 
 fn stringify(alloc: std.mem.Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -818,6 +870,8 @@ fn hasControl(s: []const u8) bool {
 fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
+    // ponytail: process-global lockout; a local client can self-block 30s (accepted for loopback tool).
+    if (loginBlocked(io)) return respondError(req, alloc, .too_many_requests, "too many attempts");
     const body = switch (readBodyChecked(req, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
@@ -848,7 +902,11 @@ fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
         .user = body_req.user,
         .password = body_req.password,
     };
-    const shares = smb.enumShares(alloc, smb_creds) catch |err| return respondSmbError(req, alloc, err);
+    const shares = smb.enumShares(alloc, smb_creds) catch |err| {
+        if (err == error.LogonFailed) loginRecordFailure(io);
+        return respondSmbError(req, alloc, err);
+    };
+    loginRecordSuccess(io);
 
     var token: [32]u8 = undefined;
     io.randomSecure(&token) catch return respondError(req, alloc, .bad_gateway, "request failed");
@@ -905,6 +963,8 @@ fn handleDownload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allo
     const headers = [_]std.http.Header{
         .{ .name = "content-type", .value = "application/octet-stream" },
         .{ .name = "content-disposition", .value = disposition },
+        nosniff_header,
+        api_cache_header,
     };
     var wbuf: [32 * 1024]u8 = undefined;
     var bw = try req.respondStreaming(&wbuf, .{
