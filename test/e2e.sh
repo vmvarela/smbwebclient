@@ -294,11 +294,11 @@ SMB_SERVER="127.0.0.1:$SMB_PORT"
 ready=0
 deadline=$(( $(date +%s) + 40 ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  if docker logs "$CID" 2>&1 | grep -qi 'smbd version'; then
-    if (exec 3<>"/dev/tcp/127.0.0.1/$SMB_PORT") 2>/dev/null; then
-      ready=1
-      break
-    fi
+  # Probe inside the container: the published port accepts TCP at the Docker
+  # proxy before smbd is listening, which makes the first login fail.
+  if docker exec "$CID" bash -c 'exec 3<>/dev/tcp/127.0.0.1/445' 2>/dev/null; then
+    ready=1
+    break
   fi
   sleep 0.2
 done

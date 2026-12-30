@@ -1,11 +1,10 @@
 <p align="center">
-  <a href="https://github.com/vmvarela/smbwebclient/actions/workflows/zig-ci.yml"><img src="https://github.com/vmvarela/smbwebclient/actions/workflows/zig-ci.yml/badge.svg" alt="Zig CI"></a>
-  <a href="https://github.com/vmvarela/smbwebclient/actions/workflows/zig-cross.yml"><img src="https://github.com/vmvarela/smbwebclient/actions/workflows/zig-cross.yml/badge.svg" alt="Zig Cross-Compile"></a>
+  <a href="https://github.com/vmvarela/smbwebclient/actions/workflows/ci.yml"><img src="https://github.com/vmvarela/smbwebclient/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/vmvarela/smbwebclient/actions/workflows/release.yml"><img src="https://github.com/vmvarela/smbwebclient/actions/workflows/release.yml/badge.svg" alt="Zig Release"></a>
   <a href="https://github.com/vmvarela/smbwebclient/blob/next/LICENSE"><img src="https://img.shields.io/github/license/vmvarela/smbwebclient" alt="License"></a>
 </p>
 
-# SMB Web Client
+# smbwebclient
 
 A web-based file browser for SMB/CIFS network shares, written in Zig with a
 single native binary and an embedded web UI. It links libsmb2 statically and

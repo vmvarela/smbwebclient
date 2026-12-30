@@ -132,6 +132,9 @@ pub const Entry = struct {
     name: []const u8,
     is_dir: bool,
     size: u64,
+    /// Last-write time as unix seconds (libsmb2 smb2_mtime is tv_sec);
+    /// 0 when the server reports no usable timestamp.
+    mtime: i64,
 };
 
 pub const TrashEntry = struct {
@@ -572,6 +575,7 @@ pub fn list(allocator: std.mem.Allocator, creds: Creds, share: []const u8, path:
             .name = try sanitizeUtf8(allocator, raw),
             .is_dir = ent.st.smb2_type == SMB2_TYPE_DIRECTORY,
             .size = ent.st.smb2_size,
+            .mtime = @intCast(ent.st.smb2_mtime),
         });
     }
     return entries.toOwnedSlice(allocator);

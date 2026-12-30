@@ -74,12 +74,16 @@ Workflow: **Zig Release** (`.github/workflows/release.yml`).
    - job `checksums`: descarga el draft, regenera `sha256sums.txt` sobre
      todos los assets (31 ficheros de `dist/` + paquetes si hay; la línea del
      propio sumario se excluye) y lo vuelve a subir (`--clobber`).
-   - job `publish`: comprueba el número de assets del draft de forma dinámica
-     (nº de ficheros de `dist/` + nº de paquetes si aplica; 37 en estables, 31
-     en rc), ejecuta `sha256sum --check sha256sums.txt` sobre los assets
-     descargados y solo entonces publica. Si la verificación falla, el draft
-     no se publica. Reejecutar tras un fallo parcial reutiliza el draft
-     existente (`gh release view` → `upload --clobber`) en lugar de fallar.
+   - job `publish`: comprueba el conjunto **exacto de nombres** de assets
+     del draft (31 ficheros base + 6 paquetes en estables = 37), ejecuta
+     `sha256sum --check sha256sums.txt` sobre los assets descargados y solo
+     entonces publica. Si la verificación falla, el draft no se publica.
+     Reejecutar tras un fallo parcial reutiliza el draft existente
+     (`gh release view` → `upload --clobber`) en lugar de fallar; si la
+     release ya está **publicada**, el workflow falla en vez de volver a
+     ponerla en borrador. El borrador que mantiene Release Drafter (notas
+     de cambio) se reutiliza igual: al pushear el tag, el job `assemble`
+     sube los assets sobre ese draft.
    - jobs de distribución (solo estables): ver abajo.
 
 ## Canales de distribución (solo tags estables)
@@ -94,23 +98,30 @@ necesitan no existe, emiten un `notice` y se saltan sin fallar.
 | Homebrew | `Formula/smbwebclient.rb` en `vmvarela/homebrew-tap` vía Contents API | secret `PACKAGE_DISTRIBUTION_TOKEN` |
 | AUR | `PKGBUILD` de `smbwebclient` vía `KSXGitHub/github-actions-deploy-aur` | secret `PACKAGE_SSH_KEY` (`HAS_AUR_KEY`; desviación deliberada respecto a sql-pipe, que no lo comprueba) |
 | WinGet | `vedantmgoyal9/winget-releaser@v2`, identifier `vmvarela.smbwebclient`, assets `*-windows.exe` | secret `PACKAGE_DISTRIBUTION_TOKEN` |
-| npm | `prepare-native@186e110155aad9ff89b442a7ba6b241a8b9eb582` (channel `npm`, project `smbwebclient`), `npm publish --provenance --access public` | variable `NPM_TRUSTED_PUBLISHING=true` |
+| npm | `prepare-native@5a83c2999214a763cd70ce95457840f8ab261647` (channel `npm`, project `smbwebclient`), `npm publish --provenance --access public` | variable `NPM_TRUSTED_PUBLISHING=true` |
+| PyPI | `prepare-native` (channel `pypi`) construye las wheels en cada estable; `publish-pypi` las sube con Trusted Publishing (entorno `pypi`) | build siempre en estables; publicación con variable `PYPI_TRUSTED_PUBLISHING=true` |
+| OCI | `prepare-native` (channel `oci`, `publish-oci: 'true'`) publica `ghcr.io/vmvarela/smbwebclient` (amd64/arm64) | variable `OCI_PUBLISHING=true` (opt-in: ver nota) |
 
 Notas:
 
-- La fórmula de Homebrew no puede usar `--version` (el binario no lo tiene):
-  su `test do` arranca `serve` en un puerto efímero y comprueba la respuesta
-  HTTP en `127.0.0.1`, igual que el smoke de `packaging/release-local.sh`.
-- `publish-npm` depende de que exista `catalog/smbwebclient.json` en
-  `vmvarela/package-distribution` (repositorio externo). Ese catálogo está
-  **pendiente de autorización separada**: hasta que exista, el job fallará si
-  `NPM_TRUSTED_PUBLISHING` está activado, y se salta con `notice` si no lo
-  está.
+- La fórmula de Homebrew comprueba la versión con `smbwebclient --version`
+  (el binario lo soporta desde la pasada 8).
+- `catalog/smbwebclient.json` está mergeado en `vmvarela/package-distribution`
+  (commit `5a83c29`, canales APT/RPM/APK/Nix/Scoop/npm/PyPI/OCI) y el pin de
+  los workflows apunta a ese commit: los jobs `publish-npm`,
+  `build-pypi`/`publish-pypi` y `publish-oci` (y el paso `smoke-wheel` de la
+  CI) leen el catálogo de ese SHA, así que hay que subir el pin cuando el
+  catálogo cambie allí. Los jobs se saltan con `notice` si su variable no
+  está activada.
+- La imagen OCI usa el binario sin argumentos como entrypoint: sirve en
+  loopback **dentro** del contenedor, así que hay que ejecutarla con red del
+  host (`docker run --network host …`) hasta que el binario tenga una opción
+  de bind explícita. Por eso `publish-oci` es opt-in.
 - **E1 (secrets los crea el usuario)**: `PACKAGE_DISTRIBUTION_TOKEN` y
-  `PACKAGE_SSH_KEY`. **E2 (receptores/catálogo externos)**: repositorios
-  receptores y catálogo de `package-distribution`, pendientes de autorización
-  separada. El workflow no los crea.
-- **Diferidos** (no incluidos en esta pasada): PyPI, OCI y Chocolatey.
+  `PACKAGE_SSH_KEY`. **E2 (receptores externos)**: los repositorios receptores
+  de cada canal y el merge del catálogo en `package-distribution` requieren
+  autorización separada. El workflow no los crea. Chocolatey queda fuera,
+  igual que en sql-pipe.
 
 ## Verificación por el usuario
 

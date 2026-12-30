@@ -4,7 +4,7 @@
   /* ── i18n (default: Spanish, toggle ES/EN) ── */
   const DICT = {
     es: {
-      appTitle: 'SMB · Explorador de archivos',
+      appTitle: 'smbwebclient · Explorador de archivos',
       language: 'Idioma',
       loginTitle: 'Conectar a un servidor SMB',
       loginSubtitle: 'Introduce los datos del servidor. Tu contraseña solo se usa para iniciar sesión.',
@@ -79,14 +79,17 @@
       purgeNamed: 'Eliminar definitivamente {name}',
       purgeConfirm: '¿Eliminar definitivamente «{name}»? Esta acción no se puede deshacer.',
       forward: 'Adelante',
+      up: 'Subir un nivel',
       refresh: 'Refrescar',
       search: 'Buscar',
       searchPlaceholder: 'Buscar en esta carpeta',
       commands: 'Comandos',
       new: 'Nuevo',
       uploadFile: 'Subir fichero',
+    uploadFolder: 'Subir carpeta',
       dropHere: 'Suelta los archivos para subirlos aquí',
       uploadedMany: '{count} archivos subidos.',
+    uploadPartial: '{ok} subidos, {fail} omitidos',
       open: 'Abrir',
       sort: 'Ordenar',
       sortName: 'Nombre',
@@ -105,6 +108,16 @@
       error404: 'No se ha encontrado el recurso.',
       error503: 'El servicio no está disponible ahora. Inténtalo más tarde.',
       copy: 'Copiar',
+      copyTo: 'Copiar a…',
+      cut: 'Cortar',
+      paste: 'Pegar',
+      detailsPane: 'Panel de detalles',
+      copySameShareUnsupported: 'No se puede copiar dentro del mismo recurso compartido.',
+      movedSummary: '{count} elementos movidos a {path}',
+    movedOne: '1 elemento movido a {path}',
+      movePartial: '{ok} completados, {fail} fallidos',
+      copiedSummary: '{count} elementos copiados a {path}',
+    copiedOne: '1 elemento copiado a {path}',
       copyTitle: 'Copiar elemento',
       copyToShare: 'Recurso compartido de destino',
       copyToDir: 'Carpeta de destino',
@@ -128,7 +141,7 @@
       cancelJob: 'Cancelar'
     },
     en: {
-      appTitle: 'SMB · File browser',
+      appTitle: 'smbwebclient · File browser',
       language: 'Language',
       loginTitle: 'Connect to an SMB server',
       loginSubtitle: 'Enter the server details. Your password is only used to sign in.',
@@ -203,14 +216,17 @@
       purgeNamed: 'Delete {name} forever',
       purgeConfirm: 'Delete "{name}" forever? This cannot be undone.',
       forward: 'Forward',
+      up: 'Up one level',
       refresh: 'Refresh',
       search: 'Search',
       searchPlaceholder: 'Search this folder',
       commands: 'Commands',
       new: 'New',
       uploadFile: 'Upload file',
+    uploadFolder: 'Upload folder',
       dropHere: 'Drop files here to upload them',
       uploadedMany: '{count} files uploaded.',
+    uploadPartial: '{ok} uploaded, {fail} skipped',
       open: 'Open',
       sort: 'Sort',
       sortName: 'Name',
@@ -229,6 +245,16 @@
       error404: 'The resource was not found.',
       error503: 'The service is unavailable right now. Please try again later.',
       copy: 'Copy',
+      copyTo: 'Copy to…',
+      cut: 'Cut',
+      paste: 'Paste',
+      detailsPane: 'Details pane',
+      copySameShareUnsupported: 'Copying within the same share is not supported.',
+      movedSummary: 'Moved {count} items to {path}',
+    movedOne: '1 item moved to {path}',
+      movePartial: '{ok} completed, {fail} failed',
+      copiedSummary: 'Copied {count} items to {path}',
+    copiedOne: '1 item copied to {path}',
       copyTitle: 'Copy item',
       copyToShare: 'Destination share',
       copyToDir: 'Destination folder',
@@ -298,12 +324,15 @@
   const busyEl = $('busy-indicator');
   const wasmNoteEl = $('wasm-note');
   const btnBack = $('btn-back');
+  const btnForward = $('btn-forward');
+  const btnUp = $('btn-up');
   const btnLogout = $('btn-logout');
   const filesWrap = $('files-view');
   const detailsWrap = $('details-wrap');
   const iconsGrid = $('icons-view');
   const detailsPane = $('details-pane');
   const uploadInput = $('upload-input');
+  const dirInput = $('dir-input');
   const mkdirBtn = $('btn-mkdir');
   const newBtn = $('btn-new');
   const trashBtn = $('btn-trash');
@@ -316,7 +345,6 @@
   const downloadCmdBtn = $('btn-download');
   const restoreBtn = $('btn-restore');
   const purgeBtn = $('btn-purge');
-  const trashCmdBtn = $('btn-trash-cmd');
   const cmdFiles = $('cmd-files');
   const cmdTrash = $('cmd-trash');
   const wrapView = $('wrap-view');
@@ -324,6 +352,8 @@
   const searchInput = $('search-input');
   const statusCountEl = $('status-count');
   const copyBtn = $('btn-copy');
+  const btnCut = $('btn-cut');
+  const btnPaste = $('btn-paste');
   const jobsBtn = $('btn-jobs');
   const jobsBadge = $('jobs-badge');
   const jobsPanel = $('jobs-panel');
@@ -346,6 +376,7 @@
   let current = { share: '', path: '' };
   let cachedEntries = [];
   let jsHistory = [];
+  const forwardStack = [];
   let busy = false;
   // Trash is plain JS state (per share), never WASM navigation.
   let viewMode = 'files';
@@ -354,6 +385,8 @@
   // Explorer selection / sort / search / view (client-side only)
   let selectedName = '';
   let selectedNames = new Set();
+  const clipboard = { mode: null, share: '', path: '', entries: [] };
+  let detailsPaneOpen = false;
   let selectedTrashId = '';
   let sortMode = 'name';
   let sortDir = 1;
@@ -380,15 +413,17 @@
 
   function syncActionButtons() {
     const hasShare = !!current.share;
+    btnForward.disabled = busy || !hasShare || !forwardStack.length;
+    btnUp.disabled = busy || !hasShare || !current.path;
     newBtn.disabled = busy || !hasShare || viewMode !== 'files';
     mkdirBtn.disabled = busy || !hasShare || viewMode !== 'files';
     trashBtn.disabled = busy || !hasShare;
-    trashCmdBtn.disabled = busy || !hasShare;
     const sel = viewMode === 'trash' ? getSelectedTrash() : getSelectedEntry();
     renameBtn.disabled = busy || viewMode !== 'files' || !sel;
     deleteCmdBtn.disabled = busy || viewMode !== 'files' || !selectedNames.size;
     downloadCmdBtn.disabled = busy || viewMode !== 'files' || !sel || !!(sel && sel.is_dir);
-    copyBtn.disabled = busy || viewMode !== 'files' || !sel;
+    btnCut.disabled = copyBtn.disabled = busy || viewMode !== 'files' || !getSelectedEntries().length;
+    btnPaste.disabled = busy || viewMode !== 'files' || !hasShare || !clipboard.mode;
     restoreBtn.disabled = busy || viewMode !== 'trash' || !sel || !!sel.incomplete;
     purgeBtn.disabled = busy || viewMode !== 'trash' || !sel;
   }
@@ -399,7 +434,6 @@
     wrapView.hidden = viewMode !== 'files';
     trashBtn.setAttribute('aria-pressed', String(viewMode === 'trash'));
     trashBtn.classList.toggle('active', viewMode === 'trash');
-    trashCmdBtn.setAttribute('aria-pressed', String(viewMode === 'trash'));
   }
 
   function showWasmNotice() {
@@ -417,6 +451,9 @@
     });
     document.querySelectorAll('[data-i18n-aria]').forEach((el) => {
       el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria')));
+    });
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+      el.title = t(el.dataset.i18nTitle);
     });
     langSelect.value = lang;
     if (wasmSettled && !wasmOk) showWasmNotice();
@@ -502,8 +539,9 @@
   }
 
   /* Navigation: WASM owns it when present, JS stack otherwise. */
-  function navigateTo(share, path) {
+  function navigateTo(share, path, { preserveForward = false } = {}) {
     if (share === current.share && path === current.path && current.share) return;
+    if (!preserveForward) forwardStack.length = 0;
     if (wasmOk) {
       try {
         const r = callWasm({ action: 'navigate', share, path });
@@ -520,11 +558,13 @@
   }
 
   function goBack() {
+    const previous = { ...current };
     if (wasmOk) {
       try {
         const r = callWasm({ action: 'back' });
         if (r && typeof r.share === 'string' && r.share) {
           current = { share: r.share, path: typeof r.path === 'string' ? r.path : '' };
+          if (previous.share !== current.share || previous.path !== current.path) forwardStack.push(previous);
           return true;
         }
         return false;
@@ -533,6 +573,7 @@
       }
     }
     if (jsHistory.length) {
+      forwardStack.push(previous);
       current = jsHistory.pop();
       return true;
     }
@@ -628,6 +669,10 @@
     trashShare = '';
     selectedName = '';
     selectedNames.clear();
+    clearClipboard();
+    clearDrop();
+    detailsPaneOpen = false;
+    $('btn-details-pane')?.setAttribute('aria-pressed', 'false');
     selectedTrashId = '';
     jobs = [];
     jobsOpen = false;
@@ -640,6 +685,7 @@
     copySource = null;
     current = { share: '', path: '' };
     jsHistory = [];
+    forwardStack.length = 0;
     uploadInput.value = '';
     showFilesView();
     setBusy(false);
@@ -678,6 +724,7 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'nav-item share-btn' + (share.name === current.share ? ' active' : '');
+      btn.dataset.share = share.name;
       if (share.hidden || share.type === 'ipc') btn.classList.add('is-hidden-share');
       btn.setAttribute('aria-label', share.name);
       btn.appendChild(iconSpan(shareIconName(share.type), 18));
@@ -708,6 +755,8 @@
     const rootBtn = document.createElement('button');
     rootBtn.type = 'button';
     rootBtn.textContent = current.share;
+    rootBtn.dataset.dropShare = current.share;
+    rootBtn.dataset.dropPath = '';
     if (!segments.length) rootBtn.setAttribute('aria-current', 'page');
     rootBtn.addEventListener('click', () => { goTo(current.share, ''); });
     breadcrumbEl.appendChild(rootBtn);
@@ -724,6 +773,8 @@
       if (i === segments.length - 1) btn.setAttribute('aria-current', 'page');
       const target = segments.slice(0, i + 1).join('/');
       const shareName = current.share;
+      btn.dataset.dropShare = shareName;
+      btn.dataset.dropPath = target;
       btn.addEventListener('click', () => { goTo(shareName, target); });
       breadcrumbEl.appendChild(btn);
     });
@@ -788,13 +839,18 @@
     sort: [['path', 'M7 4v13'], ['path', 'M4 14l3 3 3-3'], ['path', 'M17 20V7'], ['path', 'M14 10l3-3 3 3']],
     grid: [['rect', 3, 3, 7, 7, 1.5], ['rect', 14, 3, 7, 7, 1.5], ['rect', 3, 14, 7, 7, 1.5], ['rect', 14, 14, 7, 7, 1.5]],
     list: [['path', 'M9 6h12M9 12h12M9 18h12'], ['path', 'M4 6h.01M4 12h.01M4 18h.01']],
+    details: [['rect', 3, 4, 18, 16, 2], ['path', 'M13 4v16m3-11h2m-2 4h2']],
+    jobs: [['path', 'M3 12a9 9 0 1 1 2.6 6.4M3 7v5h5m4-5v5l3 2']],
     search: [['circle', 11, 11, 7], ['path', 'M20.5 20.5L16.8 16.8']],
     refresh: [['path', 'M21 12a9 9 0 1 1-2.6-6.3'], ['path', 'M21 3v6h-6']],
     chevR: [['path', 'M9 5l7 7-7 7']],
     chevD: [['path', 'M5 9l7 7 7-7']],
     arrowLeft: [['path', 'M19 12H5'], ['path', 'M11 6l-6 6 6 6']],
+    arrowUp: [['path', 'M12 19V5'], ['path', 'M6 11l6-6 6 6']],
     person: [['circle', 12, 8.5, 3.8], ['path', 'M4.5 20a7.5 7.5 0 0 1 15 0']],
     copy: [['rect', 8, 8, 13, 13, 2], ['path', 'M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3']],
+    cut: [['circle', 6, 6, 3], ['circle', 6, 18, 3], ['path', 'M8 8l13 13M8 16L21 3']],
+    paste: [['rect', 8, 3, 8, 4, 1], ['path', 'M8 5H5v16h14V5h-3M8 11h8m-8 4h8']],
     x: [['path', 'M5 5l14 14M19 5L5 19']]
   };
 
@@ -877,7 +933,9 @@
     if (sortMode === 'size') {
       r = (a.size || 0) - (b.size || 0);
     } else if (sortMode === 'date') {
-      r = entryDateOf(a, getDate).localeCompare(entryDateOf(b, getDate));
+      r = typeof a.mtime === 'number' && typeof b.mtime === 'number'
+        ? a.mtime - b.mtime
+        : entryDateOf(a, getDate).localeCompare(entryDateOf(b, getDate));
     } else if (sortMode === 'type') {
       const ea = a.is_dir ? '' : extOf(getName(a));
       const eb = b.is_dir ? '' : extOf(getName(b));
@@ -892,6 +950,11 @@
   }
 
   function fileDate(entry) {
+    if (typeof entry.mtime === 'number' && entry.mtime > 0) {
+      return new Date(entry.mtime * 1000).toLocaleString(undefined, {
+        day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit'
+      });
+    }
     if (typeof entry.modified === 'string') return entry.modified;
     if (typeof entry.mtime === 'string') return entry.mtime;
     return '';
@@ -936,9 +999,12 @@
 
   function applyEntrySelection() {
     // Keep the nodes (and focus) intact across clicks so dblclick can fire.
+    const cutNames = new Set(clipboard.mode === 'cut' && clipboard.share === current.share &&
+      clipboard.path === current.path ? clipboard.entries.map((entry) => entry.name) : []);
     filesWrap.querySelectorAll('[data-entry-name]').forEach((node) => {
       const selected = selectedNames.has(node.dataset.entryName);
       node.classList.toggle('selected', selected);
+      node.classList.toggle('cut-dim', cutNames.has(node.dataset.entryName));
       node.setAttribute(node.tagName === 'TR' ? 'aria-selected' : 'aria-pressed', String(selected));
     });
     updateStatusCount();
@@ -1020,17 +1086,19 @@
         const sizeTd = document.createElement('td');
         sizeTd.className = 'num';
         sizeTd.textContent = isDir ? '—' : formatSize(entry.size);
-        tr.appendChild(sizeTd);
 
         const typeTd = document.createElement('td');
         typeTd.textContent = isDir ? t('folder') : t('file');
-        tr.appendChild(typeTd);
 
         const dateTd = document.createElement('td');
         dateTd.textContent = fileDate(entry) || '—';
-        tr.appendChild(dateTd);
+        tr.append(dateTd, typeTd, sizeTd);
 
-        tr.addEventListener('click', (e) => { selectEntry(entry, e); });
+        tr.draggable = true;
+        tr.addEventListener('click', (e) => {
+          if (e.shiftKey) e.preventDefault();
+          selectEntry(entry, e);
+        });
         tr.addEventListener('contextmenu', (e) => { openEntryMenu(e, entry, entryPath); });
         tr.addEventListener('dblclick', () => { openEntry(entry, entryPath); });
         tr.addEventListener('keydown', (e) => {
@@ -1050,7 +1118,11 @@
         cardName.textContent = entry.name;
         card.appendChild(cardName);
         card.setAttribute('aria-label', isDir ? t('openFolder', { name: entry.name }) : t('downloadNamed', { name: entry.name }));
-        card.addEventListener('click', (e) => { selectEntry(entry, e); });
+        card.draggable = true;
+        card.addEventListener('click', (e) => {
+          if (e.shiftKey) e.preventDefault();
+          selectEntry(entry, e);
+        });
         card.addEventListener('contextmenu', (e) => { openEntryMenu(e, entry, entryPath); });
         card.addEventListener('dblclick', () => { openEntry(entry, entryPath); });
         card.addEventListener('keydown', (e) => {
@@ -1059,9 +1131,7 @@
         iconsGrid.appendChild(card);
       });
     }
-    updateStatusCount();
-    syncActionButtons();
-    renderDetails();
+    applyEntrySelection();
   }
 
   /* ── Listing & download ── */
@@ -1099,10 +1169,10 @@
     }
   }
 
-  async function goTo(share, path) {
+  async function goTo(share, path, options) {
     if (busy) return;
     showFilesView();
-    navigateTo(share, path);
+    navigateTo(share, path, options);
     renderShares();
     renderBreadcrumb();
     await loadList();
@@ -1179,50 +1249,93 @@
     }
   }
 
-  async function uploadFiles(fileList) {
-    if (busy || !current.share) return;
-    const files = Array.from(fileList || []).filter(
-      (f) => f && typeof f.name === 'string',
-    );
-    if (!files.length) return;
+  function uploadFiles(fileList, destShare, destPath) {
+    return uploadItems(Array.from(fileList || [], (file) => ({ file, rel: '' })), destShare, destPath);
+  }
+
+  async function uploadItems(items, destShare = current.share, destPath = current.path, { dirs = [], failures = 0 } = {}) {
+    if (busy || !token || !destShare || viewMode !== 'files') return;
+    if (!items.length && !dirs.length && !failures) return;
     const gen = sessionGen;
+    const validSegment = (name) => name && name !== '.' && name !== '..' && !/[/\\\x00-\x1f\x7f-\x9f]/.test(name);
+    const mkdirs = new Set();
+    const addDirs = (parts) => {
+      for (let i = 1; i <= parts.length; i++) mkdirs.add(parts.slice(0, i).join('/'));
+    };
+    const files = [];
+    let failCount = failures;
+    for (const { file, rel } of items) {
+      const parts = rel ? rel.split('/') : [file.name];
+      if (!parts.every(validSegment) || file.size > MAX_UPLOAD) {
+        failCount++;
+        continue;
+      }
+      const name = parts.pop();
+      addDirs(parts);
+      files.push({ file, name, dir: parts.join('/') });
+    }
+    const fileDirs = new Set(mkdirs);
+    for (const dir of dirs) {
+      const parts = dir.split('/');
+      if (parts.every(validSegment)) addDirs(parts);
+      else failCount++;
+    }
     setBusy(true);
+    const failedDirs = new Set();
+    let madeDirs = 0;
+    for (const dir of mkdirs) {
+      const parent = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
+      if (failedDirs.has(parent)) {
+        failedDirs.add(dir);
+        if (!fileDirs.has(dir)) failCount++;
+        continue;
+      }
+      try {
+        await postJson('/api/mkdir', { share: destShare, path: joinPath(destPath, dir) });
+        madeDirs++;
+      } catch (err) {
+        if (gen !== sessionGen || err?.stale) return;
+        if (err?.status === 409) continue;
+        handleApiError(err);
+        if (gen !== sessionGen) return;
+        failedDirs.add(dir);
+        if (!fileDirs.has(dir)) failCount++;
+      }
+    }
     let okCount = 0;
     let lastName = '';
-    for (const file of files) {
+    for (const { file, name, dir } of files) {
       if (gen !== sessionGen) return;
-      if (file.size > MAX_UPLOAD) {
-        setStatus(t('fileTooLarge'), true);
+      if (failedDirs.has(dir)) {
+        failCount++;
         continue;
       }
       const qs =
-        '?share=' + encodeURIComponent(current.share) +
-        '&path=' + encodeURIComponent(current.path) +
-        '&name=' + encodeURIComponent(file.name);
-      setStatus(t('uploading', { name: file.name }));
+        '?share=' + encodeURIComponent(destShare) +
+        '&path=' + encodeURIComponent(dir ? joinPath(destPath, dir) : destPath) +
+        '&name=' + encodeURIComponent(name);
+      setStatus(t('uploading', { name }));
       try {
         // Raw File body: the browser sets Content-Length automatically.
         // Never logs the token or any credential.
         await fetchJson('/api/upload' + qs, { method: 'POST', body: file });
         okCount++;
-        lastName = file.name;
+        lastName = name;
       } catch (err) {
         if (gen !== sessionGen || (err && err.stale)) return;
+        failCount++;
         handleApiError(err);
       }
     }
     if (gen !== sessionGen) return;
-    uploadInput.value = '';
     setBusy(false);
-    if (okCount) {
+    if ((okCount || madeDirs) && viewMode === 'files' && destShare === current.share && destPath === current.path) {
       await loadList();
-      if (token && gen === sessionGen) {
-        setStatus(
-          files.length === 1
-            ? t('uploaded', { name: lastName })
-            : t('uploadedMany', { count: okCount }),
-        );
-      }
+    }
+    if (token && gen === sessionGen) {
+      setStatus(failCount ? t('uploadPartial', { ok: okCount, fail: failCount }) :
+        okCount === 1 ? t('uploaded', { name: lastName }) :
+        t('uploadedMany', { count: okCount }), !okCount && !!failCount);
     }
   }
 
@@ -1431,6 +1544,8 @@
 
   function renderDetails() {
     detailsPane.textContent = '';
+    detailsPane.hidden = true;
+    if (!detailsPaneOpen) return;
     if (viewMode === 'trash') {
       const entry = getSelectedTrash();
       if (!entry) { detailsPane.hidden = true; return; }
@@ -1466,8 +1581,21 @@
       actions.appendChild(detailsAction(t('purge'), 'trash', () => { purgeEntry(entry, share); }, true));
       detailsPane.appendChild(actions);
     } else {
-      const entry = getSelectedEntry();
-      if (!entry) { detailsPane.hidden = true; return; }
+      const entries = getSelectedEntries();
+      const [entry] = entries;
+      if (!entry) return;
+      if (entries.length > 1) {
+        const title = document.createElement('h3');
+        title.className = 'details-name';
+        title.textContent = t('manySelected', { count: entries.length });
+        const list = document.createElement('dl');
+        list.className = 'details-list';
+        const total = entries.reduce((sum, item) => sum + (item.is_dir ? 0 : item.size || 0), 0);
+        detailRow(list, t('size'), formatSize(total));
+        detailsPane.append(title, list);
+        detailsPane.hidden = false;
+        return;
+      }
       const entryPath = joinPath(current.path, entry.name);
       const basePath = current.path;
       const share = current.share;
@@ -1521,6 +1649,135 @@
      Plain JS state like the trash view: nothing here goes through WASM.
      Copy does NOT auto-navigate to the destination when it finishes. */
   const JOB_ACTIVE = ['queued', 'running', 'cancelling'];
+
+  function selectionSnapshot() {
+    return getSelectedEntries().map(({ name, is_dir }) => ({
+      share: current.share, path: joinPath(current.path, name), name, is_dir
+    }));
+  }
+
+  function clearClipboard() {
+    Object.assign(clipboard, { mode: null, share: '', path: '', entries: [] });
+    syncActionButtons();
+  }
+
+  function rememberSelection(mode) {
+    if (busy || viewMode !== 'files') return;
+    const entries = selectionSnapshot();
+    if (!entries.length) return;
+    Object.assign(clipboard, { mode, ...current, entries });
+    applyEntrySelection();
+  }
+
+  async function pasteSelection(destShare = current.share, destPath = current.path) {
+    if (busy || viewMode !== 'files' || !current.share || !clipboard.mode) return;
+    const copyOnly = clipboard.mode === 'copy';
+    if (copyOnly && clipboard.share.toLowerCase() === destShare.toLowerCase()) {
+      setStatus(t('copySameShareUnsupported'), true);
+      return;
+    }
+    const entries = clipboard.entries;
+    const completed = await moveEntries(entries, destShare, destPath, copyOnly);
+    if (copyOnly || clipboard.entries !== entries || !completed.size) return;
+    clipboard.entries = entries.filter((entry) => !completed.has(entry));
+    if (!clipboard.entries.length) clearClipboard();
+    applyEntrySelection();
+  }
+
+  async function waitForCopy(id, gen) {
+    if (typeof id !== 'string' || !id) return false;
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 120000);
+    try {
+      while (gen === sessionGen && !controller.signal.aborted) {
+        const data = await fetchJson('/api/jobs', { signal: controller.signal });
+        const job = data.jobs.find((item) => item?.id === id);
+        if (job?.state === 'done') return !controller.signal.aborted;
+        if (job?.state === 'error' || job?.state === 'cancelled') return false;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      return false;
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
+  async function moveEntries(entries, destShare, destPath, copyOnly) {
+    const completed = new Set();
+    if (busy || !token || !destShare || !entries.length) return completed;
+    const gen = sessionGen;
+    const normalize = (path) => path.replace(/^\/+|\/+$/g, '').toLowerCase();
+    const parentDir = (path) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
+    const destination = normalize(destPath);
+    const acted = [];
+    let movedCount = 0;
+    let copiedCount = 0;
+    let skipped = 0;
+    let fail = 0;
+    setBusy(true);
+    try {
+      for (const entry of entries) {
+        if (gen !== sessionGen) return completed;
+        const sameShare = entry.share.toLowerCase() === destShare.toLowerCase();
+        const source = normalize(entry.path);
+        const parent = parentDir(source);
+        if (sameShare && (parent === destination ||
+            (entry.is_dir && (destination === source || destination.startsWith(source + '/'))))) {
+          skipped++;
+          continue;
+        }
+        const to = joinPath(destPath, entry.name);
+        if (sameShare && copyOnly) { fail++; continue; }
+        acted.push(entry);
+        try {
+          if (sameShare) {
+            await postJson('/api/rename', { share: entry.share, from: entry.path, to });
+            movedCount++;
+          } else {
+            const result = await postJson('/api/copy', {
+              from_share: entry.share, from_path: entry.path, to_share: destShare, to_path: to
+            });
+            if (!await waitForCopy(result.job_id, gen)) { fail++; continue; }
+            if (gen !== sessionGen) return completed;
+            copiedCount++;
+          }
+          completed.add(entry);
+        } catch (err) {
+          if (gen !== sessionGen || err?.stale) return completed;
+          if (err?.status === 401) {
+            handleApiError(err);
+            return completed;
+          }
+          fail++;
+        }
+      }
+    } finally {
+      if (gen === sessionGen) setBusy(false);
+    }
+    if (gen !== sessionGen) return completed;
+    if (viewMode === 'files' && current.share) {
+      const currentPath = normalize(current.path);
+      const currentShare = current.share.toLowerCase();
+      if ((destShare.toLowerCase() === currentShare && destination === currentPath) ||
+          acted.some((entry) => entry.share.toLowerCase() === currentShare &&
+            parentDir(normalize(entry.path)) === currentPath)) {
+        await loadList();
+      }
+    }
+    if (gen === sessionGen) {
+      const ok = completed.size;
+      const path = destShare + ':/' + destPath.replace(/^\/+/, '');
+      const parts = [];
+      if (fail) parts.push(t('movePartial', { ok, fail }));
+      else {
+        if (movedCount) parts.push(t(movedCount === 1 ? 'movedOne' : 'movedSummary', { count: movedCount, path }));
+        if (copiedCount) parts.push(t(copiedCount === 1 ? 'copiedOne' : 'copiedSummary', { count: copiedCount, path }));
+      }
+      if (skipped) parts.push(t('jobSkipped', { count: skipped }));
+      setStatus(parts.join(' · '), !ok && !!fail);
+    }
+    return completed;
+  }
 
   function copyJoin(dir, name) {
     const d = String(dir || '').replace(/^\/+|\/+$/g, '');
@@ -1750,7 +2007,9 @@
     openJobsPanel();
   });
   $('btn-copy-cancel').addEventListener('click', () => { copyDialog.close(); });
-  copyBtn.addEventListener('click', openCopyPicker);
+  btnCut.addEventListener('click', () => { rememberSelection('cut'); });
+  copyBtn.addEventListener('click', () => { rememberSelection('copy'); });
+  btnPaste.addEventListener('click', () => pasteSelection());
   jobsBtn.addEventListener('click', () => {
     if (jobsOpen) closeJobsPanel();
     else openJobsPanel();
@@ -1762,17 +2021,23 @@
     if (uploadInput.files && uploadInput.files.length) uploadFile();
   });
   $('btn-upload-menu').addEventListener('click', () => { uploadInput.click(); });
+  $('btn-upload-dir-menu').addEventListener('click', () => { dirInput.click(); });
+  dirInput.addEventListener('change', () => {
+    const items = Array.from(dirInput.files, (file) => ({ file, rel: file.webkitRelativePath || file.name }));
+    dirInput.value = '';
+    uploadItems(items);
+  });
   $('btn-upload').addEventListener('click', () => { uploadInput.click(); });
 
-  /* Drag & drop: dropping files anywhere in the window uploads them to the
-     current folder. dragover/drop are always prevented so the browser never
-     navigates to a dropped file. */
+  /* OS files retain the window-wide upload fallback; entry drags need a target. */
   const dropOverlay = document.createElement('div');
   dropOverlay.id = 'drop-overlay';
   dropOverlay.className = 'drop-overlay';
   dropOverlay.hidden = true;
   document.body.appendChild(dropOverlay);
   let dragDepth = 0;
+  let draggedEntries = null;
+  let highlightedDrop = null;
   const hasFiles = (dt) =>
     !!dt &&
     !!dt.types &&
@@ -1783,40 +2048,249 @@
     dropOverlay.hidden = !on;
     if (on) dropOverlay.textContent = t('dropHere');
   }
+  function highlightDrop(node) {
+    if (node === highlightedDrop) return;
+    highlightedDrop?.classList.remove('drop-target');
+    highlightedDrop = node;
+    node?.classList.add('drop-target');
+  }
+
+  function clearDrop() {
+    draggedEntries = null;
+    dragDepth = 0;
+    highlightDrop(null);
+    showDrop(false);
+  }
+
+  function resolveDropTarget(e) {
+    if (viewMode !== 'files') return null;
+    const node = e.target.closest('[data-entry-name]');
+    if (node) {
+      const entry = cachedEntries.find((item) => item.name === node.dataset.entryName);
+      if (entry?.is_dir) return { node, share: current.share, path: joinPath(current.path, entry.name) };
+    }
+    const crumb = e.target.closest('[data-drop-share][data-drop-path]');
+    if (crumb) return { node: crumb, share: crumb.dataset.dropShare, path: crumb.dataset.dropPath };
+    const address = e.target.closest('.address-bar');
+    if (address && current.share) return { node: address, ...current };
+    const share = e.target.closest('.share-btn[data-share]');
+    return share ? { node: share, share: share.dataset.share, path: '' } : null;
+  }
+
+  filesWrap.addEventListener('dragstart', (e) => {
+    const node = e.target.closest('[data-entry-name]');
+    const entry = node && cachedEntries.find((item) => item.name === node.dataset.entryName);
+    if (!entry || !e.dataTransfer) return;
+    if (busy || viewMode !== 'files') { e.preventDefault(); return; }
+    if (!selectedNames.has(entry.name)) selectEntry(entry);
+    draggedEntries = selectionSnapshot();
+    e.dataTransfer.setData('text/plain', draggedEntries.map((item) => item.name).join('\n'));
+    e.dataTransfer.effectAllowed = e.altKey ? 'copy' : 'move';
+    const ghost = document.createElement('div');
+    ghost.className = 'drag-ghost';
+    ghost.setAttribute('aria-hidden', 'true');
+    ghost.style.left = Math.max(0, e.clientX - 12) + 'px';
+    ghost.style.top = Math.max(0, e.clientY - 12) + 'px';
+    ghost.append(iconSpan(fileIconName(entry), 20), document.createTextNode(entry.name));
+    if (draggedEntries.length > 1) {
+      const badge = document.createElement('span');
+      badge.className = 'drag-count';
+      badge.textContent = String(draggedEntries.length);
+      ghost.appendChild(badge);
+    }
+    document.body.appendChild(ghost);
+    e.dataTransfer.setDragImage(ghost, 12, 12);
+    requestAnimationFrame(() => { ghost.remove(); });
+  });
+  document.addEventListener('dragend', clearDrop);
   window.addEventListener('dragenter', (e) => {
     if (!hasFiles(e.dataTransfer)) return;
     e.preventDefault();
+    if (viewMode !== 'files') return;
     dragDepth++;
     if (current.share) showDrop(true);
   });
   window.addEventListener('dragover', (e) => {
-    if (hasFiles(e.dataTransfer)) e.preventDefault();
+    if (!hasFiles(e.dataTransfer) && !draggedEntries) return;
+    e.preventDefault();
+    const target = !busy && resolveDropTarget(e);
+    highlightDrop(target?.node || null);
+    e.dataTransfer.dropEffect = busy || viewMode !== 'files' ? 'none' : !draggedEntries ? 'copy' : !target ? 'none' :
+      e.dataTransfer.effectAllowed === 'copy' ? 'copy' : 'move';
   });
-  window.addEventListener('dragleave', () => {
+  window.addEventListener('dragleave', (e) => {
+    if (highlightedDrop && !highlightedDrop.contains(e.relatedTarget)) highlightDrop(null);
     dragDepth = Math.max(0, dragDepth - 1);
     if (!dragDepth) showDrop(false);
   });
-  window.addEventListener('drop', (e) => {
-    e.preventDefault();
-    dragDepth = 0;
-    showDrop(false);
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-      uploadFiles(e.dataTransfer.files);
+  async function uploadDrop(transfer, { share, path }) {
+    if (busy || !token || !share) return;
+    const gen = sessionGen;
+    // Drag data is only readable during the drop event.
+    const files = Array.from(transfer.files);
+    const roots = Array.from(transfer.items || [], (item) => item.webkitGetAsEntry?.()).filter(Boolean);
+    const items = [];
+    const dirs = [];
+    let failures = 0;
+    async function walk(entry) {
+      if (gen !== sessionGen) return;
+      const rel = entry.fullPath.replace(/^\//, '');
+      try {
+        if (entry.isFile) {
+          const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+          items.push({ file, rel });
+        } else if (entry.isDirectory) {
+          dirs.push(rel);
+          const reader = entry.createReader();
+          while (gen === sessionGen) {
+            const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+            if (!batch.length) break;
+            for (const child of batch) await walk(child);
+          }
+        }
+      } catch {
+        failures++;
+      }
     }
+    for (const root of roots) await walk(root);
+    if (gen !== sessionGen) return;
+    if (!items.length && !dirs.length && files.length) uploadFiles(files, share, path);
+    else uploadItems(items, share, path, { dirs, failures });
+  }
+
+  window.addEventListener('drop', (e) => {
+    const entries = draggedEntries;
+    const files = e.dataTransfer?.files;
+    if (!entries && !files?.length && !hasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    const target = resolveDropTarget(e);
+    clearDrop();
+    if (entries) {
+      if (target) moveEntries(entries, target.share, target.path, e.altKey || e.dataTransfer.effectAllowed === 'copy');
+    } else if (viewMode === 'files') {
+      uploadDrop(e.dataTransfer, target || current);
+    }
+  });
+
+  function freezeColumns(th) {
+    const table = th.closest('table');
+    if (table.style.tableLayout !== 'fixed') {
+      const widths = Array.from(th.parentElement.cells, (cell) => cell.offsetWidth);
+      Array.from(th.parentElement.cells).slice(0, -1).forEach((cell, i) => {
+        cell.style.width = widths[i] + 'px';
+      });
+      table.style.tableLayout = 'fixed';
+    }
+    return table;
+  }
+
+  function resizeColumn(table, th, width) {
+    th.style.width = width + 'px';
+    const fixedWidth = Array.from(th.parentElement.cells).slice(0, -1)
+      .reduce((sum, cell) => sum + parseFloat(cell.style.width), 0);
+    table.style.minWidth = (fixedWidth + 48) + 'px';
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    const th = e.target.closest('[data-col-resize]')?.closest('th');
+    if (!th || !e.isPrimary || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startWidth = th.offsetWidth;
+    const table = freezeColumns(th);
+    const move = (event) => {
+      if (event.pointerId === e.pointerId) {
+        resizeColumn(table, th, Math.max(48, Math.min(1200, startWidth + event.clientX - e.clientX)));
+      }
+    };
+    const finish = (event) => {
+      if (event.pointerId !== e.pointerId) return;
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  });
+
+  document.addEventListener('dblclick', (e) => {
+    const th = e.target.closest('[data-col-resize]')?.closest('th');
+    if (!th) return;
+    const table = freezeColumns(th);
+    const cells = Array.from(table.rows, (row) => row.cells[th.cellIndex]).filter((cell) => cell?.colSpan === 1);
+    const styles = cells.map((cell) => cell.style.whiteSpace);
+    th.style.width = '1px';
+    cells.forEach((cell) => { cell.style.whiteSpace = 'nowrap'; });
+    const width = cells.reduce((max, cell) => Math.max(max, cell.scrollWidth + cell.offsetWidth - cell.clientWidth), 48);
+    cells.forEach((cell, i) => { cell.style.whiteSpace = styles[i]; });
+    resizeColumn(table, th, Math.min(800, width));
+  });
+
+  filesWrap.addEventListener('pointerdown', (e) => {
+    if (busy || viewMode !== 'files' || !current.share || !e.isPrimary || e.button !== 0 ||
+        e.target.closest('[data-entry-name], button, input, a, select, dialog, th, thead')) return;
+    const surface = viewKind === 'details' ? detailsWrap : iconsGrid;
+    const rect = surface.getBoundingClientRect();
+    const left = rect.left + surface.clientLeft;
+    const top = rect.top + surface.clientTop;
+    if (e.clientX < left || e.clientX >= left + surface.clientWidth ||
+        e.clientY < top || e.clientY >= top + surface.clientHeight) return;
+    if (getComputedStyle(surface).position === 'static') surface.style.position = 'relative';
+    const originX = e.clientX - left + surface.scrollLeft;
+    const originY = e.clientY - top + surface.scrollTop;
+    const base = e.ctrlKey || e.metaKey || e.shiftKey ? [...selectedNames] : [];
+    const gen = sessionGen;
+    const box = document.createElement('div');
+    box.className = 'sel-marquee';
+    surface.setPointerCapture(e.pointerId);
+    const update = (event) => {
+      if (event.pointerId !== e.pointerId || busy || gen !== sessionGen || surface.hidden || filesWrap.hidden) return;
+      if (!box.isConnected) surface.appendChild(box);
+      const bounds = surface.getBoundingClientRect();
+      const left = bounds.left + surface.clientLeft;
+      const top = bounds.top + surface.clientTop;
+      const x = Math.max(0, Math.min(event.clientX - left, surface.clientWidth)) + surface.scrollLeft;
+      const y = Math.max(0, Math.min(event.clientY - top, surface.clientHeight)) + surface.scrollTop;
+      Object.assign(box.style, {
+        left: Math.min(originX, x) + 'px', top: Math.min(originY, y) + 'px',
+        width: Math.abs(x - originX) + 'px', height: Math.abs(y - originY) + 'px'
+      });
+      const selection = box.getBoundingClientRect();
+      selectedNames = new Set(base);
+      surface.querySelectorAll('[data-entry-name]').forEach((node) => {
+        const row = node.getBoundingClientRect();
+        if (row.left < Math.min(selection.right, left + surface.clientWidth) &&
+            row.right > Math.max(selection.left, left) &&
+            row.top < Math.min(selection.bottom, top + surface.clientHeight) &&
+            row.bottom > Math.max(selection.top, top)) selectedNames.add(node.dataset.entryName);
+      });
+      if (!selectedNames.has(selectedName)) selectedName = selectedNames.values().next().value || '';
+      applyEntrySelection();
+    };
+    const finish = (event) => {
+      if (event.pointerId !== e.pointerId) return;
+      box.remove();
+      surface.removeEventListener('pointermove', update);
+      surface.removeEventListener('pointerup', finish);
+      surface.removeEventListener('pointercancel', finish);
+      surface.removeEventListener('lostpointercapture', finish);
+    };
+    surface.addEventListener('pointermove', update);
+    surface.addEventListener('pointerup', finish);
+    surface.addEventListener('pointercancel', finish);
+    surface.addEventListener('lostpointercapture', finish);
+  });
+  $('btn-details-pane')?.addEventListener('click', (e) => {
+    detailsPaneOpen = !detailsPaneOpen;
+    e.currentTarget.setAttribute('aria-pressed', String(detailsPaneOpen));
+    renderDetails();
   });
   mkdirBtn.addEventListener('click', createFolder);
   trashBtn.addEventListener('click', openTrash);
-  trashCmdBtn.addEventListener('click', () => {
-    if (viewMode === 'trash') {
-      showFilesView();
-      setStatus(t('ready'));
-    } else {
-      openTrash();
-    }
-  });
   closeTrashBtn.addEventListener('click', () => {
     showFilesView();
-    setStatus(t('ready'));
+    loadList();
   });
   renameBtn.addEventListener('click', () => {
     const entry = getSelectedEntry();
@@ -1857,37 +2331,80 @@
 
   function openEntryMenu(e, entry, entryPath) {
     e.preventDefault();
-    if (busy || viewMode !== 'files') return;
+    if (busy || viewMode !== 'files' || !current.share) return;
     closeAllMenus();
-    if (!selectedNames.has(entry.name)) selectEntry(entry);
+    if (entry && !selectedNames.has(entry.name)) selectEntry(entry);
     const menu = document.createElement('div');
     menu.id = 'ctx-menu';
     menu.className = 'menu ctx-menu';
     menu.setAttribute('role', 'menu');
-    const add = (label, action) => {
+    const add = (parent, label, action, { icon, hint } = {}) => {
       const button = document.createElement('button');
       button.type = 'button';
       button.setAttribute('role', 'menuitem');
-      button.textContent = t(label);
-      button.addEventListener('click', () => {
+      if (icon) button.appendChild(iconSpan(icon, 18));
+      const text = document.createElement('span');
+      text.textContent = t(label);
+      button.appendChild(text);
+      if (hint) {
+        const shortcut = document.createElement('span');
+        shortcut.className = 'ctx-hint';
+        shortcut.textContent = hint;
+        button.appendChild(shortcut);
+      }
+      if (!action) {
+        button.disabled = true;
+        button.classList.add('disabled');
+        button.setAttribute('aria-disabled', 'true');
+      } else button.addEventListener('click', () => {
         closeEntryMenu();
         action();
       });
-      menu.appendChild(button);
+      parent.appendChild(button);
     };
-    if (selectedNames.size === 1) {
-      // On files, opening already downloads the file.
-      add(entry.is_dir ? 'open' : 'download', () => openEntry(entry, entryPath));
-      add('rename', () => renameBtn.click());
-      add('copy', () => copyBtn.click());
+    if (entry) {
+      const single = selectedNames.size === 1;
+      const open = single ? () => openEntry(entry, entryPath) : null;
+      const top = document.createElement('div');
+      top.className = 'ctx-top';
+      top.setAttribute('role', 'group');
+      menu.appendChild(top);
+      add(top, 'open', open, { icon: fileIconName(entry) });
+      add(top, 'cut', () => rememberSelection('cut'), { icon: 'cut' });
+      add(top, 'copy', () => rememberSelection('copy'), { icon: 'copy' });
+      add(top, 'rename', single ? () => renameBtn.click() : null, { icon: 'pencil' });
+      add(top, 'delete', deleteEntry, { icon: 'trash' });
+      if (single || clipboard.mode) {
+        const separator = document.createElement('div');
+        separator.className = 'ctx-sep';
+        separator.setAttribute('role', 'separator');
+        menu.appendChild(separator);
+      }
+      if (single) {
+        add(menu, 'open', open, { hint: 'Enter' });
+        if (!entry.is_dir) add(menu, 'download', () => downloadEntry(entry, entryPath));
+        add(menu, 'copyTo', openCopyPicker);
+      }
     }
-    add('delete', deleteEntry);
+    if (clipboard.mode) {
+      add(menu, 'paste', entry?.is_dir ? () => pasteSelection(current.share, entryPath) : () => pasteSelection(), { hint: 'Ctrl+V' });
+    }
+    if (!entry) {
+      add(menu, 'newFolder', createFolder);
+      add(menu, 'upload', () => uploadInput.click());
+      add(menu, 'uploadFolder', () => dirInput.click());
+      add(menu, 'refresh', loadList);
+    }
     document.body.appendChild(menu);
     const { width, height } = menu.getBoundingClientRect();
     menu.style.left = Math.max(0, Math.min(e.clientX, document.documentElement.clientWidth - width)) + 'px';
     menu.style.top = Math.max(0, Math.min(e.clientY, document.documentElement.clientHeight - height)) + 'px';
-    menu.querySelector('button').focus({ preventScroll: true });
+    menu.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
   }
+
+  filesWrap.addEventListener('contextmenu', (e) => {
+    if (!e.target.closest('[data-entry-name], button, input, a, select, dialog')) openEntryMenu(e);
+  });
 
   function closeAllMenus() {
     closeEntryMenu();
@@ -1904,8 +2421,19 @@
       ev.stopPropagation();
       const willOpen = menu.hidden;
       closeAllMenus();
-      menu.hidden = !willOpen;
-      btn.setAttribute('aria-expanded', String(willOpen));
+      if (!willOpen) return;
+      const rect = btn.getBoundingClientRect();
+      const viewport = document.documentElement;
+      // Inline viewport coordinates override the CSS fallback and escape toolbar clipping.
+      menu.style.position = 'fixed';
+      menu.hidden = false;
+      const width = menu.offsetWidth;
+      const height = menu.offsetHeight;
+      const below = rect.bottom + 4;
+      const above = rect.top - height - 4;
+      menu.style.left = Math.max(8, Math.min(rect.left, viewport.clientWidth - width - 8)) + 'px';
+      menu.style.top = (below + height > viewport.clientHeight - 8 ? Math.max(8, above) : below) + 'px';
+      btn.setAttribute('aria-expanded', 'true');
     });
     menu.addEventListener('click', () => { closeAllMenus(); });
   }
@@ -1914,30 +2442,45 @@
     if (!e.target.closest('.menu-wrap, #ctx-menu')) closeAllMenus();
     else if (!e.target.closest('#ctx-menu')) closeEntryMenu();
   });
-  window.addEventListener('resize', closeEntryMenu);
+  document.querySelector('.command-bar').addEventListener('scroll', closeAllMenus);
+  window.addEventListener('resize', closeAllMenus);
+  window.visualViewport?.addEventListener('resize', closeAllMenus);
   window.addEventListener('scroll', closeEntryMenu, true);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeAllMenus();
-    if (e.defaultPrevented || viewMode !== 'files' || !current.share || copyDialog.open ||
+    if (e.defaultPrevented || !current.share || copyDialog.open ||
         e.target.closest('input, textarea, select, [contenteditable]')) return;
     if (e.key === 'Escape') {
-      if (!selectedNames.size && !selectedName) return;
+      if (!selectedNames.size && !selectedName && !clipboard.mode) return;
+      clearClipboard();
+      if (viewMode !== 'files') return;
       selectedName = '';
       selectedNames.clear();
       applyEntrySelection();
-    } else if (busy) return;
+    } else if (busy || viewMode !== 'files') return;
     else if (e.key === 'F2' && !renameBtn.disabled) {
       e.preventDefault();
       renameBtn.click();
     } else if (e.key === 'Delete' && !deleteCmdBtn.disabled) {
       e.preventDefault();
       deleteEntry();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
-      e.preventDefault();
-      closeEntryMenu();
-      selectedNames = new Set(visibleEntries().map((entry) => entry.name));
-      if (!selectedNames.has(selectedName)) selectedName = selectedNames.values().next().value || '';
-      applyEntrySelection();
+    } else if (e.ctrlKey || e.metaKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'a') {
+        e.preventDefault();
+        closeEntryMenu();
+        selectedNames = new Set(visibleEntries().map((entry) => entry.name));
+        if (!selectedNames.has(selectedName)) selectedName = selectedNames.values().next().value || '';
+        applyEntrySelection();
+      } else if ((key === 'x' || key === 'c') && selectedNames.size) {
+        e.preventDefault();
+        closeEntryMenu();
+        rememberSelection(key === 'x' ? 'cut' : 'copy');
+      } else if (key === 'v' && clipboard.mode) {
+        e.preventDefault();
+        closeEntryMenu();
+        pasteSelection();
+      }
     }
   });
 
@@ -1956,15 +2499,25 @@
     });
   }
 
-  document.querySelectorAll('[data-sort]').forEach((b) => {
-    b.addEventListener('click', () => {
-      const mode = b.getAttribute('data-sort');
-      if (mode === sortMode) sortDir = -sortDir;
-      else { sortMode = mode; sortDir = 1; }
-      updateMenuMarks();
-      renderEntries();
-      renderTrash();
+  function updateSortHeaders() {
+    document.querySelectorAll('th [data-sortkey]').forEach((b) => {
+      const th = b.closest('th');
+      if (b.dataset.sortkey === sortMode) th.setAttribute('aria-sort', sortDir === 1 ? 'ascending' : 'descending');
+      else th.removeAttribute('aria-sort');
     });
+  }
+
+  function setSortMode(mode) {
+    if (mode === sortMode) sortDir = -sortDir;
+    else { sortMode = mode; sortDir = 1; }
+    updateMenuMarks();
+    updateSortHeaders();
+    renderEntries();
+    renderTrash();
+  }
+
+  document.querySelectorAll('[data-sort], [data-sortkey]').forEach((b) => {
+    b.addEventListener('click', () => { setSortMode(b.dataset.sort || b.dataset.sortkey); });
   });
 
   function applyViewKind() {
@@ -2119,6 +2672,7 @@
         catch (err) { wasmDegraded(); }
       }
       jsHistory = [];
+      forwardStack.length = 0;
       current = { share: '', path: '' };
       cachedEntries = [];
       cachedTrash = [];
@@ -2176,6 +2730,18 @@
     }
   });
 
+  btnForward.addEventListener('click', () => {
+    if (btnForward.disabled) return;
+    const { share, path } = forwardStack.pop();
+    goTo(share, path, { preserveForward: true });
+  });
+
+  btnUp.addEventListener('click', () => {
+    if (btnUp.disabled) return;
+    const segments = current.path.split('/').filter(Boolean);
+    goTo(current.share, segments.slice(0, -1).join('/'));
+  });
+
   showHiddenInput.addEventListener('change', renderShares);
 
   langSelect.addEventListener('change', () => {
@@ -2194,6 +2760,7 @@
   fillIcons();
   applyI18n();
   updateMenuMarks();
+  updateSortHeaders();
   applyViewKind();
   renderBreadcrumb();
   renderEntries();

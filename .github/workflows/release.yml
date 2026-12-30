@@ -129,7 +129,7 @@ jobs:
         run: |
           VERSION="${TAG:-$(git describe --tags --always 2>/dev/null || echo dev)}"
           zig build -Dtarget="$TARGET" -Doptimize=ReleaseSafe -Dversion="$VERSION"
-          zig build objects -Dtarget="$TARGET" -Doptimize=ReleaseSafe
+          zig build objects -Dtarget="$TARGET" -Doptimize=ReleaseSafe -Dversion="$VERSION"
           mkdir -p stage
           cp "zig-out/bin/smbwebclient${EXT}" "stage/smbwebclient-${ARCH}-${OS}${EXT}"
           cp zig-out/lib/smbwebclient.o "stage/smbwebclient-${ARCH}-${OS}.o"
@@ -185,8 +185,11 @@ jobs:
           merge-multiple: true
 
       - name: Build native licence and man page
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
         run: |
-          zig build objects -Doptimize=ReleaseSafe
+          VERSION="${TAG:-$(git describe --tags --always 2>/dev/null || echo dev)}"
+          zig build objects -Doptimize=ReleaseSafe -Dversion="$VERSION"
           zig build man
 
       - name: Stage release dist
@@ -275,8 +278,13 @@ jobs:
         run: |
           pre_flag=""
           if [ "$PRERELEASE" = "true" ]; then pre_flag="--prerelease"; fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Draft/native release $TAG already exists; uploading assets (rerun reuse)"
+          existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null || echo missing)"
+          if [ "$existing" = "false" ]; then
+            echo "error: release $TAG already exists and is published; refusing to reuse or redraft it" >&2
+            exit 1
+          fi
+          if [ "$existing" = "true" ]; then
+            echo "Draft release $TAG already exists; uploading assets (rerun reuse)"
             gh release edit "$TAG" --draft=true --repo "$GITHUB_REPOSITORY"
             # A retried draft must not keep assets from an earlier attempt.
             for name in $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do
@@ -363,15 +371,23 @@ jobs:
       # embedded assets; expand:true must never return to packaging/nfpm.yaml).
       - name: Verify packaged binary integrity (deb canary)
         if: steps.gate.outputs.stable == 'true'
+        env:
+          TAG: ${{ needs.assemble.outputs.tag }}
         run: |
-          deb=$(ls out/*.deb | head -1)
-          verify_dir="$(mktemp -d)"
-          dpkg-deb -x "$deb" "$verify_dir"
-          want="$(sha256sum dist/smbwebclient-x86_64-linux | cut -d' ' -f1)"
-          arch="$(dpkg-deb -f "$deb" Architecture)"
-          got="$(sha256sum "$verify_dir/usr/bin/smbwebclient" | cut -d' ' -f1)"
-          echo "deb=$deb arch=$arch staged=$want packaged=$got"
-          [ "$want" = "$got" ]
+          VERSION="${TAG#v}"
+          for pair in "amd64:x86_64-linux" "arm64:aarch64-linux"; do
+            IFS=: read -r goarch asset <<<"$pair"
+            deb="out/smbwebclient_${VERSION}_${goarch}.deb"
+            verify_dir="$(mktemp -d)"
+            dpkg-deb -x "$deb" "$verify_dir"
+            want="$(sha256sum "dist/smbwebclient-${asset}" | cut -d' ' -f1)"
+            arch="$(dpkg-deb -f "$deb" Architecture)"
+            got="$(sha256sum "$verify_dir/usr/bin/smbwebclient" | cut -d' ' -f1)"
+            echo "deb=$deb arch=$arch staged=$want packaged=$got"
+            [ "$arch" = "$goarch" ]
+            [ "$want" = "$got" ]
+            rm -rf "$verify_dir"
+          done
 
       - name: Upload packages to GitHub Release
         if: steps.gate.outputs.stable == 'true'
@@ -426,11 +442,38 @@ jobs:
         run: |
           pkg="${PACKAGES_COUNT:-0}"
           expected=$(( DIST_COUNT + pkg ))
-          count="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
-            --jq "[.[] | select(.tag_name == \"${TAG}\" and .draft == true)] | first | .assets | length")"
+          expected_names="$(
+            for spec in \
+              "x86_64-linux:" "aarch64-linux:" "riscv64-linux:" \
+              "x86_64-macos:" "aarch64-macos:" \
+              "x86_64-windows:.exe" "aarch64-windows:.exe" \
+              "x86_64-freebsd:" "aarch64-freebsd:"; do
+              name="${spec%%:*}"; ext="${spec##*:}"
+              echo "smbwebclient-${name}${ext}"
+              echo "smbwebclient-${name}.o"
+              echo "libsmb2-${name}.a"
+            done
+            echo LICENCE-LGPL-2.1.txt
+            echo LICENSE
+            echo smbwebclient.1.gz
+            echo sha256sums.txt
+            if [ "$pkg" != "0" ]; then
+              VERSION="${TAG#v}"
+              echo "smbwebclient_${VERSION}_amd64.deb"
+              echo "smbwebclient_${VERSION}_arm64.deb"
+              echo "smbwebclient-${VERSION}-1.x86_64.rpm"
+              echo "smbwebclient-${VERSION}-1.aarch64.rpm"
+              echo "smbwebclient_${VERSION}_x86_64.apk"
+              echo "smbwebclient_${VERSION}_aarch64.apk"
+            fi
+          )"
+          actual_names="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | LC_ALL=C sort)"
+          expected_sorted="$(printf '%s' "$expected_names" | LC_ALL=C sort)"
+          count="$(printf '%s' "$actual_names" | grep -c . || true)"
           echo "draft release assets: $count (expected ${DIST_COUNT} staged + ${pkg} packages = ${expected})"
-          if [ "$count" != "$expected" ]; then
-            echo "error: expected ${expected} assets, got $count" >&2
+          if [ "$count" != "$expected" ] || [ "$actual_names" != "$expected_sorted" ]; then
+            echo "error: draft asset set does not match the expected ${expected} files" >&2
+            diff -u <(printf '%s\n' "$expected_sorted") <(printf '%s\n' "$actual_names") >&2 || true
             exit 1
           fi
           mkdir -p verify && cd verify
@@ -441,7 +484,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.assemble.outputs.tag }}
-        run: gh release edit "$TAG" --draft=false
+        run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
 
   # ── Distribution channels (stable tags only) ────────────────────────
   # Every job below skips with a notice on prerelease tags and when its
@@ -535,17 +578,7 @@ jobs:
             end
 
             test do
-              # No --version flag: smoke-test `serve` on an ephemeral port.
-              port = free_port
-              pid = spawn({ "SMBWEBCLIENT_PORT" => port.to_s },
-                (bin/"smbwebclient").to_s, "serve", out: File::NULL, err: File::NULL)
-              begin
-                body = shell_output("curl --retry 20 --retry-connrefused --retry-delay 0 -fsS http://127.0.0.1:#{port}/")
-                assert_match "SMB", body
-              ensure
-                Process.kill("TERM", pid)
-                Process.wait(pid)
-              end
+              assert_match "smbwebclient #{version}", shell_output("#{bin}/smbwebclient --version")
             end
           end
           FORMULA
@@ -740,10 +773,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # Requires catalog/smbwebclient.json in vmvarela/package-distribution
-      # (external, pending separate authorization); until then this step fails
-      # only when NPM_TRUSTED_PUBLISHING is enabled.
-      - uses: vmvarela/package-distribution/.github/actions/prepare-native@186e110155aad9ff89b442a7ba6b241a8b9eb582
+      # Requires catalog/smbwebclient.json in vmvarela/package-distribution.
+      # Bump the pin below to the merge commit that adds that catalog entry
+      # before enabling NPM_TRUSTED_PUBLISHING.
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@5a83c2999214a763cd70ce95457840f8ab261647
         if: steps.gate.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -956,3 +989,95 @@ jobs:
             -f event_type=update-smbwebclient \
             -F client_payload[version]="${VERSION}"
           echo "Dispatched update-smbwebclient v${VERSION} to vmvarela/apk-packages"
+
+  # ── PyPI wheels (stable tags only) ────────────────────────────────────
+  # Wheels are built from the verified release even when publishing is off,
+  # so the packaging path is rehearsed on every stable release.
+  build-pypi:
+    name: Build PyPI wheels
+    needs: [assemble, publish]
+    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+          TAG: ${{ needs.assemble.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping PyPI wheel build (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.gate.outputs.run == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@5a83c2999214a763cd70ce95457840f8ab261647
+        if: steps.gate.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          project: smbwebclient
+          channel: pypi
+          version: ${{ github.ref_name }}
+          out: wheels
+
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          name: pypi-wheels
+          path: wheels/*.whl
+          if-no-files-found: error
+
+  # Configure the PyPI Trusted Publisher for release.yml and environment
+  # pypi, then set PYPI_TRUSTED_PUBLISHING=true. No API token needed.
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build-pypi
+    if: ${{ vars.PYPI_TRUSTED_PUBLISHING == 'true' }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-wheels
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  # ── OCI image on GHCR (stable tags, opt-in) ───────────────────────────
+  # The image entrypoint is the binary itself with no arguments, which
+  # serves on loopback inside the container: run it with host networking
+  # (`docker run --network host`) until the binary gains an explicit bind
+  # option. Opt-in via vars.OCI_PUBLISHING=true for that reason.
+  publish-oci:
+    name: Publish OCI image (amd64/arm64)
+    needs: [assemble, publish]
+    if: ${{ github.event_name == 'push' && needs.assemble.outputs.skip == 'false' && needs.assemble.outputs.prerelease != 'true' && vars.OCI_PUBLISHING == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@5a83c2999214a763cd70ce95457840f8ab261647
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          project: smbwebclient
+          channel: oci
+          version: ${{ github.ref_name }}
+          out: oci-context
+          publish-oci: 'true'

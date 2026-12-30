@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [next, master]
+  pull_request:
+    branches: [next, master]
+  workflow_dispatch:
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Zig dependency updater tests
+        if: runner.os == 'Linux'
+        run: python3 -B -m unittest discover -s .github/actions/zig-deps/tests -p 'test_zig_deps_*.py'
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.os == 'Windows' && '~/AppData/Local/zig' || '~/.cache/zig' }}
+          key: zig-cache-${{ matrix.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: zig-cache-${{ matrix.os }}-
+
+      - name: Unit tests
+        run: zig build test --summary all
+
+      - name: Build release
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: CLI smoke (--help / --version)
+        shell: bash
+        run: |
+          bin=zig-out/bin/smbwebclient
+          if [[ "$RUNNER_OS" == "Windows" ]]; then bin+=.exe; fi
+          test -s "$bin"
+          "$bin" --help | grep -q "Usage:"
+          "$bin" --version | grep -q "^smbwebclient "
+
+      # The pin below (package-distribution main, first commit containing
+      # catalog/smbwebclient.json) must be bumped whenever the catalog there
+      # changes; the pinned catalog is read from that repository, not this
+      # checkout.
+      - name: Test PyPI wheel installation
+        uses: vmvarela/package-distribution/.github/actions/smoke-wheel@5a83c2999214a763cd70ce95457840f8ab261647
+        with:
+          project: smbwebclient
+          binary: ${{ runner.os == 'Windows' && 'zig-out/bin/smbwebclient.exe' || 'zig-out/bin/smbwebclient' }}
+
+  e2e:
+    name: End-to-end (Samba)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/zig
+          key: zig-cache-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: zig-cache-${{ runner.os }}-
+
+      - name: Build release
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Build disposable Samba test image
+        run: docker build -t smbwebclient-test-samba:bookworm-local -f test/Dockerfile.samba test/
+
+      - name: Run end-to-end suite
+        env:
+          SMBWEBCLIENT_E2E_BIN: ${{ github.workspace }}/zig-out/bin/smbwebclient
+        run: ./test/e2e.sh
+
+  cross-compile:
+    name: Cross-compile (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-linux-musl
+          - aarch64-linux-musl
+          - riscv64-linux-musl
+          - x86_64-macos
+          - aarch64-macos
+          - x86_64-windows-gnu
+          - aarch64-windows-gnu
+          - x86_64-freebsd
+          - aarch64-freebsd
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/zig
+          key: zig-cache-cross-${{ matrix.target }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: zig-cache-cross-${{ matrix.target }}-
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -o pipefail
+          zig build -Dtarget="$TARGET" -Doptimize=ReleaseSafe 2>&1 | tee build.log
+          binary=zig-out/bin/smbwebclient
+          if [[ "$TARGET" == *-windows-* ]]; then binary+=.exe; fi
+          test -s "$binary"
+          file "$binary"
+          if grep -Eq '(^|[[:space:]])error:|may lead to undefined behaviour' build.log; then
+            echo "Compiler reported an error or undefined-behavior warning"
+            exit 1
+          fi
