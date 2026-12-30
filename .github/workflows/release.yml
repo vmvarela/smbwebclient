@@ -136,7 +136,7 @@ jobs:
           cp zig-out/lib/libsmb2.a "stage/libsmb2-${ARCH}-${OS}.a"
 
       - name: Upload target artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zig-target-${{ matrix.arch }}-${{ matrix.os }}
           path: stage/
@@ -264,7 +264,7 @@ jobs:
         run: echo "count=$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zig-release-dist
           path: dist/
@@ -1029,7 +1029,7 @@ jobs:
           version: ${{ github.ref_name }}
           out: wheels
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.gate.outputs.run == 'true'
         with:
           name: pypi-wheels
