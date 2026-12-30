@@ -37,13 +37,26 @@ shasum -a 256 -c sha256sums.txt    # or: sha256sum -c sha256sums.txt
 
 ## Usage
 
-The `serve` subcommand is required:
+Just run the binary — it starts the server and opens your browser:
 
 ```bash
-./smbwebclient-x86_64-linux serve
-./smbwebclient-x86_64-macos serve
-smbwebclient-x86_64-windows.exe serve
+./smbwebclient-x86_64-linux
+./smbwebclient-x86_64-macos
+smbwebclient-x86_64-windows.exe
 ```
+
+Other commands:
+
+```bash
+./smbwebclient-x86_64-linux serve        # start without opening a browser
+./smbwebclient-x86_64-linux --discover   # find SMB servers on the local network
+./smbwebclient-x86_64-linux --help       # show help
+./smbwebclient-x86_64-linux --version    # show version
+```
+
+On the login screen, **Find on local network** lists the SMB servers
+announced on your LAN; pick one and sign in. Servers that do not announce
+themselves will not appear — you can always type the address manually.
 
 The server listens on `127.0.0.1` (port 8080 by default). Set
 `SMBWEBCLIENT_PORT` to choose another port:

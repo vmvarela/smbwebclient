@@ -182,5 +182,24 @@ pub fn build(b: *std.Build) void {
         server_tests_mod.addAnonymousImport("app_wasm", .{ .root_source_file = wasm_lp });
         const server_tests = b.addTest(.{ .root_module = server_tests_mod });
         test_step.dependOn(&b.addRunArtifact(server_tests).step);
+
+        const cli_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/cli.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(cli_tests).step);
+
+        const discover_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/discover.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(discover_tests).step);
     }
 }

@@ -6,7 +6,7 @@ smbwebclient - web-based SMB/CIFS file browser on loopback
 
 # SYNOPSIS
 
-*smbwebclient* serve
+*smbwebclient* [*serve*|*--discover*|*-h*|*--help*|*-V*|*--version*]
 
 # DESCRIPTION
 
@@ -14,11 +14,14 @@ smbwebclient - web-based SMB/CIFS file browser on loopback
 It is a single native binary (Zig) with an embedded web UI and a statically
 linked libsmb2.
 
-The server listens on loopback only (*127.0.0.1*) and serves plain HTTP.
-The subcommand *serve* is required. There are no other subcommands and no
-_--help_ or _--version_ flags: invoking the binary without *serve*, or with
-extra arguments, prints a usage line and exits with status 2.
+Running the binary with no arguments starts the server and opens the
+default browser. The *serve* subcommand starts the server without opening
+a browser. *--discover* searches the local network for SMB servers and
+prints what it finds. *-h*/*--help* prints a short help text and
+*-V*/*--version* prints the version; both exit immediately. Any other
+arguments print the help text to standard error and exit with status 2.
 
+The server listens on loopback only (*127.0.0.1*) and serves plain HTTP.
 Press Ctrl-C to stop the server.
 
 The binary prints a startup banner with its embedded version and the URL,
@@ -26,8 +29,24 @@ and a warning that HTTP is unencrypted.
 
 # OPTIONS
 
+(no subcommand)
+	Start the HTTP server on *127.0.0.1* and open the default browser.
+
 *serve*
-	Start the HTTP server on *127.0.0.1*.
+	Start the HTTP server on *127.0.0.1* without opening a browser.
+
+*--discover*
+	Search the local network for SMB servers via mDNS/DNS-SD
+	(the _smb._tcp service)
+	and print the name and address of each one found. Servers that do
+	not announce themselves are not listed; connect to them manually
+	in the browser instead.
+
+*-h*, *--help*
+	Print a short help text to standard output and exit.
+
+*-V*, *--version*
+	Print the version string to standard output and exit.
 
 # ENVIRONMENT
 
@@ -46,7 +65,15 @@ rewrite *Host* and *Origin* to the local loopback address and port.
 
 # EXAMPLES
 
-Start the server on the default port:
+Start the server and open the browser:
+
+	smbwebclient
+
+Find SMB servers on the local network:
+
+	smbwebclient --discover
+
+Start the server on the default port without opening a browser:
 
 	smbwebclient serve
 

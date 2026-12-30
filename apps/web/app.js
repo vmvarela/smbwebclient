@@ -16,6 +16,13 @@
       password: 'Contraseña',
       login: 'Entrar',
       connecting: 'Conectando…',
+      findServers: 'Buscar en la red local',
+      searchingServers: 'Buscando…',
+      searchingServersHint: 'Buscando servidores en tu red local. Esto puede tardar unos segundos.',
+      noServersFound: 'No se encontraron servidores. Puedes escribir la dirección manualmente.',
+      oneServerFound: '1 servidor encontrado',
+      serversFound: '{count} servidores encontrados',
+      error429: 'Demasiadas solicitudes. Espera unos segundos e inténtalo de nuevo.',
       shares: 'Recursos compartidos',
       showHidden: 'Mostrar ocultos e IPC',
       back: '← Atrás',
@@ -129,6 +136,13 @@
       password: 'Password',
       login: 'Sign in',
       connecting: 'Connecting…',
+      findServers: 'Find servers on your local network',
+      searchingServers: 'Searching…',
+      searchingServersHint: 'Searching for servers on your local network. This may take a few seconds.',
+      noServersFound: 'No servers found. You can type the address manually.',
+      oneServerFound: '1 server found',
+      serversFound: '{count} servers found',
+      error429: 'Too many requests. Wait a few seconds and try again.',
       shares: 'Shared resources',
       showHidden: 'Show hidden and IPC',
       back: '← Back',
@@ -261,6 +275,11 @@
   const domainInput = $('domain');
   const userInput = $('user');
   const passwordInput = $('password');
+  const discoverBtn = $('btn-discover');
+  const discoverLabel = $('discover-label');
+  const discoverResults = $('discover-results');
+  const discoverNote = $('discover-note');
+  const discoverList = $('discover-list');
   const langSelect = $('lang-select');
   const sharesList = $('shares-list');
   const showHiddenInput = $('show-hidden');
@@ -551,6 +570,7 @@
         400: t('error400'),
         404: t('error404'),
         409: t('conflict'),
+        429: t('error429'),
         503: t('error503')
       };
       const msg =
@@ -1749,6 +1769,111 @@
     });
   });
 
+  /* ── Find servers on the local network (login screen) ──
+     GET /api/discover may take a few seconds (LAN scan) and may return
+     an empty list. Clicking a result only fills #server and moves focus
+     to #user: it never submits the login form. Server names/addresses
+     are untrusted: textContent only. */
+  let discoverBusy = false;
+  let discoverSearched = false;
+  let discoveredServers = [];
+  let discoveredSelected = '';
+  let discoverErrorText = '';
+
+  function renderDiscover() {
+    discoverBtn.disabled = discoverBusy;
+    discoverBtn.setAttribute('aria-busy', String(discoverBusy));
+    discoverLabel.textContent = discoverBusy ? t('searchingServers') : t('findServers');
+    discoverList.textContent = '';
+    discoverNote.hidden = true;
+    discoverNote.className = 'net-note';
+    discoverNote.textContent = '';
+    if (!discoverSearched) {
+      discoverResults.hidden = true;
+      return;
+    }
+    discoverResults.hidden = false;
+    if (discoverBusy) {
+      discoverNote.textContent = t('searchingServersHint');
+      discoverNote.hidden = false;
+    } else if (discoverErrorText) {
+      discoverNote.classList.add('net-error');
+      discoverNote.textContent = discoverErrorText;
+      discoverNote.hidden = false;
+    } else if (!discoveredServers.length) {
+      discoverNote.textContent = t('noServersFound');
+      discoverNote.hidden = false;
+    } else {
+      discoverNote.textContent =
+        discoveredServers.length === 1
+          ? t('oneServerFound')
+          : t('serversFound', { count: discoveredServers.length });
+      discoverNote.hidden = false;
+      discoveredServers.forEach((server) => {
+        const li = document.createElement('li');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        const isSelected = server.address === discoveredSelected;
+        btn.className = 'net-server-row' + (isSelected ? ' selected' : '');
+        btn.setAttribute('aria-pressed', String(isSelected));
+        btn.appendChild(iconSpan('drive', 18));
+        const text = document.createElement('span');
+        text.className = 'net-server-text';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'net-server-name';
+        nameEl.textContent = server.name;
+        const addrEl = document.createElement('span');
+        addrEl.className = 'net-server-address';
+        addrEl.textContent = server.address;
+        text.appendChild(nameEl);
+        text.appendChild(addrEl);
+        btn.appendChild(text);
+        btn.addEventListener('click', () => {
+          discoveredSelected = server.address;
+          serverInput.value = server.address;
+          renderDiscover();
+          userInput.focus();
+        });
+        li.appendChild(btn);
+        discoverList.appendChild(li);
+      });
+    }
+  }
+
+  discoverBtn.addEventListener('click', async () => {
+    if (discoverBusy) return;
+    discoverBusy = true;
+    discoverSearched = true;
+    discoveredServers = [];
+    discoveredSelected = '';
+    discoverErrorText = '';
+    renderDiscover();
+    try {
+      const data = await fetchJson('/api/discover');
+      discoveredServers = (data && Array.isArray(data.servers) ? data.servers : [])
+        .filter((s) => s && typeof s.address === 'string' && s.address.trim())
+        .map((s) => ({
+          name: typeof s.name === 'string' && s.name.trim() ? s.name.trim() : s.address.trim(),
+          address: s.address.trim()
+        }));
+    } catch (err) {
+      if (err && err.stale) return;
+      discoverErrorText =
+        err && err.message ? err.message : t('genericError', { status: (err && err.status) || 0 });
+    } finally {
+      discoverBusy = false;
+      renderDiscover();
+    }
+  });
+
+  // Typing a different address by hand drops the stale selected-row mark.
+  serverInput.addEventListener('input', () => {
+    if (discoveredSelected && serverInput.value.trim() !== discoveredSelected) {
+      discoveredSelected = '';
+      renderDiscover();
+    }
+  });
+
   /* ── Login / logout ──
      The password goes straight to the API over fetch and never enters
      WASM; only the returned token is handed over with set_token. */
@@ -1849,6 +1974,7 @@
     renderEntries();
     renderTrash();
     renderDetails();
+    renderDiscover();
     if (wasmSettled && !wasmOk) showWasmNotice();
   });
 

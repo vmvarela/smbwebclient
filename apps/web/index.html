@@ -30,6 +30,16 @@
             <h2 data-i18n="loginTitle">Conectar a un servidor SMB</h2>
             <p class="subtitle" data-i18n="loginSubtitle">Introduce los datos del servidor. Tu contraseña solo se usa para iniciar sesión.</p>
 
+            <div class="net-find">
+              <button id="btn-discover" class="net-find-btn" type="button" aria-controls="discover-results" aria-busy="false">
+                <span data-icon="search"></span><span id="discover-label" data-i18n="findServers">Buscar en la red local</span>
+              </button>
+              <div id="discover-results" class="net-results" aria-live="polite" hidden>
+                <p id="discover-note" class="net-note" hidden></p>
+                <ul id="discover-list" class="net-list"></ul>
+              </div>
+            </div>
+
             <div class="field">
               <label for="server" data-i18n="server">Servidor</label>
               <input id="server" name="server" type="text" required

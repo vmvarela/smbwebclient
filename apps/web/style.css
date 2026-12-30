@@ -200,6 +200,67 @@ button.primary:hover:not(:disabled) { background: var(--accent-dark); }
 button.danger { color: var(--error); }
 button.danger:hover:not(:disabled) { background: var(--error-soft); }
 
+/* Find servers on the local network (login card, above the manual fields) */
+.net-find {
+  margin-bottom: 1rem;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.net-find-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  padding: 0.5rem 0.8rem;
+}
+
+.net-find-btn:hover:not(:disabled) { background: var(--surface-hover); }
+.net-find-btn:active:not(:disabled) { background: var(--surface-press); }
+
+.net-results { margin-top: 0.6rem; display: flex; flex-direction: column; gap: 0.45rem; }
+
+.net-note { margin: 0; color: var(--ink-dim); font-size: 0.88rem; overflow-wrap: anywhere; }
+.net-note.net-error { color: var(--error); font-weight: 600; }
+
+.net-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.net-server-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+}
+
+.net-server-row:hover:not(:disabled) { background: var(--surface-hover); }
+.net-server-row:active:not(:disabled) { background: var(--surface-press); }
+.net-server-row.selected { background: var(--accent-soft); border-color: var(--accent); }
+.net-server-row .icon { margin-right: 0; color: var(--ink-dim); }
+.net-server-row.selected .icon { color: var(--accent); }
+
+.net-server-text { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
+.net-server-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.net-server-address { color: var(--ink-dim); font-size: 0.85rem; overflow-wrap: anywhere; }
+
 /* ── Explorer chrome ── */
 #app-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 

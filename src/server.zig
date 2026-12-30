@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const smb = @import("smb.zig");
+const discover = @import("discover.zig");
 const web = @import("web_assets.zig");
 
 const max_connection_threads: u32 = 16;
@@ -181,6 +182,20 @@ const login_lockout_ms: i64 = 30_000;
 var login_mu: std.Io.Mutex = .init;
 var login_failures: u32 = 0;
 var login_blocked_until_ms: i64 = 0;
+
+// /api/discover cooldown: one LAN scan per window, process-global like login.
+const discover_cooldown_ms: i64 = 5_000;
+var discover_mu: std.Io.Mutex = .init;
+var discover_next_allowed_ms: i64 = 0;
+
+fn tryClaimDiscover(io: std.Io) bool {
+    const now = nowMs(io);
+    discover_mu.lockUncancelable(io);
+    defer discover_mu.unlock(io);
+    if (now < discover_next_allowed_ms) return false;
+    discover_next_allowed_ms = now + discover_cooldown_ms;
+    return true;
+}
 
 fn loginBlocked(io: std.Io) bool {
     const now = nowMs(io);
@@ -692,6 +707,7 @@ fn route(
             return respondError(req, alloc, .forbidden, "forbidden");
         }
         if (std.mem.eql(u8, path, "/api/login")) return handleLogin(req, io, alloc);
+        if (std.mem.eql(u8, path, "/api/discover")) return handleDiscover(req, io, alloc);
         if (std.mem.eql(u8, path, "/api/list")) return handleList(req, io, alloc, query);
         if (std.mem.eql(u8, path, "/api/download")) return handleDownload(req, io, alloc, query);
         if (std.mem.eql(u8, path, "/api/logout")) return handleLogout(req, io, alloc);
@@ -957,6 +973,24 @@ fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
 
     const LoginResp = struct { token: []const u8, shares: []const smb.Share };
     return respondJson(req, alloc, .ok, LoginResp{ .token = token_hex[0..], .shares = shares });
+}
+
+fn handleDiscover(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
+    if (req.head.method != .GET) return respondError(req, alloc, .bad_request, "bad request");
+    // Unauthenticated like /api/login, but behind the same Host/Origin gate in
+    // route(); the cooldown keeps a local caller from scanning non-stop.
+    if (!tryClaimDiscover(io)) return respondError(req, alloc, .too_many_requests, "too many requests");
+    const servers = discover.discover(alloc, io, 4_000) catch
+        return respondError(req, alloc, .bad_gateway, "request failed");
+    defer {
+        for (servers) |s| {
+            alloc.free(s.name);
+            alloc.free(s.address);
+        }
+        alloc.free(servers);
+    }
+    const Resp = struct { servers: []const discover.Found };
+    return respondJson(req, alloc, .ok, Resp{ .servers = servers });
 }
 
 fn handleList(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
