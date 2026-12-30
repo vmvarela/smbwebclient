@@ -1,9 +1,11 @@
 /* Windows-gnu-only shim (see build.zig): libsmb2's compat.h expects
-   random/srandom/getlogin_r/writev/readv from the CRT or its own inline
+   srandom/getlogin_r/writev/readv from the CRT or its own inline
    helpers, but zig's bundled mingw runtime lacks some of them. Bodies
    mirror compat.h's WSASend/WSARecv inline versions. */
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <bcrypt.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <stddef.h>
@@ -13,12 +15,14 @@ struct iovec {
     size_t iov_len;
 };
 
-int random(void) {
-    return rand();
+void smbwebclient_random_buf(void *buf, size_t len) {
+    if (len == 0) return;
+    if (len > ULONG_MAX || BCryptGenRandom(NULL, buf, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        abort();
 }
 
 void srandom(unsigned int seed) {
-    srand(seed);
+    (void)seed; /* libsmb2 seeds its fallback even when using a system RNG. */
 }
 
 int getlogin_r(char *buf, size_t size) {

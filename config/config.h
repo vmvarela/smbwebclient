@@ -17,6 +17,10 @@
 #define STDC_HEADERS 1
 
 #if defined(_WIN32) || defined(_WINDOWS)
+#include <stddef.h>
+void smbwebclient_random_buf(void *buf, size_t len);
+#define arc4random_buf smbwebclient_random_buf
+#define HAVE_ARC4RANDOM_BUF 1
 #define HAVE_STDINT_H 1
 #define HAVE_FCNTL_H 1
 #define HAVE_LINGER 1

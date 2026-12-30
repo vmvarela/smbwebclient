@@ -45,6 +45,7 @@ const ShareEnumReply = extern struct {
     share_info: extern union { info_1: [*]const ShareInfo1 },
 };
 
+extern "c" fn smb2_random_bytes(buf: [*]u8, len: usize) c_int;
 extern "c" fn smb2_init_context() ?*Context;
 extern "c" fn smb2_destroy_context(ctx: *Context) void;
 extern "c" fn smb2_get_error(ctx: *Context) [*:0]const u8;
@@ -1522,4 +1523,11 @@ test "copyStagingPath: sibling name derived from nonce" {
     defer alloc.free(staging);
     try std.testing.expectEqualStrings("dir\\sub\\.smbwebclient-copy-0123456789abcdef0123456789abcdef", staging);
     try std.testing.expect(isCopyTempName(lastSegment(staging)));
+}
+
+test "Windows libsmb2 uses the system RNG" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var bytes: [32]u8 = undefined;
+    // libsmb2 returns -1 when it takes the weak fallback path.
+    try std.testing.expectEqual(@as(c_int, 0), smb2_random_bytes(&bytes, bytes.len));
 }
