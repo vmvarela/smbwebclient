@@ -49,8 +49,8 @@ else
   hash_cmd=(sha256sum)
 fi
 check_sums() {
-  (cd "$DIST" && "${hash_cmd[@]}" -c --quiet SHA256SUMS >/dev/null)
-  echo "==> dist SHA256SUMS verified ($1)"
+  (cd "$DIST" && "${hash_cmd[@]}" -c --quiet sha256sums.txt >/dev/null)
+  echo "==> dist sha256sums.txt verified ($1)"
 }
 check_sums "before"
 

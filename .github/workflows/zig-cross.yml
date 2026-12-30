@@ -2,9 +2,9 @@ name: Zig Cross-Compile
 
 on:
   push:
-    branches: [next, master, main]
+    branches: [next]
   pull_request:
-    branches: [next, master, main]
+    branches: [next]
   workflow_dispatch:
 
 env:

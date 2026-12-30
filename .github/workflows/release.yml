@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build and upload artifacts without creating a GitHub release"
+        description: "Rehearsal only: build and relink-check without creating, package or distributing a release"
         type: boolean
         default: true
 
@@ -21,11 +21,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build & publish Zig release
+  build:
+    name: Build & stage draft release
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      skip: ${{ steps.guard.outputs.skip }}
+      tag: ${{ steps.guard.outputs.tag }}
+      prerelease: ${{ steps.guard.outputs.prerelease }}
+      dist_count: ${{ steps.assets.outputs.count }}
     steps:
       - name: Check release tag
         id: guard
@@ -70,6 +75,12 @@ jobs:
           key: zig-cache-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
           restore-keys: zig-cache-${{ runner.os }}-
 
+      - name: Install scdoc (to generate man page)
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y scdoc
+
       - name: Build release artifacts
         if: steps.guard.outputs.skip != 'true'
         run: ./packaging/release-local.sh
@@ -77,6 +88,11 @@ jobs:
       - name: LGPL relink test
         if: steps.guard.outputs.skip != 'true'
         run: ./test/relink-lgpl.sh
+
+      - name: Record staged asset count
+        id: assets
+        if: steps.guard.outputs.skip != 'true'
+        run: echo "count=$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifacts
         if: steps.guard.outputs.skip != 'true'
@@ -94,25 +110,679 @@ jobs:
         run: |
           pre_flag=""
           if [ "$PRERELEASE" = "true" ]; then pre_flag="--prerelease"; fi
-          gh release create "$TAG" dist/* --draft --generate-notes $pre_flag
-
-      - name: Verify 21 draft assets
-        if: github.event_name == 'push' && steps.guard.outputs.skip == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.guard.outputs.tag }}
-        run: |
-          count="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
-            --jq "[.[] | select(.tag_name == \"${TAG}\" and .draft == true)] | first | .assets | length")"
-          echo "draft release assets: $count"
-          if [ "$count" != "21" ]; then
-            echo "error: expected 21 assets, got $count" >&2
-            exit 1
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Draft/native release $TAG already exists; uploading assets (rerun reuse)"
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --draft --generate-notes $pre_flag
           fi
 
-      - name: Publish release
-        if: github.event_name == 'push' && steps.guard.outputs.skip == 'false'
+  packages:
+    name: Build Linux packages (deb/rpm/apk)
+    needs: build
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      packages_count: ${{ steps.pkgcount.outputs.count }}
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping Linux packages (receivers reject prereleases)"
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.gate.outputs.stable == 'true'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download release artifacts
+        if: steps.gate.outputs.stable == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: zig-release-dist
+          path: dist
+
+      - name: Install nfpm
+        if: steps.gate.outputs.stable == 'true'
+        run: |
+          NFPM_VERSION=2.45.1
+          curl -sfL -o /tmp/nfpm.tar.gz \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+
+      - name: Build Linux packages
+        if: steps.gate.outputs.stable == 'true'
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          mkdir -p out
+          for spec in \
+            "deb:amd64:x86_64-linux" \
+            "deb:arm64:aarch64-linux" \
+            "rpm:amd64:x86_64-linux" \
+            "rpm:arm64:aarch64-linux" \
+            "apk:amd64:x86_64-linux" \
+            "apk:arm64:aarch64-linux"; do
+            IFS=: read -r format goarch asset <<<"$spec"
+            work="pkg-work/${format}-${goarch}"
+            rm -rf "$work" && mkdir -p "$work"
+            cp "dist/smbwebclient-${asset}" "$work/smbwebclient"
+            chmod +x "$work/smbwebclient"
+            cp dist/LICENSE dist/LICENCE-LGPL-2.1.txt dist/smbwebclient.1.gz "$work/"
+            (cd "$work" && BINPATH=smbwebclient VERSION="$VERSION" GOARCH="$goarch" \
+              nfpm package -p "$format" \
+                -f "$GITHUB_WORKSPACE/packaging/nfpm.yaml" \
+                -t "$GITHUB_WORKSPACE/out")
+          done
+          ls -l out
+
+      # C1 acceptance (gate pass 7): the packaged binary must be byte-identical
+      # to the staged one (guards against nfpm content expansion of ${...} in
+      # embedded assets; expand:true must never return to packaging/nfpm.yaml).
+      - name: Verify packaged binary integrity (deb canary)
+        if: steps.gate.outputs.stable == 'true'
+        run: |
+          deb=$(ls out/*.deb | head -1)
+          verify_dir="$(mktemp -d)"
+          dpkg-deb -x "$deb" "$verify_dir"
+          want="$(sha256sum dist/smbwebclient-x86_64-linux | cut -d' ' -f1)"
+          arch="$(dpkg-deb -f "$deb" Architecture)"
+          got="$(sha256sum "$verify_dir/usr/bin/smbwebclient" | cut -d' ' -f1)"
+          echo "deb=$deb arch=$arch staged=$want packaged=$got"
+          [ "$want" = "$got" ]
+
+      - name: Upload packages to GitHub Release
+        if: steps.gate.outputs.stable == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.guard.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Record package count
+        id: pkgcount
+        run: |
+          count=0
+          if [ -d out ]; then
+            count="$(find out -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          fi
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+
+  checksums:
+    name: Regenerate sha256sums.txt over all release assets
+    needs: [build, packages]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Regenerate and upload sha256sums.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          mkdir -p assets && cd assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir .
+          rm -f sha256sums.txt
+          sha256sum -- * | sort -k2 > sha256sums.txt
+          wc -l sha256sums.txt
+          gh release upload "$TAG" sha256sums.txt --repo "$GITHUB_REPOSITORY" --clobber
+
+  publish:
+    name: Verify assets & publish release
+    needs: [build, packages, checksums]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Verify release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          DIST_COUNT: ${{ needs.build.outputs.dist_count }}
+          PACKAGES_COUNT: ${{ needs.packages.outputs.packages_count }}
+        run: |
+          pkg="${PACKAGES_COUNT:-0}"
+          expected=$(( DIST_COUNT + pkg ))
+          count="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+            --jq "[.[] | select(.tag_name == \"${TAG}\" and .draft == true)] | first | .assets | length")"
+          echo "draft release assets: $count (expected ${DIST_COUNT} staged + ${pkg} packages = ${expected})"
+          if [ "$count" != "$expected" ]; then
+            echo "error: expected ${expected} assets, got $count" >&2
+            exit 1
+          fi
+          mkdir -p verify && cd verify
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir .
+          sha256sum --check sha256sums.txt
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: gh release edit "$TAG" --draft=false
+
+  # ── Distribution channels (stable tags only) ────────────────────────
+  # Every job below skips with a notice on prerelease tags and when its
+  # secret/variable is absent; it never fails for a missing secret.
+
+  update-homebrew:
+    name: Update Homebrew tap
+    needs: [build, publish]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HAS_HOMEBREW_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN != '' }}
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping Homebrew (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip notice (missing secret)
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_HOMEBREW_TOKEN != 'true' }}
+        run: echo "::notice::PACKAGE_DISTRIBUTION_TOKEN secret not set; skipping Homebrew tap update"
+
+      - name: Download release artifacts
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_HOMEBREW_TOKEN == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: zig-release-dist
+          path: artifacts
+
+      - name: Generate formula and push to tap
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_HOMEBREW_TOKEN == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+
+          SHA_MACOS_ARM64=$(sha256sum artifacts/smbwebclient-aarch64-macos | awk '{print $1}')
+          SHA_MACOS_X64=$(sha256sum artifacts/smbwebclient-x86_64-macos   | awk '{print $1}')
+          SHA_LINUX_ARM64=$(sha256sum artifacts/smbwebclient-aarch64-linux | awk '{print $1}')
+          SHA_LINUX_X64=$(sha256sum artifacts/smbwebclient-x86_64-linux   | awk '{print $1}')
+          SHA_MAN=$(sha256sum artifacts/smbwebclient.1.gz             | awk '{print $1}')
+
+          cat > smbwebclient.rb <<'FORMULA'
+          class Smbwebclient < Formula
+            desc "Web-based SMB/CIFS file browser on loopback"
+            homepage "https://github.com/vmvarela/smbwebclient"
+            version "__VERSION__"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/vmvarela/smbwebclient/releases/download/v__VERSION__/smbwebclient-aarch64-macos"
+                sha256 "__SHA_MACOS_ARM64__"
+              end
+              on_intel do
+                url "https://github.com/vmvarela/smbwebclient/releases/download/v__VERSION__/smbwebclient-x86_64-macos"
+                sha256 "__SHA_MACOS_X64__"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/vmvarela/smbwebclient/releases/download/v__VERSION__/smbwebclient-aarch64-linux"
+                sha256 "__SHA_LINUX_ARM64__"
+              end
+              on_intel do
+                url "https://github.com/vmvarela/smbwebclient/releases/download/v__VERSION__/smbwebclient-x86_64-linux"
+                sha256 "__SHA_LINUX_X64__"
+              end
+            end
+
+            resource "man" do
+              url "https://github.com/vmvarela/smbwebclient/releases/download/v__VERSION__/smbwebclient.1.gz"
+              sha256 "__SHA_MAN__"
+            end
+
+            def install
+              bin.install Dir["smbwebclient-*"].first => "smbwebclient"
+              resource("man").stage { man1.install Dir["*"].first => "smbwebclient.1.gz" }
+            end
+
+            test do
+              # No --version flag: smoke-test `serve` on an ephemeral port.
+              port = free_port
+              pid = spawn({ "SMBWEBCLIENT_PORT" => port.to_s },
+                (bin/"smbwebclient").to_s, "serve", out: File::NULL, err: File::NULL)
+              begin
+                body = shell_output("curl --retry 20 --retry-connrefused --retry-delay 0 -fsS http://127.0.0.1:#{port}/")
+                assert_match "SMB", body
+              ensure
+                Process.kill("TERM", pid)
+                Process.wait(pid)
+              end
+            end
+          end
+          FORMULA
+
+          sed -i "s/__VERSION__/${VERSION}/g"                 smbwebclient.rb
+          sed -i "s/__SHA_MACOS_ARM64__/${SHA_MACOS_ARM64}/g" smbwebclient.rb
+          sed -i "s/__SHA_MACOS_X64__/${SHA_MACOS_X64}/g"     smbwebclient.rb
+          sed -i "s/__SHA_LINUX_ARM64__/${SHA_LINUX_ARM64}/g" smbwebclient.rb
+          sed -i "s/__SHA_LINUX_X64__/${SHA_LINUX_X64}/g"     smbwebclient.rb
+          sed -i "s/__SHA_MAN__/${SHA_MAN}/g"                 smbwebclient.rb
+
+          echo "==> Generated formula for smbwebclient ${VERSION}:"
+          cat smbwebclient.rb
+
+          CURRENT_SHA=$(gh api "repos/vmvarela/homebrew-tap/contents/Formula/smbwebclient.rb" \
+            --jq '.sha' 2>/dev/null || echo "")
+
+          if [ -n "${CURRENT_SHA}" ]; then
+            gh api "repos/vmvarela/homebrew-tap/contents/Formula/smbwebclient.rb" \
+              --method PUT \
+              -f "message=smbwebclient ${VERSION}" \
+              -f "content=$(base64 -w0 smbwebclient.rb)" \
+              -f "sha=${CURRENT_SHA}"
+          else
+            gh api "repos/vmvarela/homebrew-tap/contents/Formula/smbwebclient.rb" \
+              --method PUT \
+              -f "message=smbwebclient ${VERSION}" \
+              -f "content=$(base64 -w0 smbwebclient.rb)"
+          fi
+
+  update-aur:
+    name: Update AUR package
+    needs: [build, publish]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # Deliberate deviation from sql-pipe: AUR skips when no SSH key exists.
+      HAS_AUR_KEY: ${{ secrets.PACKAGE_SSH_KEY != '' }}
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping AUR (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip notice (missing key)
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_AUR_KEY != 'true' }}
+        run: echo "::notice::PACKAGE_SSH_KEY secret not set; skipping AUR update"
+
+      - name: Download release artifacts
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_AUR_KEY == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: zig-release-dist
+          path: artifacts
+
+      - name: Generate PKGBUILD
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_AUR_KEY == 'true' }}
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+
+          SHA_X86_64=$(sha256sum artifacts/smbwebclient-x86_64-linux | awk '{print $1}')
+          SHA_AARCH64=$(sha256sum artifacts/smbwebclient-aarch64-linux | awk '{print $1}')
+          SHA_LICENSE=$(sha256sum artifacts/LICENSE | awk '{print $1}')
+          SHA_LGPL=$(sha256sum artifacts/LICENCE-LGPL-2.1.txt | awk '{print $1}')
+
+          cat > PKGBUILD <<'PKGEOF'
+          # Maintainer: vmvarela <vmvarela@gmail.com>
+          pkgname=smbwebclient
+          pkgver=__VERSION__
+          pkgrel=1
+          pkgdesc="Web-based SMB/CIFS file browser on loopback (single binary Zig)"
+          arch=('x86_64' 'aarch64')
+          url="https://github.com/vmvarela/smbwebclient"
+          license=('MIT' 'LGPL-2.1')
+          provides=("${pkgname}")
+          conflicts=("${pkgname}")
+
+          source=("${pkgname}-${pkgver}.LICENSE::https://github.com/vmvarela/smbwebclient/releases/download/v${pkgver}/LICENSE"
+                  "${pkgname}-${pkgver}.LGPL::https://github.com/vmvarela/smbwebclient/releases/download/v${pkgver}/LICENCE-LGPL-2.1.txt")
+          sha256sums=('__SHA_LICENSE__' '__SHA_LGPL__')
+
+          source_x86_64=("${pkgname}-${pkgver}-x86_64::https://github.com/vmvarela/smbwebclient/releases/download/v${pkgver}/smbwebclient-x86_64-linux")
+          sha256sums_x86_64=('__SHA_X86_64__')
+
+          source_aarch64=("${pkgname}-${pkgver}-aarch64::https://github.com/vmvarela/smbwebclient/releases/download/v${pkgver}/smbwebclient-aarch64-linux")
+          sha256sums_aarch64=('__SHA_AARCH64__')
+
+          package() {
+              install -Dm755 "${pkgname}-${pkgver}-${CARCH}" "${pkgdir}/usr/bin/${pkgname}"
+              install -Dm644 "${pkgname}-${pkgver}.LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+              install -Dm644 "${pkgname}-${pkgver}.LGPL" "${pkgdir}/usr/share/licenses/${pkgname}/LICENCE-LGPL-2.1.txt"
+          }
+          PKGEOF
+
+          sed -i "s/__VERSION__/${VERSION}/g"         PKGBUILD
+          sed -i "s/__SHA_LICENSE__/${SHA_LICENSE}/g" PKGBUILD
+          sed -i "s/__SHA_LGPL__/${SHA_LGPL}/g"       PKGBUILD
+          sed -i "s/__SHA_X86_64__/${SHA_X86_64}/g"   PKGBUILD
+          sed -i "s/__SHA_AARCH64__/${SHA_AARCH64}/g" PKGBUILD
+
+          echo "==> Generated PKGBUILD for smbwebclient ${VERSION}:"
+          cat PKGBUILD
+
+      - name: Publish to AUR
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_AUR_KEY == 'true' }}
+        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        with:
+          pkgname: smbwebclient
+          pkgbuild: ./PKGBUILD
+          commit_username: vmvarela
+          commit_email: vmvarela@gmail.com
+          ssh_private_key: ${{ secrets.PACKAGE_SSH_KEY }}
+          commit_message: "Update to ${{ needs.build.outputs.tag }}"
+
+  update-winget:
+    name: Update WinGet manifest
+    needs: [build, publish]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HAS_WINGET_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN != '' }}
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping WinGet (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip notice (missing secret)
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_WINGET_TOKEN != 'true' }}
+        run: echo "::notice::PACKAGE_DISTRIBUTION_TOKEN secret not set; skipping WinGet update"
+
+      - name: Submit WinGet manifest
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_WINGET_TOKEN == 'true' }}
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: vmvarela.smbwebclient
+          installers-regex: 'smbwebclient-.*-windows\.exe$'
+          token: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
+
+  publish-npm:
+    name: Publish to npm
+    needs: [build, publish]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check stable tag and trusted publishing
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping npm publish (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$NPM_TRUSTED_PUBLISHING" != "true" ]; then
+            echo "::notice::vars.NPM_TRUSTED_PUBLISHING is not 'true'; skipping npm publish"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        if: steps.gate.outputs.run == 'true'
+        with:
+          persist-credentials: false
+
+      # Requires catalog/smbwebclient.json in vmvarela/package-distribution
+      # (external, pending separate authorization); until then this step fails
+      # only when NPM_TRUSTED_PUBLISHING is enabled.
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@186e110155aad9ff89b442a7ba6b241a8b9eb582
+        if: steps.gate.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          project: smbwebclient
+          channel: npm
+          version: ${{ github.ref_name }}
+          out: npm-pkg
+
+      - name: Publish to npm
+        if: steps.gate.outputs.run == 'true'
+        run: npm publish ./npm-pkg --provenance --access public
+
+  update-scoop:
+    name: Update Scoop bucket
+    needs: [build, publish]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HAS_SCOOP_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN != '' }}
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping Scoop (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip notice (missing secret)
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_SCOOP_TOKEN != 'true' }}
+        run: echo "::notice::PACKAGE_DISTRIBUTION_TOKEN secret not set; skipping Scoop update"
+
+      - name: Dispatch to scoop-bucket
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_SCOOP_TOKEN == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          gh api repos/vmvarela/scoop-bucket/dispatches \
+            --method POST \
+            -f event_type=update-smbwebclient \
+            -F client_payload[version]="${VERSION}"
+          echo "Dispatched update-smbwebclient v${VERSION} to vmvarela/scoop-bucket"
+
+  update-nix:
+    name: Update Nix package
+    needs: [build, publish]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HAS_NIX_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN != '' }}
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping Nix (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip notice (missing secret)
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_NIX_TOKEN != 'true' }}
+        run: echo "::notice::PACKAGE_DISTRIBUTION_TOKEN secret not set; skipping Nix update"
+
+      - name: Dispatch to nix-packages
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_NIX_TOKEN == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          gh api repos/vmvarela/nix-packages/dispatches \
+            --method POST \
+            -f event_type=update-smbwebclient \
+            -F client_payload[version]="${VERSION}"
+          echo "Dispatched update-smbwebclient v${VERSION} to vmvarela/nix-packages"
+
+  update-apt:
+    name: Update APT repository
+    needs: [build, publish]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HAS_APT_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN != '' }}
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping APT (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip notice (missing secret)
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_APT_TOKEN != 'true' }}
+        run: echo "::notice::PACKAGE_DISTRIBUTION_TOKEN secret not set; skipping APT update"
+
+      - name: Dispatch to apt-packages
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_APT_TOKEN == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          gh api repos/vmvarela/apt-packages/dispatches \
+            --method POST \
+            -f event_type=update-smbwebclient \
+            -F client_payload[version]="${VERSION}"
+          echo "Dispatched update-smbwebclient v${VERSION} to vmvarela/apt-packages"
+
+  update-rpm:
+    name: Update RPM repository
+    needs: [build, publish]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HAS_RPM_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN != '' }}
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping RPM (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip notice (missing secret)
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_RPM_TOKEN != 'true' }}
+        run: echo "::notice::PACKAGE_DISTRIBUTION_TOKEN secret not set; skipping RPM update"
+
+      - name: Dispatch to rpm-packages
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_RPM_TOKEN == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          gh api repos/vmvarela/rpm-packages/dispatches \
+            --method POST \
+            -f event_type=update-smbwebclient \
+            -F client_payload[version]="${VERSION}"
+          echo "Dispatched update-smbwebclient v${VERSION} to vmvarela/rpm-packages"
+
+  update-apk:
+    name: Update APK repository
+    needs: [build, publish]
+    if: github.event_name == 'push' && needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HAS_APK_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN != '' }}
+    steps:
+      - name: Check stable tag
+        id: gate
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "::notice::Prerelease $TAG: skipping APK (receivers reject prereleases)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip notice (missing secret)
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_APK_TOKEN != 'true' }}
+        run: echo "::notice::PACKAGE_DISTRIBUTION_TOKEN secret not set; skipping APK update"
+
+      - name: Dispatch to apk-packages
+        if: ${{ steps.gate.outputs.run == 'true' && env.HAS_APK_TOKEN == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGE_DISTRIBUTION_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          gh api repos/vmvarela/apk-packages/dispatches \
+            --method POST \
+            -f event_type=update-smbwebclient \
+            -F client_payload[version]="${VERSION}"
+          echo "Dispatched update-smbwebclient v${VERSION} to vmvarela/apk-packages"

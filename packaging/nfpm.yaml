@@ -1,0 +1,66 @@
+# nfpm package configuration for smbwebclient
+# Generates .deb, .rpm and .apk packages.
+#
+# Environment variables (expanded by nfpm):
+#   VERSION  — release version without leading "v" (e.g. "3.1.0")
+#   GOARCH   — nfpm architecture token:
+#                amd64 → x86_64 binaries  (deb: amd64,  rpm: x86_64)
+#                arm64 → aarch64 binaries (deb: arm64,  rpm: aarch64)
+#                arm7  → armv7 binaries   (deb: armhf,  rpm: armv7hl)
+#                386   → x86 binaries     (deb: i386,   rpm: i686)
+#   BINPATH  — path to the staged binary, relative to the working directory
+#              (e.g. "smbwebclient"). The working directory must also contain
+#              ./LICENSE and ./LICENCE-LGPL-2.1.txt (staged from the repo).
+#
+# Invocation (from the staging directory):
+#   BINPATH=smbwebclient VERSION=3.1.0 GOARCH=amd64 nfpm package -p deb -f packaging/nfpm.yaml -t dist/
+#   BINPATH=smbwebclient VERSION=3.1.0 GOARCH=amd64 nfpm package -p rpm -f packaging/nfpm.yaml -t dist/
+#   BINPATH=smbwebclient VERSION=3.1.0 GOARCH=amd64 nfpm package -p apk -f packaging/nfpm.yaml -t dist/
+
+name: smbwebclient
+arch: "${GOARCH}"
+version: "${VERSION}"
+maintainer: vmvarela <vmvarela@gmail.com>
+description: Web-based SMB/CIFS file browser on loopback (single binary Zig)
+homepage: https://github.com/vmvarela/smbwebclient
+license: MIT
+
+contents:
+  - src: "${BINPATH}"
+    dst: /usr/bin/smbwebclient
+    file_info:
+      mode: 0755
+
+  # Man page — gzipped under /usr/share/man/man1/
+  - src: ./smbwebclient.1.gz
+    dst: /usr/share/man/man1/smbwebclient.1.gz
+    file_info:
+      mode: 0644
+
+  # LICENSE — Debian policy: copyright under /usr/share/doc/<pkg>/
+  - src: ./LICENSE
+    dst: /usr/share/doc/smbwebclient/copyright
+    packager: deb
+
+  # LICENSE — RPM convention
+  - src: ./LICENSE
+    dst: /usr/share/licenses/smbwebclient/LICENSE
+    packager: rpm
+
+  # LICENSE — APK convention
+  - src: ./LICENSE
+    dst: /usr/share/licenses/smbwebclient/LICENSE
+    packager: apk
+
+  # LGPL licence for the statically linked libsmb2
+  - src: ./LICENCE-LGPL-2.1.txt
+    dst: /usr/share/doc/smbwebclient/LICENCE-LGPL-2.1.txt
+    packager: deb
+
+  - src: ./LICENCE-LGPL-2.1.txt
+    dst: /usr/share/licenses/smbwebclient/LICENCE-LGPL-2.1.txt
+    packager: rpm
+
+  - src: ./LICENCE-LGPL-2.1.txt
+    dst: /usr/share/licenses/smbwebclient/LICENCE-LGPL-2.1.txt
+    packager: apk

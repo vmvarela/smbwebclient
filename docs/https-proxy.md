@@ -66,8 +66,6 @@ El backend debe arrancarse con el mismo `SMBWEBCLIENT_PORT`.
 
 - El backend no debe exponerse directamente en `0.0.0.0`; si se necesita
   acceso directo, usar un túnel SSH o redes de confianza.
-- No uses el `Caddyfile` de la raíz del repo: es la configuración legacy del
-  backend PHP/FrankenPHP.
 
 ## Limitación conocida: origen real y exposición remota
 

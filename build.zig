@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
     const native = target.result.cpu.arch == builtin.cpu.arch and
         target.result.os.tag == builtin.target.os.tag;
 
-    // libsmb2 static library, same 7.0.0 pin/workarounds as spike/.
+    // libsmb2 static library, 7.0.0 pin (build.zig.zon) with the config/ workarounds.
     const dep = b.dependency("libsmb2", .{ .target = target, .optimize = optimize });
     const lib_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     const lib = b.addLibrary(.{ .name = "smb2", .linkage = .static, .root_module = lib_mod });
@@ -133,6 +133,19 @@ pub fn build(b: *std.Build) void {
     objects_step.dependOn(&install_obj.step);
     const install_licence = b.addInstallFileWithDir(dep.path("LICENCE-LGPL-2.1.txt"), .lib, "LICENCE-LGPL-2.1.txt");
     objects_step.dependOn(&install_licence.step);
+
+    // Man page from scdoc source into zig-out/share/man/man1/smbwebclient.1.gz.
+    const man_step = b.step("man", "Generate gzipped man page from man/smbwebclient.1.scd (needs scdoc)");
+    const build_man = b.addSystemCommand(&.{
+        "bash", "-c",
+        \\if ! command -v scdoc >/dev/null 2>&1 || ! command -v gzip >/dev/null 2>&1; then
+        \\  echo "error: scdoc and gzip are required to build the man page" >&2
+        \\  exit 1
+        \\fi
+        \\mkdir -p zig-out/share/man/man1
+        \\scdoc < man/smbwebclient.1.scd | gzip -c > zig-out/share/man/man1/smbwebclient.1.gz
+    });
+    man_step.dependOn(&build_man.step);
 
     const test_step = b.step("test", "Run unit tests (native)");
     if (native) {
