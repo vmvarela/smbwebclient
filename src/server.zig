@@ -179,8 +179,10 @@ var trash_mu: std.Io.Mutex = .init;
 
 const login_max_failures: u32 = 5;
 const login_lockout_ms: i64 = 30_000;
+const login_failure_window_ms: i64 = 60_000;
 var login_mu: std.Io.Mutex = .init;
 var login_failures: u32 = 0;
+var login_window_start_ms: i64 = 0;
 var login_blocked_until_ms: i64 = 0;
 
 // /api/discover cooldown: one LAN scan per window, process-global like login.
@@ -203,9 +205,10 @@ fn loginBlocked(io: std.Io) bool {
     defer login_mu.unlock(io);
     if (login_blocked_until_ms > now) return true;
     if (login_blocked_until_ms != 0) {
-        // Lockout window elapsed: reset the consecutive-failure budget.
+        // Lockout window elapsed: reset the failure budget.
         login_blocked_until_ms = 0;
         login_failures = 0;
+        login_window_start_ms = 0;
     }
     return false;
 }
@@ -215,6 +218,10 @@ fn loginRecordFailure(io: std.Io) void {
     login_mu.lockUncancelable(io);
     defer login_mu.unlock(io);
     if (login_blocked_until_ms > now) return;
+    if (login_window_start_ms == 0 or now - login_window_start_ms > login_failure_window_ms) {
+        login_window_start_ms = now;
+        login_failures = 0;
+    }
     if (login_failures < login_max_failures) login_failures += 1;
     if (login_failures >= login_max_failures) {
         login_blocked_until_ms = now + login_lockout_ms;
@@ -222,10 +229,17 @@ fn loginRecordFailure(io: std.Io) void {
 }
 
 fn loginRecordSuccess(io: std.Io) void {
+    // A success must NOT reset the failure budget: interleaving one valid
+    // login would otherwise bypass the lockout indefinitely. Failures only
+    // expire with the window (loginRecordFailure) or an elapsed lockout.
+    const now = nowMs(io);
     login_mu.lockUncancelable(io);
     defer login_mu.unlock(io);
-    login_failures = 0;
-    login_blocked_until_ms = 0;
+    if (login_blocked_until_ms != 0 and login_blocked_until_ms <= now) {
+        login_blocked_until_ms = 0;
+        login_failures = 0;
+        login_window_start_ms = 0;
+    }
 }
 
 const JobState = enum { queued, running, cancelling, done, @"error", cancelled };
@@ -729,6 +743,8 @@ fn route(
             const headers = [_]std.http.Header{
                 .{ .name = "content-type", .value = asset.content_type },
                 nosniff_header,
+                csp_header,
+                xfo_header,
                 static_cache_header,
             };
             try req.respond(asset.content, .{ .status = .ok, .keep_alive = false, .extra_headers = &headers });
@@ -738,6 +754,8 @@ fn route(
     const not_found_headers = [_]std.http.Header{
         .{ .name = "content-type", .value = "text/plain; charset=utf-8" },
         nosniff_header,
+        csp_header,
+        xfo_header,
     };
     try req.respond("not found", .{
         .status = .not_found,
@@ -748,11 +766,17 @@ fn route(
 
 const ErrBody = struct { @"error": []const u8 };
 const nosniff_header = std.http.Header{ .name = "x-content-type-options", .value = "nosniff" };
+// Clickjacking guard: the app must never render inside a foreign frame; without
+// this an attacker page could iframe loopback and drive the authenticated UI.
+const csp_header = std.http.Header{ .name = "content-security-policy", .value = "frame-ancestors 'none'" };
+const xfo_header = std.http.Header{ .name = "x-frame-options", .value = "DENY" };
 const api_cache_header = std.http.Header{ .name = "cache-control", .value = "no-store" };
 const static_cache_header = std.http.Header{ .name = "cache-control", .value = "no-cache" };
 const json_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "application/json" },
     nosniff_header,
+    csp_header,
+    xfo_header,
     api_cache_header,
 };
 
@@ -1036,6 +1060,8 @@ fn handleDownload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allo
         .{ .name = "content-type", .value = "application/octet-stream" },
         .{ .name = "content-disposition", .value = disposition },
         nosniff_header,
+        csp_header,
+        xfo_header,
         api_cache_header,
     };
     var wbuf: [32 * 1024]u8 = undefined;
@@ -1122,12 +1148,6 @@ fn deletedByField(alloc: std.mem.Allocator, creds: *const Creds) ![]u8 {
     return smb.sanitizeUtf8(alloc, raw) catch error.OutOfMemory;
 }
 
-fn drainBody(req: *std.http.Server.Request) void {
-    var tmp: [16 * 1024]u8 = undefined;
-    const reader = req.readerExpectContinue(&tmp) catch return;
-    _ = reader.discardRemaining() catch {};
-}
-
 fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     const creds = switch (authRequest(req, io, alloc)) {
@@ -1159,7 +1179,9 @@ fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
 
     var upload = smb.openUpload(alloc, toSmb(&creds), share, path, name, temp_name) catch |err| {
         if (err == error.Conflict) {
-            drainBody(req);
+            // Do not drain the body: the connection closes right after this
+            // response, and draining would let the client pin a connection
+            // slot for up to max_upload_bytes of forced reads.
             return respondError(req, alloc, .conflict, "conflict");
         }
         return respondSmbError(req, alloc, err);

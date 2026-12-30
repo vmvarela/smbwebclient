@@ -575,7 +575,7 @@ pub fn list(allocator: std.mem.Allocator, creds: Creds, share: []const u8, path:
             .name = try sanitizeUtf8(allocator, raw),
             .is_dir = ent.st.smb2_type == SMB2_TYPE_DIRECTORY,
             .size = ent.st.smb2_size,
-            .mtime = @intCast(ent.st.smb2_mtime),
+            .mtime = saturateMtime(ent.st.smb2_mtime),
         });
     }
     return entries.toOwnedSlice(allocator);
@@ -1488,6 +1488,20 @@ test "isCopyTempName: prefix case-insensitive, 32 lowercase hex" {
     try std.testing.expect(!isCopyTempName(".smbwebclient-copy-0123456789abcdef0123456789abcdef0"));
     try std.testing.expect(!isCopyTempName(".smbwebclient-tmp-0123456789abcdef"));
     try std.testing.expect(!isCopyTempName("copy-0123456789abcdef0123456789abcdef"));
+}
+
+/// A broken/hostile server can report mtime with the high bit set; casting
+/// that to i64 would panic and abort the whole process. Clamp to 0 instead.
+fn saturateMtime(v: u64) i64 {
+    return if (v > std.math.maxInt(i64)) 0 else @intCast(v);
+}
+
+test "saturateMtime clamps hostile values instead of panicking" {
+    try std.testing.expectEqual(@as(i64, 0), saturateMtime(0));
+    try std.testing.expectEqual(@as(i64, 1_700_000_000), saturateMtime(1_700_000_000));
+    try std.testing.expectEqual(std.math.maxInt(i64), saturateMtime(std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(i64, 0), saturateMtime(@as(u64, std.math.maxInt(i64)) + 1));
+    try std.testing.expectEqual(@as(i64, 0), saturateMtime(std.math.maxInt(u64)));
 }
 
 test "validNewName rejects copy staging prefix and accepts legitimate names" {
