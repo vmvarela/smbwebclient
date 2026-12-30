@@ -84,6 +84,8 @@
       commands: 'Comandos',
       new: 'Nuevo',
       uploadFile: 'Subir fichero',
+      dropHere: 'Suelta los archivos para subirlos aquí',
+      uploadedMany: '{count} archivos subidos.',
       open: 'Abrir',
       sort: 'Ordenar',
       sortName: 'Nombre',
@@ -204,6 +206,8 @@
       commands: 'Commands',
       new: 'New',
       uploadFile: 'Upload file',
+      dropHere: 'Drop files here to upload them',
+      uploadedMany: '{count} files uploaded.',
       open: 'Open',
       sort: 'Sort',
       sortName: 'Name',
@@ -1106,38 +1110,56 @@
     }
   }
 
-  async function uploadFile() {
+  async function uploadFiles(fileList) {
     if (busy || !current.share) return;
-    const file = uploadInput.files && uploadInput.files[0];
-    if (!file) return;
-    if (file.size > MAX_UPLOAD) {
-      setStatus(t('fileTooLarge'), true);
-      return;
-    }
-    const qs =
-      '?share=' + encodeURIComponent(current.share) +
-      '&path=' + encodeURIComponent(current.path) +
-      '&name=' + encodeURIComponent(file.name);
+    const files = Array.from(fileList || []).filter(
+      (f) => f && typeof f.name === 'string',
+    );
+    if (!files.length) return;
     const gen = sessionGen;
     setBusy(true);
-    setStatus(t('uploading', { name: file.name }));
-    let ok = false;
-    try {
-      // Raw File body: the browser sets Content-Length automatically.
-      // Never logs the token or any credential.
-      await fetchJson('/api/upload' + qs, { method: 'POST', body: file });
-      ok = true;
-    } catch (err) {
-      if (gen !== sessionGen || (err && err.stale)) return;
-      handleApiError(err);
+    let okCount = 0;
+    let lastName = '';
+    for (const file of files) {
+      if (gen !== sessionGen) return;
+      if (file.size > MAX_UPLOAD) {
+        setStatus(t('fileTooLarge'), true);
+        continue;
+      }
+      const qs =
+        '?share=' + encodeURIComponent(current.share) +
+        '&path=' + encodeURIComponent(current.path) +
+        '&name=' + encodeURIComponent(file.name);
+      setStatus(t('uploading', { name: file.name }));
+      try {
+        // Raw File body: the browser sets Content-Length automatically.
+        // Never logs the token or any credential.
+        await fetchJson('/api/upload' + qs, { method: 'POST', body: file });
+        okCount++;
+        lastName = file.name;
+      } catch (err) {
+        if (gen !== sessionGen || (err && err.stale)) return;
+        handleApiError(err);
+      }
     }
     if (gen !== sessionGen) return;
     uploadInput.value = '';
     setBusy(false);
-    if (ok) {
+    if (okCount) {
       await loadList();
-      if (token && gen === sessionGen) setStatus(t('uploaded', { name: file.name }));
+      if (token && gen === sessionGen) {
+        setStatus(
+          files.length === 1
+            ? t('uploaded', { name: lastName })
+            : t('uploadedMany', { count: okCount }),
+        );
+      }
     }
+  }
+
+  async function uploadFile() {
+    await uploadFiles(uploadInput.files);
+    uploadInput.value = '';
   }
 
   async function createFolder() {
@@ -1653,6 +1675,48 @@
     if (uploadInput.files && uploadInput.files.length) uploadFile();
   });
   $('btn-upload-menu').addEventListener('click', () => { uploadInput.click(); });
+  $('btn-upload').addEventListener('click', () => { uploadInput.click(); });
+
+  /* Drag & drop: dropping files anywhere in the window uploads them to the
+     current folder. dragover/drop are always prevented so the browser never
+     navigates to a dropped file. */
+  const dropOverlay = document.createElement('div');
+  dropOverlay.id = 'drop-overlay';
+  dropOverlay.className = 'drop-overlay';
+  dropOverlay.hidden = true;
+  document.body.appendChild(dropOverlay);
+  let dragDepth = 0;
+  const hasFiles = (dt) =>
+    !!dt &&
+    !!dt.types &&
+    (dt.types.includes
+      ? dt.types.includes('Files')
+      : Array.from(dt.types).includes('Files'));
+  function showDrop(on) {
+    dropOverlay.hidden = !on;
+    if (on) dropOverlay.textContent = t('dropHere');
+  }
+  window.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepth++;
+    if (current.share) showDrop(true);
+  });
+  window.addEventListener('dragover', (e) => {
+    if (hasFiles(e.dataTransfer)) e.preventDefault();
+  });
+  window.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) showDrop(false);
+  });
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    showDrop(false);
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      uploadFiles(e.dataTransfer.files);
+    }
+  });
   mkdirBtn.addEventListener('click', createFolder);
   trashBtn.addEventListener('click', openTrash);
   trashCmdBtn.addEventListener('click', () => {
