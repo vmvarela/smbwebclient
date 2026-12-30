@@ -1,0 +1,13 @@
+# Disposable Samba image for test/e2e.sh (CI and local runs).
+# Users alice/bob/carol are created at container start; their SMB passwords
+# come from ALICE_PASSWORD / BOB_PASSWORD / CAROL_PASSWORD (see e2e.sh).
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends samba \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY samba-entrypoint.sh /usr/local/bin/samba-entrypoint.sh
+RUN chmod +x /usr/local/bin/samba-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/samba-entrypoint.sh"]

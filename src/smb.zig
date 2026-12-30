@@ -1,0 +1,1525 @@
+//! libsmb2 7.0.0 sync wrapper. One context per operation (never shared
+//! across threads); credentials are passed per call; every context is
+//! disconnected and destroyed. No process exit for worker errors.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+// Manual bindings for the pinned libsmb2 sync API (mirrors include/smb2/*.h).
+const Context = opaque {};
+const Fh = opaque {};
+const Dir = opaque {};
+
+const Stat64 = extern struct {
+    smb2_type: u32,
+    smb2_nlink: u32,
+    smb2_ino: u64,
+    smb2_size: u64,
+    smb2_atime: u64,
+    smb2_atime_nsec: u64,
+    smb2_mtime: u64,
+    smb2_mtime_nsec: u64,
+    smb2_ctime: u64,
+    smb2_ctime_nsec: u64,
+    smb2_btime: u64,
+    smb2_btime_nsec: u64,
+    smb2_attributes: u32,
+    smb2_reparse_tag: u32,
+};
+
+const DirEnt = extern struct {
+    name: [*:0]const u8,
+    st: Stat64,
+};
+
+const ShareInfo1 = extern struct {
+    netname: [*:0]const u8,
+    type: u32,
+    remark: [*:0]const u8,
+};
+
+const ShareEnumReply = extern struct {
+    level: u32,
+    entries_read: u32,
+    total_entries: u32,
+    share_info: extern union { info_1: [*]const ShareInfo1 },
+};
+
+extern "c" fn smb2_init_context() ?*Context;
+extern "c" fn smb2_destroy_context(ctx: *Context) void;
+extern "c" fn smb2_get_error(ctx: *Context) [*:0]const u8;
+extern "c" fn smb2_set_timeout(ctx: *Context, seconds: c_int) void;
+extern "c" fn smb2_set_user(ctx: *Context, user: [*:0]const u8) void;
+extern "c" fn smb2_set_domain(ctx: *Context, domain: [*:0]const u8) void;
+extern "c" fn smb2_set_password(ctx: *Context, password: [*:0]const u8) void;
+extern "c" fn smb2_set_security_mode(ctx: *Context, mode: u16) void;
+extern "c" fn smb2_connect_share(ctx: *Context, server: [*:0]const u8, share: [*:0]const u8, user: ?[*:0]const u8) c_int;
+extern "c" fn smb2_disconnect_share(ctx: *Context) c_int;
+extern "c" fn smb2_share_enum_sync(ctx: *Context, level: c_int) ?*ShareEnumReply;
+extern "c" fn smb2_free_data(ctx: *Context, ptr: *anyopaque) void;
+extern "c" fn smb2_opendir(ctx: *Context, path: [*:0]const u8) ?*Dir;
+extern "c" fn smb2_readdir(ctx: *Context, dir: *Dir) ?*DirEnt;
+extern "c" fn smb2_closedir(ctx: *Context, dir: *Dir) void;
+extern "c" fn smb2_open(ctx: *Context, path: [*:0]const u8, flags: c_int) ?*Fh;
+extern "c" fn smb2_close(ctx: *Context, fh: *Fh) c_int;
+extern "c" fn smb2_fstat(ctx: *Context, fh: *Fh, st: *Stat64) c_int;
+extern "c" fn smb2_stat(ctx: *Context, path: [*:0]const u8, st: *Stat64) c_int;
+extern "c" fn smb2_pread(ctx: *Context, fh: *Fh, buf: [*]u8, count: u32, offset: u64) c_int;
+extern "c" fn smb2_pwrite(ctx: *Context, fh: *Fh, buf: [*]const u8, count: u32, offset: u64) c_int;
+extern "c" fn smb2_mkdir(ctx: *Context, path: [*:0]const u8) c_int;
+extern "c" fn smb2_rmdir(ctx: *Context, path: [*:0]const u8) c_int;
+extern "c" fn smb2_unlink(ctx: *Context, path: [*:0]const u8) c_int;
+extern "c" fn smb2_rename(ctx: *Context, oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
+extern "c" fn smb2_get_max_write_size(ctx: *Context) u32;
+
+const SMB2_NEGOTIATE_SIGNING_ENABLED: u16 = 0x0001;
+const SMB2_SHARE_INFO_1: c_int = 1;
+const SMB2_TYPE_DIRECTORY: u32 = 0x00000001;
+const SMB2_SHARE_TYPE_HIDDEN: u32 = 0x80000000;
+const SMB_TIMEOUT_SECONDS: c_int = 30;
+const MAX_EAGAIN_RETRIES: u8 = 8;
+const MAX_PATH_LEN: usize = 4096;
+const MAX_WRITE_CHUNK: usize = 1024 * 1024;
+const SIDECAR_MAX_BYTES: usize = 8 * 1024;
+const PURGE_MAX_DEPTH: u32 = 64;
+
+const trash_dir = ".smbwebclient-trash";
+const temp_prefix = ".smbwebclient-tmp-";
+const copy_temp_prefix = ".smbwebclient-copy-";
+
+// O_* values of the C runtime libsmb2 is compiled against (not POSIX-wide).
+const O_RDONLY: c_int = 0;
+const O_WRONLY: c_int = 1;
+const O_CREAT: c_int = switch (builtin.target.os.tag) {
+    .macos => 0x200,
+    .windows => 0x100,
+    else => 0x40,
+};
+const O_EXCL: c_int = switch (builtin.target.os.tag) {
+    .macos => 0x800,
+    .windows => 0x400,
+    else => 0x80,
+};
+const O_WRITE_CREATE_EXCL: c_int = O_WRONLY | O_CREAT | O_EXCL;
+
+pub const Error = error{
+    InvalidPath,
+    LogonFailed,
+    AccessDenied,
+    NotFound,
+    Conflict,
+    Unavailable,
+    OutOfMemory,
+    Cancelled,
+};
+
+pub const Creds = struct {
+    server: []const u8,
+    domain: []const u8,
+    user: []const u8,
+    password: []const u8,
+};
+
+pub const ShareType = enum { disk, print, device, ipc };
+
+pub const Share = struct {
+    name: []const u8,
+    type: ShareType,
+    hidden: bool,
+};
+
+pub const Entry = struct {
+    name: []const u8,
+    is_dir: bool,
+    size: u64,
+    /// Last-write time as unix seconds (libsmb2 smb2_mtime is tv_sec);
+    /// 0 when the server reports no usable timestamp.
+    mtime: i64,
+};
+
+pub const TrashEntry = struct {
+    id: []const u8,
+    original_path: []const u8,
+    is_dir: bool,
+    size: ?u64,
+    deleted_at: []const u8,
+    deleted_by: []const u8,
+    incomplete: bool,
+};
+
+const Sidecar = struct {
+    version: u32,
+    id: []const u8,
+    original_path: []const u8,
+    is_dir: bool,
+    size: u64,
+    deleted_at: []const u8,
+    deleted_by: []const u8,
+};
+
+const LoadedSidecar = struct {
+    original_cp: []const u8,
+    original_display: []const u8,
+    is_dir: bool,
+    size: u64,
+    deleted_at: []u8,
+    deleted_by: []u8,
+    incomplete: bool,
+};
+
+fn zeroize(s: []u8) void {
+    for (s) |*b| {
+        const vp: *volatile u8 = @volatileCast(b);
+        vp.* = 0;
+    }
+}
+
+fn dupZ(allocator: std.mem.Allocator, s: []const u8) Error![:0]u8 {
+    const buf = try allocator.allocSentinel(u8, s.len, 0);
+    @memcpy(buf, s);
+    return buf;
+}
+
+fn hasControl(s: []const u8) bool {
+    for (s) |c| if (c < 0x20 or c == 0x7f) return true;
+    return false;
+}
+
+pub fn validShareName(share: []const u8) bool {
+    if (share.len == 0 or share.len > 255 or hasControl(share)) return false;
+    return std.mem.indexOfAny(u8, share, "/\\") == null;
+}
+
+/// Sanitize arbitrary bytes to valid UTF-8, replacing each invalid byte with U+FFFD.
+pub fn sanitizeUtf8(allocator: std.mem.Allocator, bytes: []const u8) Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendSanitized(&out, allocator, bytes);
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendSanitized(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) Error!void {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            try out.appendSlice(allocator, "\u{FFFD}");
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len or !std.unicode.utf8ValidateSlice(bytes[i .. i + seq_len])) {
+            try out.appendSlice(allocator, "\u{FFFD}");
+            i += 1;
+            continue;
+        }
+        try out.appendSlice(allocator, bytes[i .. i + seq_len]);
+        i += seq_len;
+    }
+}
+
+/// Canonicalize a share-relative path: reject NUL/control, >4096 bytes, and
+/// "."/".." segments. Root is "". Segments are joined with a backslash.
+pub fn canonicalizePath(allocator: std.mem.Allocator, raw: []const u8) Error![]u8 {
+    if (raw.len > MAX_PATH_LEN) return error.InvalidPath;
+    if (hasControl(raw)) return error.InvalidPath;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var it = std.mem.tokenizeAny(u8, raw, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidPath;
+        if (out.items.len > 0) try out.append(allocator, '\\');
+        try appendSanitized(&out, allocator, seg);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn firstSegment(cp: []const u8) []const u8 {
+    const idx = std.mem.indexOfScalar(u8, cp, '\\') orelse cp.len;
+    return cp[0..idx];
+}
+
+pub fn lastSegment(cp: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, cp, '\\')) |idx| return cp[idx + 1 ..];
+    return cp;
+}
+
+fn isTrashRoot(cp: []const u8) bool {
+    if (cp.len == 0) return false;
+    return std.ascii.eqlIgnoreCase(firstSegment(cp), trash_dir);
+}
+
+/// Public path canonicalization: same as canonicalizePath plus the reserved
+/// root segment (.smbwebclient-trash, ASCII case-insensitive) is rejected.
+pub fn validatePublicPath(allocator: std.mem.Allocator, raw: []const u8) Error![]u8 {
+    const cp = try canonicalizePath(allocator, raw);
+    if (isTrashRoot(cp)) {
+        allocator.free(cp);
+        return error.InvalidPath;
+    }
+    return cp;
+}
+
+pub fn toSlashPath(allocator: std.mem.Allocator, cp: []const u8) Error![]u8 {
+    const out = try allocator.dupe(u8, cp);
+    for (out) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    return out;
+}
+
+fn joinRel(allocator: std.mem.Allocator, dir_cp: []const u8, name: []const u8) Error![]u8 {
+    if (dir_cp.len == 0) return allocator.dupe(u8, name);
+    return std.fmt.allocPrint(allocator, "{s}\\{s}", .{ dir_cp, name });
+}
+
+fn isHexLower(c: u8) bool {
+    return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+}
+
+fn isTempName(name: []const u8) bool {
+    if (name.len != temp_prefix.len + 16) return false;
+    if (!std.ascii.eqlIgnoreCase(name[0..temp_prefix.len], temp_prefix)) return false;
+    for (name[temp_prefix.len..]) |c| {
+        const ok = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn isCopyTempName(name: []const u8) bool {
+    if (name.len != copy_temp_prefix.len + 32) return false;
+    if (!std.ascii.eqlIgnoreCase(name[0..copy_temp_prefix.len], copy_temp_prefix)) return false;
+    for (name[copy_temp_prefix.len..]) |c| if (!isHexLower(c)) return false;
+    return true;
+}
+
+pub fn validTrashId(id: []const u8) bool {
+    if (id.len != 32) return false;
+    for (id) |c| if (!isHexLower(c)) return false;
+    return true;
+}
+
+/// Validation for NEW names only (upload name, last segment of mkdir/rename
+/// to). Never applied to read paths.
+pub fn validNewName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    if (!std.unicode.utf8ValidateSlice(name)) return false;
+    if (hasControl(name)) return false;
+    if (std.mem.indexOfAny(u8, name, "/\\") != null) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (name[name.len - 1] == '.' or name[name.len - 1] == ' ') return false;
+    for (name) |c| {
+        if (std.mem.indexOfScalar(u8, "<>:\"|?*", c) != null) return false;
+    }
+    if (std.ascii.eqlIgnoreCase(name, trash_dir)) return false;
+    if (name.len >= temp_prefix.len and std.ascii.eqlIgnoreCase(name[0..temp_prefix.len], temp_prefix))
+        return false;
+    if (name.len >= copy_temp_prefix.len and std.ascii.eqlIgnoreCase(name[0..copy_temp_prefix.len], copy_temp_prefix))
+        return false;
+    return true;
+}
+
+fn sidecarPath(allocator: std.mem.Allocator, id: []const u8) Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}\\{s}.json", .{ trash_dir, id });
+}
+
+fn payloadPath(allocator: std.mem.Allocator, id: []const u8) Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}\\{s}", .{ trash_dir, id });
+}
+
+fn sidecarTmpPath(allocator: std.mem.Allocator, id: []const u8) Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}\\{s}.json.tmp-{s}", .{ trash_dir, id, id[0..8] });
+}
+
+fn incompletePath(allocator: std.mem.Allocator, id: []const u8) Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}\\{s}.incomplete", .{ trash_dir, id });
+}
+
+fn mapStatus(status: c_int, ctx: *Context) Error {
+    const err_text = std.mem.span(smb2_get_error(ctx));
+    std.debug.print("smb: {s} (status {d})\n", .{ err_text, status });
+
+    if (std.mem.indexOf(u8, err_text, "STATUS_LOGON_FAILURE") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_ACCOUNT_") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_PASSWORD_EXPIRED") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_INVALID_LOGON_HOURS") != null)
+        return error.LogonFailed;
+    if (std.mem.indexOf(u8, err_text, "STATUS_ACCESS_DENIED") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_NETWORK_ACCESS_DENIED") != null)
+        return error.AccessDenied;
+    if (std.mem.indexOf(u8, err_text, "STATUS_OBJECT_NAME_COLLISION") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_FILE_EXISTS") != null)
+        return error.Conflict;
+    if (std.mem.indexOf(u8, err_text, "STATUS_NOT_A_DIRECTORY") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_PATH_NOT_COVERED") != null)
+        return error.InvalidPath;
+    if (std.mem.indexOf(u8, err_text, "STATUS_OBJECT_NAME_NOT_FOUND") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_OBJECT_PATH_NOT_FOUND") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_OBJECT_PATH_INVALID") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_NO_SUCH_FILE") != null or
+        std.mem.indexOf(u8, err_text, "STATUS_BAD_NETWORK_NAME") != null)
+        return error.NotFound;
+    if (std.mem.indexOf(u8, err_text, "STATUS_DISK_FULL") != null)
+        return error.Unavailable;
+
+    // errno values shared by POSIX and the Windows CRT (EACCES/ENOENT/...).
+    return switch (-status) {
+        13 => error.AccessDenied,
+        2 => error.NotFound,
+        17 => error.Conflict,
+        20 => error.InvalidPath,
+        22 => error.InvalidPath,
+        28 => error.Unavailable,
+        else => error.Unavailable,
+    };
+}
+
+pub const PathInfo = struct {
+    is_dir: bool,
+    size: u64,
+    reparse: bool,
+};
+
+fn infoFromStat(st: Stat64) PathInfo {
+    return .{
+        .is_dir = st.smb2_type == SMB2_TYPE_DIRECTORY,
+        .size = st.smb2_size,
+        .reparse = st.smb2_reparse_tag != 0,
+    };
+}
+
+fn statOnCtx(ctx: *Context, allocator: std.mem.Allocator, cp: []const u8) Error!PathInfo {
+    const z = try dupZ(allocator, cp);
+    var st: Stat64 = undefined;
+    const rc = smb2_stat(ctx, z.ptr, &st);
+    if (rc < 0) return mapStatus(rc, ctx);
+    return infoFromStat(st);
+}
+
+/// Stat snapshot used by copy prechecks (own context, one operation).
+pub fn statPath(allocator: std.mem.Allocator, creds: Creds, share: []const u8, path_raw: []const u8) Error!PathInfo {
+    if (!validShareName(share)) return error.InvalidPath;
+    const cp = try validatePublicPath(allocator, path_raw);
+    var conn = try openShare(allocator, creds, share);
+    defer conn.deinit();
+    return statOnCtx(conn.ctx, allocator, cp);
+}
+
+fn newContext(allocator: std.mem.Allocator, creds: Creds) Error!*Context {
+    if (creds.server.len == 0 or creds.server.len > 1024 or hasControl(creds.server)) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, creds.user, 0) != null or std.mem.indexOfScalar(u8, creds.domain, 0) != null) return error.InvalidPath;
+    const user = try dupZ(allocator, creds.user);
+    const domain = try dupZ(allocator, creds.domain);
+    const password = try dupZ(allocator, creds.password);
+    defer zeroize(password);
+    const ctx = smb2_init_context() orelse return error.OutOfMemory;
+    errdefer smb2_destroy_context(ctx);
+    smb2_set_timeout(ctx, SMB_TIMEOUT_SECONDS);
+    smb2_set_security_mode(ctx, SMB2_NEGOTIATE_SIGNING_ENABLED);
+    smb2_set_user(ctx, user.ptr);
+    smb2_set_domain(ctx, domain.ptr);
+    smb2_set_password(ctx, password.ptr);
+    return ctx;
+}
+
+fn connectShare(ctx: *Context, allocator: std.mem.Allocator, creds: Creds, share: []const u8) Error!void {
+    const server = try dupZ(allocator, creds.server);
+    const share_z = try dupZ(allocator, share);
+    const rc = smb2_connect_share(ctx, server.ptr, share_z.ptr, null);
+    if (rc < 0) return mapStatus(rc, ctx);
+}
+
+const Conn = struct {
+    ctx: *Context,
+    connected: bool = false,
+
+    fn deinit(self: *Conn) void {
+        if (self.connected) _ = smb2_disconnect_share(self.ctx);
+        smb2_destroy_context(self.ctx);
+    }
+};
+
+fn openShare(allocator: std.mem.Allocator, creds: Creds, share: []const u8) Error!Conn {
+    if (!validShareName(share)) return error.InvalidPath;
+    const ctx = try newContext(allocator, creds);
+    errdefer smb2_destroy_context(ctx);
+    try connectShare(ctx, allocator, creds, share);
+    return .{ .ctx = ctx, .connected = true };
+}
+
+fn isEagain(rc: c_int) bool {
+    // libsmb2's errno: Linux EAGAIN=11, macOS/BSD EAGAIN=35.
+    return rc == -11 or rc == -35;
+}
+
+fn preadBounded(ctx: *Context, fh: *Fh, buf: []u8, offset: u64) Error!usize {
+    var tries: u8 = 0;
+    while (true) {
+        const n = smb2_pread(ctx, fh, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(u32))), offset);
+        if (n >= 0) return @intCast(n);
+        if (isEagain(n)) {
+            tries += 1;
+            if (tries > MAX_EAGAIN_RETRIES) {
+                std.debug.print("smb: pread EAGAIN retries exhausted\n", .{});
+                return error.Unavailable;
+            }
+            continue;
+        }
+        return mapStatus(n, ctx);
+    }
+}
+
+fn writeChunkSize(ctx: *Context) u32 {
+    const maxw = smb2_get_max_write_size(ctx);
+    var chunk: u32 = @min(maxw, MAX_WRITE_CHUNK);
+    if (chunk == 0) chunk = 64 * 1024;
+    return chunk;
+}
+
+fn pwriteAll(ctx: *Context, fh: *Fh, data: []const u8, start_offset: u64, chunk: u32) Error!u64 {
+    var off: usize = 0;
+    var offset = start_offset;
+    var tries: u8 = 0;
+    while (off < data.len) {
+        const want: usize = @min(data.len - off, @as(usize, chunk));
+        const n = smb2_pwrite(ctx, fh, data.ptr + off, @intCast(want), offset);
+        if (n < 0) {
+            if (isEagain(n)) {
+                tries += 1;
+                if (tries > MAX_EAGAIN_RETRIES) {
+                    std.debug.print("smb: pwrite EAGAIN retries exhausted\n", .{});
+                    return error.Unavailable;
+                }
+                continue;
+            }
+            return mapStatus(n, ctx);
+        }
+        if (n == 0) return error.Unavailable;
+        const written: usize = @intCast(n);
+        if (written > want) return error.Unavailable;
+        off += written;
+        offset += @intCast(written);
+        tries = 0;
+    }
+    return offset;
+}
+
+fn writeWholeFile(ctx: *Context, path_z: [:0]const u8, data: []const u8) Error!void {
+    const fh = smb2_open(ctx, path_z.ptr, O_WRITE_CREATE_EXCL) orelse return mapStatus(0, ctx);
+    var closed = false;
+    defer {
+        if (!closed) _ = smb2_close(ctx, fh);
+    }
+    _ = try pwriteAll(ctx, fh, data, 0, writeChunkSize(ctx));
+    const crc = smb2_close(ctx, fh);
+    closed = true;
+    if (crc < 0) return mapStatus(crc, ctx);
+}
+
+fn jsonStringify(allocator: std.mem.Allocator, value: anytype) Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    out.writer.print("{f}", .{std.json.fmt(value, .{})}) catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch return error.OutOfMemory;
+}
+
+pub fn enumShares(allocator: std.mem.Allocator, creds: Creds) Error![]Share {
+    const ctx = try newContext(allocator, creds);
+    defer smb2_destroy_context(ctx);
+    try connectShare(ctx, allocator, creds, "IPC$");
+    defer _ = smb2_disconnect_share(ctx);
+
+    const rep = smb2_share_enum_sync(ctx, SMB2_SHARE_INFO_1) orelse return mapStatus(0, ctx);
+    defer smb2_free_data(ctx, rep);
+
+    var shares: std.ArrayList(Share) = .empty;
+    errdefer shares.deinit(allocator);
+    var i: u32 = 0;
+    while (i < rep.entries_read) : (i += 1) {
+        const info = rep.share_info.info_1[i];
+        const raw_type = info.type;
+        const stype: ShareType = switch (raw_type & 0x3) {
+            0 => .disk,
+            1 => .print,
+            2 => .device,
+            else => .ipc,
+        };
+        try shares.append(allocator, .{
+            .name = try sanitizeUtf8(allocator, std.mem.span(info.netname)),
+            .type = stype,
+            .hidden = (raw_type & SMB2_SHARE_TYPE_HIDDEN) != 0,
+        });
+    }
+    return shares.toOwnedSlice(allocator);
+}
+
+pub fn list(allocator: std.mem.Allocator, creds: Creds, share: []const u8, path: []const u8) Error![]Entry {
+    if (!validShareName(share)) return error.InvalidPath;
+    const cpath = try validatePublicPath(allocator, path);
+    const cpath_z = try dupZ(allocator, cpath);
+    const is_root = cpath.len == 0;
+
+    var conn = try openShare(allocator, creds, share);
+    defer conn.deinit();
+
+    const dir = smb2_opendir(conn.ctx, cpath_z.ptr) orelse return mapStatus(0, conn.ctx);
+    defer smb2_closedir(conn.ctx, dir);
+
+    var entries: std.ArrayList(Entry) = .empty;
+    errdefer entries.deinit(allocator);
+    while (smb2_readdir(conn.ctx, dir)) |ent| {
+        const raw = std.mem.span(ent.name);
+        if (std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) continue;
+        if (isTempName(raw) or isCopyTempName(raw)) continue;
+        if (is_root and std.ascii.eqlIgnoreCase(raw, trash_dir)) continue;
+        try entries.append(allocator, .{
+            .name = try sanitizeUtf8(allocator, raw),
+            .is_dir = ent.st.smb2_type == SMB2_TYPE_DIRECTORY,
+            .size = ent.st.smb2_size,
+            .mtime = saturateMtime(ent.st.smb2_mtime),
+        });
+    }
+    return entries.toOwnedSlice(allocator);
+}
+
+pub const DownloadFile = struct {
+    ctx: *Context,
+    fh: *Fh,
+    size: u64,
+
+    pub fn close(self: *DownloadFile) void {
+        _ = smb2_close(self.ctx, self.fh);
+        _ = smb2_disconnect_share(self.ctx);
+        smb2_destroy_context(self.ctx);
+    }
+
+    pub fn readAt(self: *DownloadFile, buf: []u8, offset: u64) Error!usize {
+        return preadBounded(self.ctx, self.fh, buf, offset);
+    }
+};
+
+/// Open a file for download and stat it before any HTTP headers are sent.
+pub fn openDownload(allocator: std.mem.Allocator, creds: Creds, share: []const u8, path: []const u8) Error!DownloadFile {
+    if (!validShareName(share)) return error.InvalidPath;
+    const cpath = try validatePublicPath(allocator, path);
+    if (cpath.len == 0) return error.InvalidPath;
+    const cpath_z = try dupZ(allocator, cpath);
+
+    const ctx = try newContext(allocator, creds);
+    var connected = false;
+    errdefer {
+        if (connected) _ = smb2_disconnect_share(ctx);
+        smb2_destroy_context(ctx);
+    }
+
+    try connectShare(ctx, allocator, creds, share);
+    connected = true;
+
+    const fh = smb2_open(ctx, cpath_z.ptr, O_RDONLY) orelse return mapStatus(0, ctx);
+    errdefer _ = smb2_close(ctx, fh);
+
+    var st: Stat64 = undefined;
+    const frc = smb2_fstat(ctx, fh, &st);
+    if (frc < 0) return mapStatus(frc, ctx);
+    if (st.smb2_type == SMB2_TYPE_DIRECTORY) return error.NotFound;
+
+    return .{ .ctx = ctx, .fh = fh, .size = st.smb2_size };
+}
+
+fn ensureTrashDir(ctx: *Context, allocator: std.mem.Allocator) Error!void {
+    const trash_z = try dupZ(allocator, trash_dir);
+    var st: Stat64 = undefined;
+    const src = smb2_stat(ctx, trash_z.ptr, &st);
+    if (src == 0) {
+        if (st.smb2_type != SMB2_TYPE_DIRECTORY) return error.Conflict;
+        return;
+    }
+    const serr = mapStatus(src, ctx);
+    if (serr != error.NotFound) return serr;
+
+    const mrc = smb2_mkdir(ctx, trash_z.ptr);
+    if (mrc == 0) return;
+    const merr = mapStatus(mrc, ctx);
+    if (merr == error.Conflict) {
+        // Race: someone else created it; accept only if it is a directory.
+        var st2: Stat64 = undefined;
+        const src2 = smb2_stat(ctx, trash_z.ptr, &st2);
+        if (src2 == 0 and st2.smb2_type == SMB2_TYPE_DIRECTORY) return;
+        return error.Conflict;
+    }
+    return merr;
+}
+
+fn loadSidecar(allocator: std.mem.Allocator, ctx: *Context, id: []const u8) Error!?LoadedSidecar {
+    const sc_rel = try sidecarPath(allocator, id);
+    const sc_z = try dupZ(allocator, sc_rel);
+
+    var st: Stat64 = undefined;
+    const src = smb2_stat(ctx, sc_z.ptr, &st);
+    if (src < 0) {
+        const err = mapStatus(src, ctx);
+        if (err == error.NotFound) return null;
+        return err;
+    }
+    if (st.smb2_type == SMB2_TYPE_DIRECTORY or st.smb2_reparse_tag != 0) return null;
+    if (st.smb2_size > SIDECAR_MAX_BYTES) return null;
+
+    const fh = smb2_open(ctx, sc_z.ptr, O_RDONLY) orelse {
+        const err = mapStatus(0, ctx);
+        if (err == error.NotFound) return null;
+        return err;
+    };
+    defer _ = smb2_close(ctx, fh);
+
+    const buf = try allocator.alloc(u8, SIDECAR_MAX_BYTES + 1);
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = try preadBounded(ctx, fh, buf[total..], @intCast(total));
+        if (n == 0) break;
+        total += n;
+    }
+    if (total > SIDECAR_MAX_BYTES) return null;
+
+    var parsed = std.json.parseFromSlice(Sidecar, allocator, buf[0..total], .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    const sc = parsed.value;
+    if (sc.version != 1) return null;
+    if (!std.mem.eql(u8, sc.id, id)) return null;
+
+    const orig_cp = canonicalizePath(allocator, sc.original_path) catch return null;
+    if (orig_cp.len == 0 or isTrashRoot(orig_cp)) return null;
+    const display = try toSlashPath(allocator, orig_cp);
+    const deleted_by = try sanitizeUtf8(allocator, sc.deleted_by);
+    const deleted_at = try sanitizeUtf8(allocator, sc.deleted_at);
+
+    const inc_rel = try incompletePath(allocator, id);
+    const inc_z = try dupZ(allocator, inc_rel);
+    var inc_st: Stat64 = undefined;
+    const inc_rc = smb2_stat(ctx, inc_z.ptr, &inc_st);
+    // Missing marker => complete; any other stat error is fail-closed.
+    const incomplete = if (inc_rc == 0) true else mapStatus(inc_rc, ctx) != error.NotFound;
+
+    return LoadedSidecar{
+        .original_cp = orig_cp,
+        .original_display = display,
+        .is_dir = sc.is_dir,
+        .size = sc.size,
+        .deleted_at = deleted_at,
+        .deleted_by = deleted_by,
+        .incomplete = incomplete,
+    };
+}
+
+pub fn mkdir(allocator: std.mem.Allocator, creds: Creds, share: []const u8, path: []const u8) Error!void {
+    if (!validShareName(share)) return error.InvalidPath;
+    const cp = try validatePublicPath(allocator, path);
+    if (cp.len == 0) return error.InvalidPath;
+    if (!validNewName(lastSegment(cp))) return error.InvalidPath;
+    const cp_z = try dupZ(allocator, cp);
+
+    var conn = try openShare(allocator, creds, share);
+    defer conn.deinit();
+    const rc = smb2_mkdir(conn.ctx, cp_z.ptr);
+    if (rc < 0) return mapStatus(rc, conn.ctx);
+}
+
+pub fn rename(allocator: std.mem.Allocator, creds: Creds, share: []const u8, from_raw: []const u8, to_raw: []const u8) Error!void {
+    if (!validShareName(share)) return error.InvalidPath;
+    const from_cp = try validatePublicPath(allocator, from_raw);
+    const to_cp = try validatePublicPath(allocator, to_raw);
+    if (from_cp.len == 0 or to_cp.len == 0) return error.InvalidPath;
+    if (!validNewName(lastSegment(to_cp))) return error.InvalidPath;
+    // Client guard before SMB: same path or target inside the source subtree.
+    if (from_cp.len == to_cp.len and std.ascii.eqlIgnoreCase(from_cp, to_cp)) return error.InvalidPath;
+    if (to_cp.len > from_cp.len and to_cp[from_cp.len] == '\\' and
+        std.ascii.eqlIgnoreCase(to_cp[0..from_cp.len], from_cp))
+        return error.InvalidPath;
+
+    const from_z = try dupZ(allocator, from_cp);
+    const to_z = try dupZ(allocator, to_cp);
+    var conn = try openShare(allocator, creds, share);
+    defer conn.deinit();
+    // libsmb2's smb2_rename sets replace_if_exist = 0.
+    const rc = smb2_rename(conn.ctx, from_z.ptr, to_z.ptr);
+    if (rc < 0) return mapStatus(rc, conn.ctx);
+}
+
+/// Move `path` to the share trash (sidecar first, then payload rename).
+pub fn delete(
+    allocator: std.mem.Allocator,
+    creds: Creds,
+    share: []const u8,
+    path: []const u8,
+    id: []const u8,
+    deleted_at: []const u8,
+    deleted_by: []const u8,
+) Error!void {
+    if (!validShareName(share)) return error.InvalidPath;
+    if (!validTrashId(id)) return error.InvalidPath;
+    const cp = try validatePublicPath(allocator, path);
+    if (cp.len == 0) return error.InvalidPath;
+
+    var conn = try openShare(allocator, creds, share);
+    defer conn.deinit();
+
+    const orig_z = try dupZ(allocator, cp);
+    var st: Stat64 = undefined;
+    const src = smb2_stat(conn.ctx, orig_z.ptr, &st);
+    if (src < 0) return mapStatus(src, conn.ctx);
+
+    try ensureTrashDir(conn.ctx, allocator);
+
+    const display = try toSlashPath(allocator, cp);
+    const sidecar = Sidecar{
+        .version = 1,
+        .id = id,
+        .original_path = display,
+        .is_dir = st.smb2_type == SMB2_TYPE_DIRECTORY,
+        .size = st.smb2_size,
+        .deleted_at = deleted_at,
+        .deleted_by = deleted_by,
+    };
+    const sidecar_json = try jsonStringify(allocator, sidecar);
+
+    const tmp_rel = try sidecarTmpPath(allocator, id);
+    const tmp_z = try dupZ(allocator, tmp_rel);
+    const sc_rel = try sidecarPath(allocator, id);
+    const sc_z = try dupZ(allocator, sc_rel);
+    const payload_rel = try payloadPath(allocator, id);
+    const payload_z = try dupZ(allocator, payload_rel);
+
+    // Sidecar tmp complete (O_CREAT|O_EXCL), then rename to final.
+    writeWholeFile(conn.ctx, tmp_z, sidecar_json) catch |err| {
+        _ = smb2_unlink(conn.ctx, tmp_z.ptr);
+        return err;
+    };
+    const trc = smb2_rename(conn.ctx, tmp_z.ptr, sc_z.ptr);
+    if (trc < 0) {
+        const err = mapStatus(trc, conn.ctx);
+        _ = smb2_unlink(conn.ctx, tmp_z.ptr);
+        return err;
+    }
+    // Payload presence is the commit; failure removes the sidecar best-effort.
+    const prc = smb2_rename(conn.ctx, orig_z.ptr, payload_z.ptr);
+    if (prc < 0) {
+        const err = mapStatus(prc, conn.ctx);
+        _ = smb2_unlink(conn.ctx, sc_z.ptr);
+        return err;
+    }
+}
+
+pub fn trashList(allocator: std.mem.Allocator, creds: Creds, share: []const u8) Error![]TrashEntry {
+    if (!validShareName(share)) return error.InvalidPath;
+    var conn = try openShare(allocator, creds, share);
+    defer conn.deinit();
+
+    const trash_z = try dupZ(allocator, trash_dir);
+    var tst: Stat64 = undefined;
+    const trc = smb2_stat(conn.ctx, trash_z.ptr, &tst);
+    if (trc < 0) {
+        const err = mapStatus(trc, conn.ctx);
+        if (err == error.NotFound) return allocator.alloc(TrashEntry, 0);
+        return err;
+    }
+    if (tst.smb2_type != SMB2_TYPE_DIRECTORY or tst.smb2_reparse_tag != 0)
+        return error.Unavailable;
+
+    const dir = smb2_opendir(conn.ctx, trash_z.ptr) orelse return mapStatus(0, conn.ctx);
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer ids.deinit(allocator);
+    while (smb2_readdir(conn.ctx, dir)) |ent| {
+        const raw = std.mem.span(ent.name);
+        if (raw.len == 37 and std.mem.endsWith(u8, raw, ".json")) {
+            const id_part = raw[0..32];
+            if (validTrashId(id_part)) {
+                const copy = try allocator.dupe(u8, id_part);
+                try ids.append(allocator, copy);
+            }
+        }
+    }
+    smb2_closedir(conn.ctx, dir);
+
+    var entries: std.ArrayList(TrashEntry) = .empty;
+    errdefer entries.deinit(allocator);
+    for (ids.items) |id| {
+        const payload_rel = try payloadPath(allocator, id);
+        const payload_z = try dupZ(allocator, payload_rel);
+        var pst: Stat64 = undefined;
+        const prc = smb2_stat(conn.ctx, payload_z.ptr, &pst);
+        if (prc < 0) {
+            const perr = mapStatus(prc, conn.ctx);
+            if (perr == error.NotFound) continue; // missing payload: structural, skip
+            return perr;
+        }
+
+        const loaded = (try loadSidecar(allocator, conn.ctx, id)) orelse continue;
+        const is_dir = pst.smb2_type == SMB2_TYPE_DIRECTORY;
+        try entries.append(allocator, .{
+            .id = id,
+            .original_path = loaded.original_display,
+            .is_dir = is_dir,
+            .size = if (is_dir) null else pst.smb2_size,
+            .deleted_at = loaded.deleted_at,
+            .deleted_by = loaded.deleted_by,
+            .incomplete = loaded.incomplete,
+        });
+    }
+    return entries.toOwnedSlice(allocator);
+}
+
+pub fn restore(allocator: std.mem.Allocator, creds: Creds, share: []const u8, id: []const u8) Error!void {
+    if (!validShareName(share)) return error.InvalidPath;
+    if (!validTrashId(id)) return error.InvalidPath;
+
+    var conn = try openShare(allocator, creds, share);
+    defer conn.deinit();
+
+    const loaded_opt = try loadSidecar(allocator, conn.ctx, id);
+    const loaded = loaded_opt orelse return error.NotFound;
+    if (loaded.incomplete) return error.Unavailable;
+
+    const payload_rel = try payloadPath(allocator, id);
+    const payload_z = try dupZ(allocator, payload_rel);
+    var pst: Stat64 = undefined;
+    const prc = smb2_stat(conn.ctx, payload_z.ptr, &pst);
+    if (prc < 0) {
+        const err = mapStatus(prc, conn.ctx);
+        if (err == error.NotFound) return error.NotFound;
+        return err;
+    }
+
+    // Parent must exist and be a directory; missing/non-dir parent -> 409.
+    if (std.mem.lastIndexOfScalar(u8, loaded.original_cp, '\\')) |idx| {
+        const parent = loaded.original_cp[0..idx];
+        const parent_z = try dupZ(allocator, parent);
+        var parent_st: Stat64 = undefined;
+        const parent_rc = smb2_stat(conn.ctx, parent_z.ptr, &parent_st);
+        if (parent_rc < 0) {
+            const perr = mapStatus(parent_rc, conn.ctx);
+            if (perr == error.NotFound) return error.Conflict;
+            return perr;
+        }
+        if (parent_st.smb2_type != SMB2_TYPE_DIRECTORY) return error.Conflict;
+    }
+
+    // Destination must not exist (precheck; rename is authoritative).
+    const dest_z = try dupZ(allocator, loaded.original_cp);
+    var dst: Stat64 = undefined;
+    const drc = smb2_stat(conn.ctx, dest_z.ptr, &dst);
+    if (drc == 0) return error.Conflict;
+    const derr = mapStatus(drc, conn.ctx);
+    if (derr != error.NotFound) return derr;
+
+    const rrc = smb2_rename(conn.ctx, payload_z.ptr, dest_z.ptr);
+    if (rrc < 0) return mapStatus(rrc, conn.ctx);
+
+    const sc_rel = try sidecarPath(allocator, id);
+    const sc_z = try dupZ(allocator, sc_rel);
+    const urc = smb2_unlink(conn.ctx, sc_z.ptr);
+    if (urc < 0) std.debug.print("smb: restore moved payload but sidecar unlink failed\n", .{});
+}
+
+fn removeTree(ctx: *Context, allocator: std.mem.Allocator, rel: []const u8, depth: u32) Error!void {
+    if (depth > PURGE_MAX_DEPTH) return error.Unavailable;
+    const rel_z = try dupZ(allocator, rel);
+    var st: Stat64 = undefined;
+    const src = smb2_stat(ctx, rel_z.ptr, &st);
+    if (src < 0) {
+        const err = mapStatus(src, ctx);
+        if (err == error.NotFound) return;
+        return err;
+    }
+    // Reparse points are leaves: unlink, never descend.
+    const is_dir = st.smb2_type == SMB2_TYPE_DIRECTORY and st.smb2_reparse_tag == 0;
+    if (!is_dir) {
+        const urc = smb2_unlink(ctx, rel_z.ptr);
+        if (urc < 0) {
+            const err = mapStatus(urc, ctx);
+            if (err == error.NotFound) return;
+            return err;
+        }
+        return;
+    }
+
+    const dir = smb2_opendir(ctx, rel_z.ptr) orelse return mapStatus(0, ctx);
+    var names: std.ArrayList([]const u8) = .empty;
+    while (smb2_readdir(ctx, dir)) |ent| {
+        const raw = std.mem.span(ent.name);
+        if (std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) continue;
+        const copy = try allocator.dupe(u8, raw);
+        try names.append(allocator, copy);
+    }
+    smb2_closedir(ctx, dir);
+
+    for (names.items) |child_name| {
+        const child_rel = try joinRel(allocator, rel, child_name);
+        try removeTree(ctx, allocator, child_rel, depth + 1);
+    }
+    const rrc = smb2_rmdir(ctx, rel_z.ptr);
+    if (rrc < 0) {
+        const err = mapStatus(rrc, ctx);
+        if (err == error.NotFound) return;
+        return err;
+    }
+}
+
+pub fn purge(allocator: std.mem.Allocator, creds: Creds, share: []const u8, id: []const u8) Error!void {
+    if (!validShareName(share)) return error.InvalidPath;
+    if (!validTrashId(id)) return error.InvalidPath;
+
+    var conn = try openShare(allocator, creds, share);
+    defer conn.deinit();
+
+    const loaded_opt = try loadSidecar(allocator, conn.ctx, id);
+    _ = loaded_opt orelse return error.NotFound;
+
+    const payload_rel = try payloadPath(allocator, id);
+    const payload_z = try dupZ(allocator, payload_rel);
+    var pst: Stat64 = undefined;
+    const prc = smb2_stat(conn.ctx, payload_z.ptr, &pst);
+    if (prc < 0) {
+        const err = mapStatus(prc, conn.ctx);
+        if (err == error.NotFound) return error.NotFound;
+        return err;
+    }
+
+    // Payload first; partial failure leaves the incomplete marker so restore
+    // refuses the reduced tree. Sidecar goes last.
+    removeTree(conn.ctx, allocator, payload_rel, 0) catch |err| {
+        markIncomplete(allocator, conn.ctx, id);
+        return err;
+    };
+
+    const inc_rel = try incompletePath(allocator, id);
+    const inc_z = try dupZ(allocator, inc_rel);
+    const mrc = smb2_unlink(conn.ctx, inc_z.ptr);
+    if (mrc < 0) {
+        const merr = mapStatus(mrc, conn.ctx);
+        if (merr != error.NotFound) return merr;
+    }
+
+    const sc_rel = try sidecarPath(allocator, id);
+    const sc_z = try dupZ(allocator, sc_rel);
+    const urc = smb2_unlink(conn.ctx, sc_z.ptr);
+    if (urc < 0) return mapStatus(urc, conn.ctx);
+}
+
+fn markIncomplete(allocator: std.mem.Allocator, ctx: *Context, id: []const u8) void {
+    const inc_rel = incompletePath(allocator, id) catch |e| {
+        std.debug.print("smb: incomplete marker path failed: {s}\n", .{@errorName(e)});
+        return;
+    };
+    const inc_z = dupZ(allocator, inc_rel) catch |e| {
+        std.debug.print("smb: incomplete marker alloc failed: {s}\n", .{@errorName(e)});
+        return;
+    };
+    var st: Stat64 = undefined;
+    if (smb2_stat(ctx, inc_z.ptr, &st) == 0) return; // already marked
+    writeWholeFile(ctx, inc_z, "") catch |err| {
+        if (err != error.Conflict) std.debug.print("smb: incomplete marker write failed for {s}: {s}\n", .{ id, @errorName(err) });
+    };
+}
+
+pub const UploadFile = struct {
+    conn: Conn,
+    fh: ?*Fh,
+    temp_z: [:0]const u8,
+    dest_z: [:0]const u8,
+    chunk: u32,
+    offset: u64 = 0,
+    done: bool = false,
+
+    pub fn chunkSize(self: *const UploadFile) usize {
+        return self.chunk;
+    }
+
+    pub fn write(self: *UploadFile, data: []const u8) Error!void {
+        const fh = self.fh orelse return error.Unavailable;
+        self.offset = try pwriteAll(self.conn.ctx, fh, data, self.offset, self.chunk);
+    }
+
+    fn cleanup(self: *UploadFile, unlink_temp: bool) void {
+        if (self.done) return;
+        if (self.fh) |fh| {
+            _ = smb2_close(self.conn.ctx, fh);
+            self.fh = null;
+        }
+        if (unlink_temp) _ = smb2_unlink(self.conn.ctx, self.temp_z.ptr);
+        self.conn.deinit();
+        self.done = true;
+    }
+
+    pub fn abort(self: *UploadFile) void {
+        self.cleanup(true);
+    }
+
+    pub fn finish(self: *UploadFile, expected_size: u64) Error!void {
+        if (self.done) return error.Unavailable;
+        if (self.offset != expected_size) {
+            self.cleanup(true);
+            return error.Unavailable;
+        }
+        if (self.fh) |fh| {
+            const crc = smb2_close(self.conn.ctx, fh);
+            self.fh = null;
+            if (crc < 0) {
+                const err = mapStatus(crc, self.conn.ctx);
+                self.cleanup(true);
+                return err;
+            }
+        }
+        var st: Stat64 = undefined;
+        const src = smb2_stat(self.conn.ctx, self.temp_z.ptr, &st);
+        if (src < 0) {
+            const err = mapStatus(src, self.conn.ctx);
+            self.cleanup(true);
+            return err;
+        }
+        if (st.smb2_type == SMB2_TYPE_DIRECTORY or st.smb2_size != expected_size) {
+            self.cleanup(true);
+            return error.Unavailable;
+        }
+        const rrc = smb2_rename(self.conn.ctx, self.temp_z.ptr, self.dest_z.ptr);
+        if (rrc < 0) {
+            const err = mapStatus(rrc, self.conn.ctx);
+            self.cleanup(true);
+            return err;
+        }
+        self.conn.deinit();
+        self.done = true;
+    }
+};
+
+/// Open a streaming upload: stat destination first (409 if present), then
+/// create the temp file in the same directory with O_WRONLY|O_CREAT|O_EXCL.
+pub fn openUpload(
+    allocator: std.mem.Allocator,
+    creds: Creds,
+    share: []const u8,
+    dir_path_raw: []const u8,
+    dest_name: []const u8,
+    temp_name: []const u8,
+) Error!UploadFile {
+    if (!validShareName(share)) return error.InvalidPath;
+    if (!validNewName(dest_name)) return error.InvalidPath;
+    if (!isTempName(temp_name)) return error.InvalidPath;
+
+    const dir_cp = try validatePublicPath(allocator, dir_path_raw);
+    const dest_rel = try joinRel(allocator, dir_cp, dest_name);
+    const temp_rel = try joinRel(allocator, dir_cp, temp_name);
+    const dest_z = try dupZ(allocator, dest_rel);
+    const temp_z = try dupZ(allocator, temp_rel);
+
+    var conn = try openShare(allocator, creds, share);
+    errdefer conn.deinit();
+
+    var st: Stat64 = undefined;
+    const src = smb2_stat(conn.ctx, dest_z.ptr, &st);
+    if (src == 0) return error.Conflict;
+    const serr = mapStatus(src, conn.ctx);
+    if (serr != error.NotFound) return serr;
+
+    const fh = smb2_open(conn.ctx, temp_z.ptr, O_WRITE_CREATE_EXCL) orelse
+        return mapStatus(0, conn.ctx);
+
+    return .{
+        .conn = conn,
+        .fh = fh,
+        .temp_z = temp_z,
+        .dest_z = dest_z,
+        .chunk = writeChunkSize(conn.ctx),
+    };
+}
+
+pub const CopyKind = enum { file, dir };
+
+pub const Progress = struct {
+    bytes_done: std.atomic.Value(u64) = .init(0),
+    bytes_total: std.atomic.Value(i64) = .init(-1),
+    files_done: std.atomic.Value(u64) = .init(0),
+    files_total: std.atomic.Value(i64) = .init(-1),
+    files_skipped: std.atomic.Value(u64) = .init(0),
+};
+
+fn checkCancel(cancel: *const std.atomic.Value(bool)) Error!void {
+    if (cancel.load(.acquire)) return error.Cancelled;
+}
+
+fn parentDir(cp: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, cp, '\\')) |idx| return cp[0..idx];
+    return "";
+}
+
+fn makeTempPath(allocator: std.mem.Allocator, dir_cp: []const u8, nonce: [16]u8, counter: *u64) Error![]u8 {
+    const h = std.hash.Wyhash.hash(counter.*, &nonce);
+    counter.* += 1;
+    const bytes: [8]u8 = @bitCast(h);
+    const hex = std.fmt.bytesToHex(bytes, .lower);
+    const name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ temp_prefix, hex[0..] });
+    return joinRel(allocator, dir_cp, name);
+}
+
+fn copyStagingPath(allocator: std.mem.Allocator, final_cp: []const u8, nonce: [16]u8) Error![]u8 {
+    const hex = std.fmt.bytesToHex(nonce, .lower);
+    const name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ copy_temp_prefix, hex[0..] });
+    defer allocator.free(name);
+    return joinRel(allocator, parentDir(final_cp), name);
+}
+
+fn copyFileContent(
+    arena: std.mem.Allocator,
+    src: *Conn,
+    dst: *Conn,
+    src_cp: []const u8,
+    dst_cp: []const u8,
+    buf: []u8,
+    progress: *Progress,
+    cancel: *const std.atomic.Value(bool),
+    nonce: [16]u8,
+    counter: *u64,
+) Error!void {
+    try checkCancel(cancel);
+    const src_z = try dupZ(arena, src_cp);
+    var sst: Stat64 = undefined;
+    const src_stat_rc = smb2_stat(src.ctx, src_z.ptr, &sst);
+    if (src_stat_rc < 0) return mapStatus(src_stat_rc, src.ctx);
+    const sst_info = infoFromStat(sst);
+    if (sst_info.reparse or sst_info.is_dir) return error.InvalidPath;
+    // Snapshot size+mtime+ctime at start: any change (growth, shrink or
+    // touch) is detected by re-fstat after the loop and fails before publish.
+    const size = sst_info.size;
+    if (size > std.math.maxInt(i64)) return error.Unavailable;
+
+    const src_fh = smb2_open(src.ctx, src_z.ptr, O_RDONLY) orelse return mapStatus(0, src.ctx);
+    defer _ = smb2_close(src.ctx, src_fh);
+
+    const temp_cp = try makeTempPath(arena, parentDir(dst_cp), nonce, counter);
+    const temp_z = try dupZ(arena, temp_cp);
+    const dest_z = try dupZ(arena, dst_cp);
+    const temp_fh = smb2_open(dst.ctx, temp_z.ptr, O_WRITE_CREATE_EXCL) orelse return mapStatus(0, dst.ctx);
+    var temp_closed = false;
+    var committed = false;
+    defer {
+        if (!temp_closed) _ = smb2_close(dst.ctx, temp_fh);
+        if (!committed) _ = smb2_unlink(dst.ctx, temp_z.ptr);
+    }
+
+    var offset: u64 = 0;
+    const wchunk = writeChunkSize(dst.ctx);
+    while (offset < size) {
+        try checkCancel(cancel);
+        const remaining = size - offset;
+        const want: usize = if (remaining < buf.len) @intCast(remaining) else buf.len;
+        const n = try preadBounded(src.ctx, src_fh, buf[0..want], offset);
+        if (n == 0) return error.Unavailable; // source shrank below snapshot
+        const end_off = try pwriteAll(dst.ctx, temp_fh, buf[0..n], offset, wchunk);
+        if (end_off != offset + n) return error.Unavailable;
+        offset += @intCast(n);
+        _ = progress.bytes_done.fetchAdd(@intCast(n), .monotonic);
+    }
+
+    var cur: Stat64 = undefined;
+    const cur_rc = smb2_fstat(src.ctx, src_fh, &cur);
+    if (cur_rc < 0) return mapStatus(cur_rc, src.ctx);
+    if (cur.smb2_size != sst.smb2_size or
+        cur.smb2_mtime != sst.smb2_mtime or cur.smb2_mtime_nsec != sst.smb2_mtime_nsec or
+        cur.smb2_ctime != sst.smb2_ctime or cur.smb2_ctime_nsec != sst.smb2_ctime_nsec)
+        return error.Unavailable;
+
+    const crc = smb2_close(dst.ctx, temp_fh);
+    temp_closed = true;
+    if (crc < 0) return mapStatus(crc, dst.ctx);
+
+    var tst: Stat64 = undefined;
+    const trc = smb2_stat(dst.ctx, temp_z.ptr, &tst);
+    if (trc < 0) return mapStatus(trc, dst.ctx);
+    if (tst.smb2_type == SMB2_TYPE_DIRECTORY or tst.smb2_size != size) return error.Unavailable;
+
+    try checkCancel(cancel);
+    const rrc = smb2_rename(dst.ctx, temp_z.ptr, dest_z.ptr);
+    if (rrc < 0) return mapStatus(rrc, dst.ctx);
+    committed = true;
+    _ = progress.files_done.fetchAdd(1, .monotonic);
+}
+
+const PlanKind = enum { dir, file };
+const PlanNode = struct {
+    kind: PlanKind,
+    src: []const u8,
+    dst: []const u8,
+};
+
+const MAX_PLAN_NODES: usize = 100000;
+
+const TreeWalk = struct {
+    arena: std.mem.Allocator,
+    src: *Conn,
+    dst: *Conn,
+    plan: *std.ArrayList(PlanNode),
+    progress: *Progress,
+    cancel: *const std.atomic.Value(bool),
+    total_files: i64 = 0,
+    total_bytes: i64 = 0,
+
+    fn walk(self: *TreeWalk, src_cp: []const u8, dst_cp: []const u8, depth: u32) Error!void {
+        if (depth > PURGE_MAX_DEPTH) return error.Unavailable;
+        try checkCancel(self.cancel);
+        const info = try statOnCtx(self.src.ctx, self.arena, src_cp);
+        if (info.reparse) {
+            _ = self.progress.files_skipped.fetchAdd(1, .monotonic);
+            return;
+        }
+
+        // Destination mirror must not exist; checked in walk before any write.
+        if (statOnCtx(self.dst.ctx, self.arena, dst_cp)) |_| {
+            return error.Conflict;
+        } else |err| {
+            if (err != error.NotFound) return err;
+        }
+        if (self.plan.items.len >= MAX_PLAN_NODES) return error.Unavailable;
+
+        if (info.is_dir) {
+            try self.plan.append(self.arena, .{ .kind = .dir, .src = src_cp, .dst = dst_cp });
+            const src_z = try dupZ(self.arena, src_cp);
+            const dir = smb2_opendir(self.src.ctx, src_z.ptr) orelse return mapStatus(0, self.src.ctx);
+            const Child = struct { name: []const u8, reparse: bool };
+            var children: std.ArrayList(Child) = .empty;
+            while (smb2_readdir(self.src.ctx, dir)) |ent| {
+                const raw = std.mem.span(ent.name);
+                if (std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) continue;
+                const copy = try self.arena.dupe(u8, raw);
+                try children.append(self.arena, .{
+                    .name = copy,
+                    .reparse = infoFromStat(ent.st).reparse,
+                });
+            }
+            smb2_closedir(self.src.ctx, dir);
+            for (children.items) |child| {
+                try checkCancel(self.cancel);
+                if (src_cp.len == 0 and std.ascii.eqlIgnoreCase(child.name, trash_dir)) continue;
+                if (isTempName(child.name) or isCopyTempName(child.name)) {
+                    _ = self.progress.files_skipped.fetchAdd(1, .monotonic);
+                    continue;
+                }
+                // Reparse points are skipped without stat/opendir (some
+                // servers fail path stat with STATUS_PATH_NOT_COVERED).
+                if (child.reparse) {
+                    _ = self.progress.files_skipped.fetchAdd(1, .monotonic);
+                    continue;
+                }
+                if (!validNewName(child.name)) return error.InvalidPath;
+                const child_src = try joinRel(self.arena, src_cp, child.name);
+                const child_dst = try joinRel(self.arena, dst_cp, child.name);
+                try self.walk(child_src, child_dst, depth + 1);
+            }
+        } else {
+            if (info.size > std.math.maxInt(i64)) return error.Unavailable;
+            const fsz: i64 = @intCast(info.size);
+            self.total_bytes = std.math.add(i64, self.total_bytes, fsz) catch return error.Unavailable;
+            self.total_files = std.math.add(i64, self.total_files, 1) catch return error.Unavailable;
+            try self.plan.append(self.arena, .{ .kind = .file, .src = src_cp, .dst = dst_cp });
+        }
+    }
+};
+
+/// Cross-share copy engine used by server jobs. Exactly two contexts for the
+/// whole job; plan arena lives until this returns (before terminal transition).
+pub fn copyJob(
+    backing: std.mem.Allocator,
+    creds: Creds,
+    from_share: []const u8,
+    from_path_cp: []const u8,
+    to_share: []const u8,
+    to_path_cp: []const u8,
+    nonce: [16]u8,
+    progress: *Progress,
+    cancel: *const std.atomic.Value(bool),
+) Error!void {
+    if (!validShareName(from_share) or !validShareName(to_share)) return error.InvalidPath;
+    if (to_path_cp.len == 0) return error.InvalidPath;
+    if (!validNewName(lastSegment(to_path_cp))) return error.InvalidPath;
+    if (isTrashRoot(from_path_cp) or isTrashRoot(to_path_cp)) return error.InvalidPath;
+
+    var arena_state = std.heap.ArenaAllocator.init(backing);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try checkCancel(cancel);
+    var src_conn = try openShare(arena, creds, from_share);
+    defer src_conn.deinit();
+    var dst_conn = try openShare(arena, creds, to_share);
+    defer dst_conn.deinit();
+
+    const buf = try arena.alloc(u8, MAX_WRITE_CHUNK);
+    var counter: u64 = 0;
+
+    const top = try statOnCtx(src_conn.ctx, arena, from_path_cp);
+    if (top.reparse) return error.InvalidPath;
+    if (top.is_dir) {
+        var plan: std.ArrayList(PlanNode) = .empty;
+        var walker = TreeWalk{
+            .arena = arena,
+            .src = &src_conn,
+            .dst = &dst_conn,
+            .plan = &plan,
+            .progress = progress,
+            .cancel = cancel,
+        };
+        const staging_cp = try copyStagingPath(arena, to_path_cp, nonce);
+        try walker.walk(from_path_cp, staging_cp, 0);
+        progress.bytes_total.store(walker.total_bytes, .monotonic);
+        progress.files_total.store(walker.total_files, .monotonic);
+        try checkCancel(cancel);
+        // Staging dir is created after walk (walk requires destination absent).
+        const staging_z = try dupZ(arena, staging_cp);
+        const mrc = smb2_mkdir(dst_conn.ctx, staging_z.ptr);
+        if (mrc < 0) return mapStatus(mrc, dst_conn.ctx);
+        var published = false;
+        defer if (!published) removeTree(dst_conn.ctx, arena, staging_cp, 0) catch {};
+        for (plan.items, 0..) |node, idx| {
+            if (idx == 0) continue; // root staging dir already created above
+            try checkCancel(cancel);
+            switch (node.kind) {
+                .dir => {
+                    const z = try dupZ(arena, node.dst);
+                    const rc = smb2_mkdir(dst_conn.ctx, z.ptr);
+                    if (rc < 0) return mapStatus(rc, dst_conn.ctx);
+                },
+                .file => {
+                    try copyFileContent(arena, &src_conn, &dst_conn, node.src, node.dst, buf, progress, cancel, nonce, &counter);
+                },
+            }
+        }
+        try checkCancel(cancel);
+        // Publish atomically: final must be absent; rename is authoritative.
+        const final_z = try dupZ(arena, to_path_cp);
+        var fst: Stat64 = undefined;
+        const frc = smb2_stat(dst_conn.ctx, final_z.ptr, &fst);
+        if (frc == 0) return error.Conflict;
+        const ferr = mapStatus(frc, dst_conn.ctx);
+        if (ferr != error.NotFound) return ferr;
+        const rrc = smb2_rename(dst_conn.ctx, staging_z.ptr, final_z.ptr);
+        if (rrc < 0) return mapStatus(rrc, dst_conn.ctx);
+        published = true;
+    } else {
+        if (top.size > std.math.maxInt(i64)) return error.Unavailable;
+        progress.bytes_total.store(@intCast(top.size), .monotonic);
+        progress.files_total.store(1, .monotonic);
+        try copyFileContent(arena, &src_conn, &dst_conn, from_path_cp, to_path_cp, buf, progress, cancel, nonce, &counter);
+    }
+}
+
+test "canonicalizePath: root and separators" {
+    const alloc = std.testing.allocator;
+    const root = try canonicalizePath(alloc, "");
+    defer alloc.free(root);
+    try std.testing.expectEqualStrings("", root);
+
+    const nested = try canonicalizePath(alloc, "/dir//sub/file.txt");
+    defer alloc.free(nested);
+    try std.testing.expectEqualStrings("dir\\sub\\file.txt", nested);
+
+    const back = try canonicalizePath(alloc, "a\\b");
+    defer alloc.free(back);
+    try std.testing.expectEqualStrings("a\\b", back);
+}
+
+test "canonicalizePath: rejects dot segments, control, too long" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.InvalidPath, canonicalizePath(alloc, "."));
+    try std.testing.expectError(error.InvalidPath, canonicalizePath(alloc, "a/../b"));
+    try std.testing.expectError(error.InvalidPath, canonicalizePath(alloc, "a/\x00b"));
+    try std.testing.expectError(error.InvalidPath, canonicalizePath(alloc, "a\nb"));
+    const long = try alloc.alloc(u8, MAX_PATH_LEN + 1);
+    defer alloc.free(long);
+    @memset(long, 'a');
+    try std.testing.expectError(error.InvalidPath, canonicalizePath(alloc, long));
+}
+
+test "sanitizeUtf8: invalid bytes become U+FFFD" {
+    const alloc = std.testing.allocator;
+    const out = try sanitizeUtf8(alloc, "ok\xff\xfe");
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("ok\u{FFFD}\u{FFFD}", out);
+    const valid = try sanitizeUtf8(alloc, "caf\xc3\xa9");
+    defer alloc.free(valid);
+    try std.testing.expectEqualStrings("caf\u{e9}", valid);
+}
+
+test "validatePublicPath: rejects reserved root segment case-insensitively" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.InvalidPath, validatePublicPath(alloc, ".smbwebclient-trash"));
+    try std.testing.expectError(error.InvalidPath, validatePublicPath(alloc, ".SMBWEBCLIENT-TRASH/x.json"));
+    try std.testing.expectError(error.InvalidPath, validatePublicPath(alloc, "/.SmbWebClient-Trash\\x"));
+    // Nested segment is not the reserved ROOT segment.
+    const nested = try validatePublicPath(alloc, "dir/.smbwebclient-trash");
+    defer alloc.free(nested);
+    try std.testing.expectEqualStrings("dir\\.smbwebclient-trash", nested);
+}
+
+test "validNewName and temp pattern" {
+    try std.testing.expect(validNewName("hola.txt"));
+    try std.testing.expect(validNewName("caf\xc3\xa9"));
+    try std.testing.expect(!validNewName(""));
+    try std.testing.expect(!validNewName("."));
+    try std.testing.expect(!validNewName(".."));
+    try std.testing.expect(!validNewName("a/b"));
+    try std.testing.expect(!validNewName("a\\b"));
+    try std.testing.expect(!validNewName("trail."));
+    try std.testing.expect(!validNewName("trail "));
+    try std.testing.expect(!validNewName("bad|name"));
+    try std.testing.expect(!validNewName(".smbwebclient-trash"));
+    try std.testing.expect(!validNewName(".smbwebclient-trash"));
+    try std.testing.expect(!validNewName(".smbwebclient-tmp-0123456789abcdef"));
+    try std.testing.expect(!validNewName(".smbwebclient-tmp-short"));
+}
+
+test "validTrashId" {
+    try std.testing.expect(validTrashId("0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!validTrashId("0123456789abcdef0123456789abcde"));
+    try std.testing.expect(!validTrashId("0123456789ABCDEF0123456789abcdef"));
+    try std.testing.expect(!validTrashId("../0123456789abcdef0123456789ab"));
+}
+
+test "isCopyTempName: prefix case-insensitive, 32 lowercase hex" {
+    try std.testing.expect(isCopyTempName(".smbwebclient-copy-0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(isCopyTempName(".SMBWEBCLIENT-COPY-0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!isCopyTempName(".smbwebclient-copy-0123456789ABCDEF0123456789abcdef"));
+    try std.testing.expect(!isCopyTempName(".smbwebclient-copy-short"));
+    try std.testing.expect(!isCopyTempName(".smbwebclient-copy-0123456789abcdef0123456789abcdef0"));
+    try std.testing.expect(!isCopyTempName(".smbwebclient-tmp-0123456789abcdef"));
+    try std.testing.expect(!isCopyTempName("copy-0123456789abcdef0123456789abcdef"));
+}
+
+/// A broken/hostile server can report mtime with the high bit set; casting
+/// that to i64 would panic and abort the whole process. Clamp to 0 instead.
+fn saturateMtime(v: u64) i64 {
+    return if (v > std.math.maxInt(i64)) 0 else @intCast(v);
+}
+
+test "saturateMtime clamps hostile values instead of panicking" {
+    try std.testing.expectEqual(@as(i64, 0), saturateMtime(0));
+    try std.testing.expectEqual(@as(i64, 1_700_000_000), saturateMtime(1_700_000_000));
+    try std.testing.expectEqual(std.math.maxInt(i64), saturateMtime(std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(i64, 0), saturateMtime(@as(u64, std.math.maxInt(i64)) + 1));
+    try std.testing.expectEqual(@as(i64, 0), saturateMtime(std.math.maxInt(u64)));
+}
+
+test "validNewName rejects copy staging prefix and accepts legitimate names" {
+    try std.testing.expect(!validNewName(".smbwebclient-copy-0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!validNewName(".SMBWEBCLIENT-COPY-0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!validNewName(".smbwebclient-copy-anything"));
+    try std.testing.expect(validNewName(".smbwebclient-copy"));
+    try std.testing.expect(validNewName(".smbwebclient-copyx"));
+    try std.testing.expect(validNewName("copy-file.txt"));
+    try std.testing.expect(!validNewName(".smbwebclient-copy-0123456789abcdef0123456789abcdef.txt"));
+    try std.testing.expect(validNewName("my.smbwebclient-copy-x"));
+}
+
+test "copyStagingPath: sibling name derived from nonce" {
+    const alloc = std.testing.allocator;
+    const nonce: [16]u8 = .{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+    const staging = try copyStagingPath(alloc, "dir\\sub\\final", nonce);
+    defer alloc.free(staging);
+    try std.testing.expectEqualStrings("dir\\sub\\.smbwebclient-copy-0123456789abcdef0123456789abcdef", staging);
+    try std.testing.expect(isCopyTempName(lastSegment(staging)));
+}
