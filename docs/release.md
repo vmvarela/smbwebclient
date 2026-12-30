@@ -61,9 +61,10 @@ Workflow: **Zig Release** (`.github/workflows/release.yml`).
    ejecuta el relink LGPL y valida `dist/` sin crear draft, sin paquetes y sin
    distribuir a ningún canal. No continuar si falla.
 2. **Tag**: con autorización expresa, crear primero el tag pre-release
-   `v3.1.0-rc.1` desde el commit de `next` que se quiera publicar y
+   `v4.0.0-rc.1` desde el commit de `next` que se quiera publicar y
    empujarlo. Los tags `-rc.N` producen una GitHub Release marcada
-   **prerelease**; el tag estable `v3.1.0` queda libre para la release final
+   **prerelease**; el tag estable `v4.0.0` queda libre para la release final
+   (la eliminación del backend PHP es un cambio mayor: por eso 4.0.0)
    una vez validada la rc. El push del tag se hace manualmente y este
    documento **no** lo autoriza.
 3. **Publicación automática**: el push del tag dispara «Zig Release»:
@@ -126,7 +127,7 @@ Notas:
    (en Windows, `smbwebclient-x86_64-windows.exe serve`).
 4. El banner de arranque muestra la versión embebida
    (`smbwebclient <versión> en http://127.0.0.1:<puerto>`); debe coincidir
-   con el tag publicado (p. ej. `v3.1.0-rc.1` en pre-release).
+   con el tag publicado (p. ej. `v4.0.0-rc.1` en pre-release).
 
 ## Actualización de dependencia (zig-deps)
 

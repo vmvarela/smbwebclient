@@ -2,7 +2,7 @@
 # Generates .deb, .rpm and .apk packages.
 #
 # Environment variables (expanded by nfpm):
-#   VERSION  — release version without leading "v" (e.g. "3.1.0")
+#   VERSION  — release version without leading "v" (e.g. "4.0.0")
 #   GOARCH   — nfpm architecture token:
 #                amd64 → x86_64 binaries  (deb: amd64,  rpm: x86_64)
 #                arm64 → aarch64 binaries (deb: arm64,  rpm: aarch64)
@@ -13,9 +13,9 @@
 #              ./LICENSE and ./LICENCE-LGPL-2.1.txt (staged from the repo).
 #
 # Invocation (from the staging directory):
-#   BINPATH=smbwebclient VERSION=3.1.0 GOARCH=amd64 nfpm package -p deb -f packaging/nfpm.yaml -t dist/
-#   BINPATH=smbwebclient VERSION=3.1.0 GOARCH=amd64 nfpm package -p rpm -f packaging/nfpm.yaml -t dist/
-#   BINPATH=smbwebclient VERSION=3.1.0 GOARCH=amd64 nfpm package -p apk -f packaging/nfpm.yaml -t dist/
+#   BINPATH=smbwebclient VERSION=4.0.0 GOARCH=amd64 nfpm package -p deb -f packaging/nfpm.yaml -t dist/
+#   BINPATH=smbwebclient VERSION=4.0.0 GOARCH=amd64 nfpm package -p rpm -f packaging/nfpm.yaml -t dist/
+#   BINPATH=smbwebclient VERSION=4.0.0 GOARCH=amd64 nfpm package -p apk -f packaging/nfpm.yaml -t dist/
 
 name: smbwebclient
 arch: "${GOARCH}"
