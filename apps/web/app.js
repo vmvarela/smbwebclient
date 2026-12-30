@@ -88,7 +88,32 @@
       modified: 'Modificado',
       oneItem: '1 elemento',
       oneSelected: '1 elemento seleccionado',
-      noResults: 'Sin resultados para «{q}»'
+      noResults: 'Sin resultados para «{q}»',
+      error400: 'La solicitud no es válida. Revisa los datos e inténtalo de nuevo.',
+      error404: 'No se ha encontrado el recurso.',
+      error503: 'El servicio no está disponible ahora. Inténtalo más tarde.',
+      copy: 'Copiar',
+      copyTitle: 'Copiar elemento',
+      copyToShare: 'Recurso compartido de destino',
+      copyToDir: 'Carpeta de destino',
+      copyToName: 'Nombre de destino',
+      copyNoOtherShare: 'No hay otro recurso compartido disponible.',
+      copyStarted: 'Copia iniciada.',
+      cancel: 'Cancelar',
+      jobs: 'Trabajos',
+      jobsTitle: 'Trabajos en segundo plano',
+      noJobs: 'No hay trabajos todavía.',
+      closeJobs: 'Cerrar panel de trabajos',
+      job_queued: 'En cola',
+      job_running: 'En curso',
+      job_cancelling: 'Cancelando',
+      job_done: 'Terminado',
+      job_error: 'Error',
+      job_cancelled: 'Cancelado',
+      jobBytes: '{done} de {total}',
+      jobFiles: '{done} de {total} ficheros',
+      jobSkipped: '{count} omitidos',
+      cancelJob: 'Cancelar'
     },
     en: {
       appTitle: 'SMB · File browser',
@@ -175,7 +200,32 @@
       modified: 'Modified',
       oneItem: '1 item',
       oneSelected: '1 item selected',
-      noResults: 'No results for "{q}"'
+      noResults: 'No results for "{q}"',
+      error400: 'The request is not valid. Check the details and try again.',
+      error404: 'The resource was not found.',
+      error503: 'The service is unavailable right now. Please try again later.',
+      copy: 'Copy',
+      copyTitle: 'Copy item',
+      copyToShare: 'Destination share',
+      copyToDir: 'Destination folder',
+      copyToName: 'Destination name',
+      copyNoOtherShare: 'No other shared resource is available.',
+      copyStarted: 'Copy started.',
+      cancel: 'Cancel',
+      jobs: 'Jobs',
+      jobsTitle: 'Background jobs',
+      noJobs: 'No jobs yet.',
+      closeJobs: 'Close jobs panel',
+      job_queued: 'Queued',
+      job_running: 'Running',
+      job_cancelling: 'Cancelling',
+      job_done: 'Done',
+      job_error: 'Error',
+      job_cancelled: 'Cancelled',
+      jobBytes: '{done} of {total}',
+      jobFiles: '{done} of {total} files',
+      jobSkipped: '{count} skipped',
+      cancelJob: 'Cancel'
     }
   };
 
@@ -244,6 +294,21 @@
   const refreshBtn = $('btn-refresh');
   const searchInput = $('search-input');
   const statusCountEl = $('status-count');
+  const copyBtn = $('btn-copy');
+  const jobsBtn = $('btn-jobs');
+  const jobsBadge = $('jobs-badge');
+  const jobsPanel = $('jobs-panel');
+  const jobsList = $('jobs-list');
+  const closeJobsBtn = $('btn-close-jobs');
+  const copyDialog = $('copy-dialog');
+  const copyForm = $('copy-form');
+  const copyFromEl = $('copy-from');
+  const copyErrorEl = $('copy-error');
+  const copyToShareEl = $('copy-to-share');
+  const copyNoShareEl = $('copy-no-share');
+  const copyToDirEl = $('copy-to-dir');
+  const copyToNameEl = $('copy-to-name');
+  const copySubmitBtn = $('copy-submit');
 
   /* ── State ── */
   let token = '';
@@ -263,6 +328,11 @@
   let sortDir = 1;
   let viewKind = 'details';
   let searchText = '';
+  // Background copy jobs (pass 3): plain JS state, like the trash view.
+  let jobs = [];
+  let jobsOpen = false;
+  let jobsTimer = null;
+  let copySource = null;
 
   function setStatus(text, isError) {
     statusEl.textContent = text;
@@ -286,6 +356,7 @@
     renameBtn.disabled = busy || viewMode !== 'files' || !sel;
     deleteCmdBtn.disabled = busy || viewMode !== 'files' || !sel;
     downloadCmdBtn.disabled = busy || viewMode !== 'files' || !sel || !!(sel && sel.is_dir);
+    copyBtn.disabled = busy || viewMode !== 'files' || !sel;
     restoreBtn.disabled = busy || viewMode !== 'trash' || !sel;
     purgeBtn.disabled = busy || viewMode !== 'trash' || !sel;
   }
@@ -458,14 +529,19 @@
     let data = null;
     try { data = await res.json(); } catch (e) { data = null; }
     if (!res.ok) {
-      // 409 is mapped by STATUS to localized copy: never show the
-      // server's English "conflict" string for it.
+      // Known statuses map by STATUS to localized copy (409 conflict,
+      // 400/404/503): never show the server's English string for them.
+      const statusCopy = {
+        400: t('error400'),
+        404: t('error404'),
+        409: t('conflict'),
+        503: t('error503')
+      };
       const msg =
-        res.status === 409
-          ? t('conflict')
-          : data && typeof data.error === 'string' && data.error.trim()
-            ? data.error
-            : t('genericError', { status: res.status });
+        statusCopy[res.status] ||
+        (data && typeof data.error === 'string' && data.error.trim()
+          ? data.error
+          : t('genericError', { status: res.status }));
       const err = new Error(msg);
       err.status = res.status;
       throw err;
@@ -499,6 +575,15 @@
     trashShare = '';
     selectedName = '';
     selectedTrashId = '';
+    jobs = [];
+    jobsOpen = false;
+    if (jobsTimer) { clearInterval(jobsTimer); jobsTimer = null; }
+    jobsPanel.hidden = true;
+    jobsBtn.setAttribute('aria-pressed', 'false');
+    jobsBadge.hidden = true;
+    jobsBadge.textContent = '';
+    if (copyDialog.open) copyDialog.close();
+    copySource = null;
     current = { share: '', path: '' };
     jsHistory = [];
     uploadInput.value = '';
@@ -630,7 +715,9 @@
     chevR: [['path', 'M9 5l7 7-7 7']],
     chevD: [['path', 'M5 9l7 7 7-7']],
     arrowLeft: [['path', 'M19 12H5'], ['path', 'M11 6l-6 6 6 6']],
-    person: [['circle', 12, 8.5, 3.8], ['path', 'M4.5 20a7.5 7.5 0 0 1 15 0']]
+    person: [['circle', 12, 8.5, 3.8], ['path', 'M4.5 20a7.5 7.5 0 0 1 15 0']],
+    copy: [['rect', 8, 8, 13, 13, 2], ['path', 'M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3']],
+    x: [['path', 'M5 5l14 14M19 5L5 19']]
   };
 
   function iconMarkup(spec) {
@@ -1221,6 +1308,7 @@
         entry.is_dir ? 'folder' : 'download',
         () => { openEntry(entry, entryPath); }
       ));
+      actions.appendChild(detailsAction(t('copy'), 'copy', () => { openCopyPicker(); }));
       actions.appendChild(detailsAction(t('rename'), 'pencil', () => { renameEntry(entry, entryPath, basePath, share); }));
       actions.appendChild(detailsAction(t('delete'), 'trash', () => { deleteEntry(entry, entryPath, share); }, true));
       detailsPane.appendChild(actions);
@@ -1243,6 +1331,236 @@
       await loadTrash();
     }
   }
+
+  /* ── Copy with destination picker & background jobs (pass 3, C13) ──
+     Plain JS state like the trash view: nothing here goes through WASM.
+     Copy does NOT auto-navigate to the destination when it finishes. */
+  const JOB_ACTIVE = ['queued', 'running', 'cancelling'];
+
+  function copyJoin(dir, name) {
+    const d = String(dir || '').replace(/^\/+|\/+$/g, '');
+    const n = String(name || '').replace(/^\/+/, '');
+    return d ? d + '/' + n : n;
+  }
+
+  function openCopyPicker() {
+    const entry = getSelectedEntry();
+    if (!entry || busy || viewMode !== 'files' || !current.share) return;
+    copySource = { share: current.share, path: joinPath(current.path, entry.name) };
+    copyFromEl.textContent = copySource.share + ' · ' + copySource.path;
+    copyErrorEl.hidden = true;
+    copyErrorEl.textContent = '';
+    copyToShareEl.textContent = '';
+    shares
+      .filter((s) => s.name !== current.share)
+      .forEach((s) => {
+        const opt = document.createElement('option');
+        opt.value = s.name;
+        opt.textContent = s.name;
+        copyToShareEl.appendChild(opt);
+      });
+    const none = copyToShareEl.options.length === 0;
+    copyNoShareEl.hidden = !none;
+    copyToDirEl.value = current.path;
+    copyToNameEl.value = entry.name;
+    copySubmitBtn.disabled = none;
+    if (!copyDialog.open) copyDialog.showModal();
+  }
+
+  function hasActiveJobs() {
+    return jobs.some((j) => JOB_ACTIVE.includes(j.state));
+  }
+
+  function syncJobsPolling() {
+    const shouldPoll = !!token && (jobsOpen || hasActiveJobs());
+    if (shouldPoll && !jobsTimer) {
+      jobsTimer = setInterval(() => { refreshJobs(); }, 1000);
+    } else if (!shouldPoll && jobsTimer) {
+      clearInterval(jobsTimer);
+      jobsTimer = null;
+    }
+  }
+
+  function updateJobsBadge() {
+    const active = jobs.filter((j) => JOB_ACTIVE.includes(j.state)).length;
+    jobsBadge.hidden = active === 0;
+    jobsBadge.textContent = active ? String(active) : '';
+  }
+
+  function jobStateLabel(state) {
+    const label = t('job_' + state);
+    return label === 'job_' + state ? state : label;
+  }
+
+  function renderJobs() {
+    jobsList.textContent = '';
+    if (!jobs.length) {
+      const empty = document.createElement('p');
+      empty.className = 'jobs-empty';
+      empty.textContent = t('noJobs');
+      jobsList.appendChild(empty);
+      return;
+    }
+    jobs.forEach((job) => {
+      const card = document.createElement('div');
+      card.className = 'job-card';
+
+      const top = document.createElement('div');
+      top.className = 'job-top';
+      const title = document.createElement('span');
+      title.className = 'job-title';
+      title.textContent =
+        String(job.from_share || '') + '/' + String(job.from_path || '') +
+        ' → ' +
+        String(job.to_share || '') + '/' + String(job.to_path || '');
+      top.appendChild(title);
+      const statePill = document.createElement('span');
+      statePill.className =
+        'job-state' + (JOB_ACTIVE.includes(job.state) || ['done', 'error', 'cancelled'].includes(job.state) ? ' st-' + job.state : '');
+      statePill.textContent = jobStateLabel(job.state);
+      top.appendChild(statePill);
+      if (JOB_ACTIVE.includes(job.state)) {
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'job-cancel';
+        cancelBtn.textContent = t('cancelJob');
+        cancelBtn.addEventListener('click', () => { cancelJob(job.id); });
+        top.appendChild(cancelBtn);
+      }
+      card.appendChild(top);
+
+      const determinate = typeof job.bytes_total === 'number';
+      const bar = document.createElement('div');
+      bar.className = 'progress';
+      bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-min', '0');
+      bar.setAttribute('aria-max', '100');
+      const fill = document.createElement('div');
+      if (determinate) {
+        const pct = job.bytes_total > 0
+          ? Math.max(0, Math.min(100, Math.round(((job.bytes_done || 0) / job.bytes_total) * 100)))
+          : 0;
+        fill.className = 'progress-fill';
+        fill.style.width = pct + '%';
+        bar.setAttribute('aria-valuenow', String(pct));
+      } else {
+        fill.className = 'progress-fill indeterminate';
+      }
+      bar.appendChild(fill);
+      card.appendChild(bar);
+
+      const meta = document.createElement('div');
+      meta.className = 'job-meta';
+      if (determinate) {
+        const bytes = document.createElement('span');
+        bytes.textContent = t('jobBytes', {
+          done: formatSize(job.bytes_done || 0),
+          total: formatSize(job.bytes_total)
+        });
+        meta.appendChild(bytes);
+      }
+      if (typeof job.files_total === 'number') {
+        const files = document.createElement('span');
+        files.textContent = t('jobFiles', { done: job.files_done || 0, total: job.files_total });
+        meta.appendChild(files);
+      }
+      if (typeof job.files_skipped === 'number' && job.files_skipped > 0) {
+        const skipped = document.createElement('span');
+        skipped.textContent = t('jobSkipped', { count: job.files_skipped });
+        meta.appendChild(skipped);
+      }
+      if (meta.childNodes.length) card.appendChild(meta);
+
+      if (typeof job.error === 'string' && job.error) {
+        const errLine = document.createElement('p');
+        errLine.className = 'job-error';
+        errLine.textContent = job.error;
+        card.appendChild(errLine);
+      }
+
+      jobsList.appendChild(card);
+    });
+  }
+
+  async function refreshJobs() {
+    try {
+      const data = await fetchJson('/api/jobs');
+      jobs =
+        data && Array.isArray(data.jobs)
+          ? data.jobs.filter((j) => j && typeof j.id === 'string' && typeof j.state === 'string')
+          : [];
+      renderJobs();
+      updateJobsBadge();
+    } catch (err) {
+      // Polling stays silent except for session expiry.
+      if (err && err.status === 401) expireSession(err.message);
+    }
+    syncJobsPolling();
+  }
+
+  async function cancelJob(id) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await postJson('/api/jobs/cancel', { id });
+    } catch (err) {
+      setBusy(false);
+      handleApiError(err);
+      return;
+    }
+    setBusy(false);
+    refreshJobs();
+  }
+
+  function openJobsPanel() {
+    jobsOpen = true;
+    jobsPanel.hidden = false;
+    jobsBtn.setAttribute('aria-pressed', 'true');
+    refreshJobs();
+    syncJobsPolling();
+  }
+
+  function closeJobsPanel() {
+    jobsOpen = false;
+    jobsPanel.hidden = true;
+    jobsBtn.setAttribute('aria-pressed', 'false');
+    syncJobsPolling();
+  }
+
+  copyForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!copySource || !copyToShareEl.value) return;
+    const name = copyToNameEl.value.trim();
+    if (!name) return;
+    const toPath = copyJoin(copyToDirEl.value, name);
+    copySubmitBtn.disabled = true;
+    try {
+      await postJson('/api/copy', {
+        from_share: copySource.share,
+        from_path: copySource.path,
+        to_share: copyToShareEl.value,
+        to_path: toPath
+      });
+    } catch (err) {
+      copySubmitBtn.disabled = false;
+      if (err && err.status === 401) handleApiError(err);
+      else {
+        copyErrorEl.textContent = err && err.message ? err.message : t('genericError', { status: 0 });
+        copyErrorEl.hidden = false;
+      }
+      return;
+    }
+    copyDialog.close();
+    setStatus(t('copyStarted'));
+    openJobsPanel();
+  });
+  $('btn-copy-cancel').addEventListener('click', () => { copyDialog.close(); });
+  copyBtn.addEventListener('click', openCopyPicker);
+  jobsBtn.addEventListener('click', () => {
+    if (jobsOpen) closeJobsPanel();
+    else openJobsPanel();
+  });
+  closeJobsBtn.addEventListener('click', closeJobsPanel);
 
   /* Choosing a file from the Nuevo menu uploads it right away. */
   uploadInput.addEventListener('change', () => {

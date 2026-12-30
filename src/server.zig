@@ -14,6 +14,12 @@ const max_upload_bytes: u64 = 536870912; // 512 MiB
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
 const max_sessions: usize = 64;
 const download_chunk_bytes: usize = 1024 * 1024;
+const job_ttl_ms: i64 = 60 * 60 * 1000;
+const max_jobs_retained_total: usize = 256;
+const max_jobs_retained_session: usize = 32;
+const max_jobs_active_total: usize = 16;
+const max_jobs_active_session: usize = 4;
+const job_worker_count: usize = 4;
 
 const ConnectionSlots = struct {
     active: std.atomic.Value(u32) = .init(0),
@@ -155,11 +161,391 @@ const SessionStore = struct {
         }
         return false;
     }
+
+    /// True if token is a live (non-expired) session. Lock order callers:
+    /// jobs_mu -> sessions.mu (never the reverse).
+    fn exists(self: *SessionStore, io: std.Io, token: [32]u8, now_ms: i64) bool {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.map.get(token)) |sess| return sess.expires_ms > now_ms;
+        return false;
+    }
 };
 
 var sessions: SessionStore = .{};
 // Single mutex serializing delete/restore/purge handlers (frozen pass 2).
 var trash_mu: std.Io.Mutex = .init;
+
+const JobState = enum { queued, running, cancelling, done, @"error", cancelled };
+
+fn jobIsTerminal(s: JobState) bool {
+    return s == .done or s == .@"error" or s == .cancelled;
+}
+
+fn jobIsActive(s: JobState) bool {
+    return s == .queued or s == .running or s == .cancelling;
+}
+
+const Job = struct {
+    id: [16]u8,
+    owner: [32]u8,
+    creds: Creds,
+    from_share: []u8,
+    from_path: []u8, // canonical (backslash)
+    to_share: []u8,
+    to_path: []u8, // canonical (backslash)
+    kind: smb.CopyKind,
+    progress: smb.Progress = .{},
+    cancel: std.atomic.Value(bool) = .init(false),
+    state: JobState = .queued,
+    err_msg: ?[]const u8 = null,
+    created_ms: i64,
+    finished_ms: ?i64 = null,
+};
+
+var jobs: std.AutoHashMapUnmanaged([16]u8, *Job) = .empty;
+var job_queue: std.ArrayList([16]u8) = .empty;
+var jobs_mu: std.Io.Mutex = .init;
+var jobs_cond: std.Io.Condition = .init;
+var jobs_workers_started: bool = false;
+
+fn dupePage(s: []const u8) ![]u8 {
+    return std.heap.page_allocator.dupe(u8, s);
+}
+
+fn freeCredsPage(creds: *Creds) void {
+    zeroize(creds.password);
+    std.heap.page_allocator.free(creds.server);
+    std.heap.page_allocator.free(creds.domain);
+    std.heap.page_allocator.free(creds.user);
+    std.heap.page_allocator.free(creds.password);
+}
+
+fn destroyJob(job: *Job) void {
+    freeCredsPage(&job.creds);
+    zeroize(job.owner[0..]);
+    std.heap.page_allocator.free(job.from_share);
+    std.heap.page_allocator.free(job.from_path);
+    std.heap.page_allocator.free(job.to_share);
+    std.heap.page_allocator.free(job.to_path);
+    std.heap.page_allocator.destroy(job);
+}
+
+fn allocJob(
+    id: [16]u8,
+    owner: [32]u8,
+    creds_src: anytype,
+    from_share: []const u8,
+    from_path: []const u8,
+    to_share: []const u8,
+    to_path: []const u8,
+    kind: smb.CopyKind,
+    created_ms: i64,
+) !*Job {
+    var creds = try dupCreds(std.heap.page_allocator, creds_src);
+    errdefer freeCredsPage(&creds);
+    const fs = try dupePage(from_share);
+    errdefer std.heap.page_allocator.free(fs);
+    const fp = try dupePage(from_path);
+    errdefer std.heap.page_allocator.free(fp);
+    const ts = try dupePage(to_share);
+    errdefer std.heap.page_allocator.free(ts);
+    const tp = try dupePage(to_path);
+    errdefer std.heap.page_allocator.free(tp);
+    const job = try std.heap.page_allocator.create(Job);
+    errdefer std.heap.page_allocator.destroy(job);
+    job.* = .{
+        .id = id,
+        .owner = owner,
+        .creds = creds,
+        .from_share = fs,
+        .from_path = fp,
+        .to_share = ts,
+        .to_path = tp,
+        .kind = kind,
+        .created_ms = created_ms,
+    };
+    return job;
+}
+
+fn evictOldestTerminalLocked(owner_filter: ?[32]u8) bool {
+    var victim: ?[16]u8 = null;
+    var victim_fin: i64 = 0;
+    var it = jobs.iterator();
+    while (it.next()) |e| {
+        const job = e.value_ptr.*;
+        if (!jobIsTerminal(job.state)) continue;
+        if (owner_filter) |of| {
+            if (!std.mem.eql(u8, of[0..], job.owner[0..])) continue;
+        }
+        const fin = job.finished_ms orelse 0;
+        if (victim == null or fin < victim_fin) {
+            victim = e.key_ptr.*;
+            victim_fin = fin;
+        }
+    }
+    if (victim) |k| {
+        if (jobs.fetchRemove(k)) |kv| {
+            destroyJob(kv.value);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn sweepJobsLocked(io: std.Io, now_ms: i64) void {
+    var remove_keys: [max_jobs_retained_total + 32][16]u8 = undefined;
+    var rn: usize = 0;
+    var it = jobs.iterator();
+    while (it.next()) |e| {
+        const job = e.value_ptr.*;
+        const owner_exists = sessions.exists(io, job.owner, now_ms);
+        if (!owner_exists and jobIsActive(job.state)) {
+            job.cancel.store(true, .release);
+            if (job.state == .queued) {
+                job.state = .cancelled;
+                job.finished_ms = now_ms;
+                job.err_msg = null;
+            } else if (job.state == .running) {
+                job.state = .cancelling;
+            }
+        }
+        if (jobIsTerminal(job.state)) {
+            const fin = job.finished_ms orelse now_ms;
+            const expired = now_ms - fin > job_ttl_ms;
+            if ((expired or !owner_exists) and rn < remove_keys.len) {
+                remove_keys[rn] = e.key_ptr.*;
+                rn += 1;
+            }
+        }
+    }
+    for (remove_keys[0..rn]) |k| {
+        if (jobs.fetchRemove(k)) |kv| destroyJob(kv.value);
+    }
+
+    // Retained caps: evict oldest terminal entries; active jobs are never evicted.
+    while (jobs.count() > max_jobs_retained_total) {
+        if (!evictOldestTerminalLocked(null)) break;
+    }
+    var owners: [max_jobs_retained_total + 32][32]u8 = undefined;
+    var owners_n: usize = 0;
+    var it2 = jobs.iterator();
+    while (it2.next()) |e| {
+        const owner = e.value_ptr.*.owner;
+        var seen = false;
+        for (owners[0..owners_n]) |o| {
+            if (std.mem.eql(u8, o[0..], owner[0..])) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen and owners_n < owners.len) {
+            owners[owners_n] = owner;
+            owners_n += 1;
+        }
+    }
+    for (owners[0..owners_n]) |owner| {
+        while (true) {
+            var count: usize = 0;
+            var it3 = jobs.iterator();
+            while (it3.next()) |e| {
+                if (std.mem.eql(u8, owner[0..], e.value_ptr.*.owner[0..])) count += 1;
+            }
+            if (count <= max_jobs_retained_session) break;
+            if (!evictOldestTerminalLocked(owner)) break;
+        }
+    }
+}
+
+const JobCounts = struct {
+    active_total: usize = 0,
+    active_owner: usize = 0,
+    retained_total: usize = 0,
+    retained_owner: usize = 0,
+};
+
+fn jobCountsLocked(owner: [32]u8) JobCounts {
+    var c: JobCounts = .{};
+    var it = jobs.iterator();
+    while (it.next()) |e| {
+        const job = e.value_ptr.*;
+        const same = std.mem.eql(u8, owner[0..], job.owner[0..]);
+        c.retained_total += 1;
+        if (same) c.retained_owner += 1;
+        if (jobIsActive(job.state)) {
+            c.active_total += 1;
+            if (same) c.active_owner += 1;
+        }
+    }
+    return c;
+}
+
+fn activeCapsExceededLocked(owner: [32]u8) bool {
+    const c = jobCountsLocked(owner);
+    return c.active_total >= max_jobs_active_total or c.active_owner >= max_jobs_active_session;
+}
+
+fn ensureRetainedRoomLocked(owner: [32]u8) bool {
+    while (true) {
+        const c = jobCountsLocked(owner);
+        if (c.retained_total < max_jobs_retained_total and c.retained_owner < max_jobs_retained_session)
+            return true;
+        const evicted = if (c.retained_owner >= max_jobs_retained_session)
+            evictOldestTerminalLocked(owner)
+        else
+            evictOldestTerminalLocked(null);
+        if (!evicted) return false;
+    }
+}
+
+fn ensureWorkersStartedLocked(io: std.Io) void {
+    if (jobs_workers_started) return;
+    jobs_workers_started = true;
+    var i: usize = 0;
+    while (i < job_worker_count) : (i += 1) {
+        const t = std.Thread.spawn(.{}, workerMain, .{io}) catch {
+            std.debug.print("jobs: failed to spawn worker\n", .{});
+            continue;
+        };
+        t.detach();
+    }
+}
+
+fn jobErrString(err: smb.Error) []const u8 {
+    return switch (err) {
+        error.InvalidPath => "bad request",
+        error.LogonFailed => "unauthorized",
+        error.AccessDenied => "forbidden",
+        error.NotFound => "not found",
+        error.Conflict => "conflict",
+        error.Unavailable, error.OutOfMemory => "bad gateway",
+        error.Cancelled => "bad gateway",
+    };
+}
+
+fn workerMain(io: std.Io) void {
+    while (true) {
+        var job_opt: ?*Job = null;
+        {
+            jobs_mu.lockUncancelable(io);
+            while (true) {
+                if (job_queue.items.len > 0) {
+                    const id = job_queue.orderedRemove(0);
+                    if (jobs.get(id)) |j| {
+                        if (j.state == .queued) {
+                            j.state = .running;
+                            job_opt = j;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                jobs_cond.wait(io, &jobs_mu) catch {};
+            }
+            jobs_mu.unlock(io);
+        }
+        const j = job_opt.?;
+        const nonce = j.id;
+        const result = smb.copyJob(
+            std.heap.page_allocator,
+            toSmb(&j.creds),
+            j.from_share,
+            j.from_path,
+            j.to_share,
+            j.to_path,
+            nonce,
+            &j.progress,
+            &j.cancel,
+        );
+        // Terminal transition under lock; do not touch *Job after unlock.
+        jobs_mu.lockUncancelable(io);
+        const finished = nowMs(io);
+        if (result) |_| {
+            j.state = .done;
+            j.err_msg = null;
+        } else |err| {
+            if (err == error.Cancelled or j.cancel.load(.acquire) or j.state == .cancelling) {
+                j.state = .cancelled;
+                j.err_msg = null;
+            } else {
+                j.state = .@"error";
+                j.err_msg = jobErrString(err);
+            }
+        }
+        j.finished_ms = finished;
+        jobs_mu.unlock(io);
+    }
+}
+
+fn cancelJobsForOwner(io: std.Io, owner: [32]u8, now_ms: i64) void {
+    jobs_mu.lockUncancelable(io);
+    defer jobs_mu.unlock(io);
+    var it = jobs.iterator();
+    while (it.next()) |e| {
+        const job = e.value_ptr.*;
+        if (!std.mem.eql(u8, owner[0..], job.owner[0..])) continue;
+        if (!jobIsActive(job.state)) continue;
+        job.cancel.store(true, .release);
+        if (job.state == .queued) {
+            job.state = .cancelled;
+            job.finished_ms = now_ms;
+            job.err_msg = null;
+        } else if (job.state == .running) {
+            job.state = .cancelling;
+        }
+    }
+}
+
+const JobResp = struct {
+    id: []const u8,
+    state: []const u8,
+    from_share: []const u8,
+    from_path: []const u8,
+    to_share: []const u8,
+    to_path: []const u8,
+    kind: []const u8,
+    bytes_done: u64,
+    bytes_total: ?u64,
+    files_done: u64,
+    files_total: ?u64,
+    files_skipped: u64,
+    @"error": ?[]const u8,
+    created_at: []const u8,
+    finished_at: ?[]const u8,
+};
+
+fn jobToResp(alloc: std.mem.Allocator, job: *const Job) !JobResp {
+    const id_hex = std.fmt.bytesToHex(job.id, .lower);
+    const id_copy = try alloc.dupe(u8, id_hex[0..]);
+    const from_share = try alloc.dupe(u8, job.from_share);
+    const to_share = try alloc.dupe(u8, job.to_share);
+    const from_path = try smb.toSlashPath(alloc, job.from_path);
+    const to_path = try smb.toSlashPath(alloc, job.to_path);
+    const created_at = try formatIsoUtc(alloc, @divTrunc(job.created_ms, 1000));
+    const finished_at: ?[]const u8 = if (job.finished_ms) |fm|
+        try formatIsoUtc(alloc, @divTrunc(fm, 1000))
+    else
+        null;
+    const bt_raw = job.progress.bytes_total.load(.monotonic);
+    const ft_raw = job.progress.files_total.load(.monotonic);
+    return .{
+        .id = id_copy,
+        .state = @tagName(job.state),
+        .from_share = from_share,
+        .from_path = from_path,
+        .to_share = to_share,
+        .to_path = to_path,
+        .kind = @tagName(job.kind),
+        .bytes_done = job.progress.bytes_done.load(.monotonic),
+        .bytes_total = if (bt_raw < 0) null else @intCast(bt_raw),
+        .files_done = job.progress.files_done.load(.monotonic),
+        .files_total = if (ft_raw < 0) null else @intCast(ft_raw),
+        .files_skipped = job.progress.files_skipped.load(.monotonic),
+        .@"error" = job.err_msg,
+        .created_at = created_at,
+        .finished_at = finished_at,
+    };
+}
 
 fn zeroize(s: []u8) void {
     for (s) |*b| {
@@ -264,6 +650,9 @@ fn route(
         if (std.mem.eql(u8, path, "/api/trash")) return handleTrashList(req, io, alloc, query);
         if (std.mem.eql(u8, path, "/api/trash/restore")) return handleTrashRestore(req, io, alloc);
         if (std.mem.eql(u8, path, "/api/trash/purge")) return handleTrashPurge(req, io, alloc);
+        if (std.mem.eql(u8, path, "/api/copy")) return handleCopy(req, io, alloc);
+        if (std.mem.eql(u8, path, "/api/jobs")) return handleJobs(req, io, alloc, query);
+        if (std.mem.eql(u8, path, "/api/jobs/cancel")) return handleJobsCancel(req, io, alloc);
         return respondError(req, alloc, .not_found, "not found");
     }
 
@@ -307,7 +696,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.AccessDenied => return respondError(req, alloc, .forbidden, "forbidden"),
         error.NotFound => return respondError(req, alloc, .not_found, "not found"),
         error.Conflict => return respondError(req, alloc, .conflict, "conflict"),
-        error.OutOfMemory, error.Unavailable => return respondError(req, alloc, .bad_gateway, "bad gateway"),
+        error.OutOfMemory, error.Unavailable, error.Cancelled => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }
 
@@ -545,13 +934,21 @@ fn handleLogout(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
     }
+    // Flag cancellation for all active jobs of this owner BEFORE removing the
+    // session; respond immediately without waiting for workers.
+    cancelJobsForOwner(io, token, nowMs(io));
     if (!sessions.remove(io, token, nowMs(io))) return respondError(req, alloc, .unauthorized, "unauthorized");
     const OkResp = struct { ok: bool };
     return respondJson(req, alloc, .ok, OkResp{ .ok = true });
 }
 
+const AuthInfo = struct {
+    creds: Creds,
+    token: [32]u8,
+};
+
 const AuthResult = union(enum) {
-    ok: Creds,
+    ok: AuthInfo,
     unauthorized: void,
     server_error: void,
 };
@@ -561,7 +958,7 @@ fn authRequest(req: *const std.http.Server.Request, io: std.Io, alloc: std.mem.A
     if (!bearerToken(req, &token)) return .unauthorized;
     const creds_opt = sessions.copy(io, token, alloc, nowMs(io)) catch return .server_error;
     const creds = creds_opt orelse return .unauthorized;
-    return .{ .ok = creds };
+    return .{ .ok = .{ .creds = creds, .token = token } };
 }
 
 fn formatIsoUtc(alloc: std.mem.Allocator, epoch_secs: i64) ![]u8 {
@@ -595,7 +992,7 @@ fn drainBody(req: *std.http.Server.Request) void {
 fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     const creds = switch (authRequest(req, io, alloc)) {
-        .ok => |c| c,
+        .ok => |a| a.creds,
         .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
@@ -675,7 +1072,7 @@ fn handleMkdir(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
     const creds = switch (authRequest(req, io, alloc)) {
-        .ok => |c| c,
+        .ok => |a| a.creds,
         .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
@@ -699,7 +1096,7 @@ fn handleRename(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
     const creds = switch (authRequest(req, io, alloc)) {
-        .ok => |c| c,
+        .ok => |a| a.creds,
         .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
@@ -723,7 +1120,7 @@ fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
     const creds = switch (authRequest(req, io, alloc)) {
-        .ok => |c| c,
+        .ok => |a| a.creds,
         .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
@@ -763,7 +1160,7 @@ fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
 fn handleTrashList(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
     if (req.head.method != .GET) return respondError(req, alloc, .bad_request, "bad request");
     const creds = switch (authRequest(req, io, alloc)) {
-        .ok => |c| c,
+        .ok => |a| a.creds,
         .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
@@ -780,7 +1177,7 @@ fn handleTrashRestore(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
     const creds = switch (authRequest(req, io, alloc)) {
-        .ok => |c| c,
+        .ok => |a| a.creds,
         .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
@@ -813,7 +1210,7 @@ fn handleTrashPurge(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
     const creds = switch (authRequest(req, io, alloc)) {
-        .ok => |c| c,
+        .ok => |a| a.creds,
         .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
@@ -840,6 +1237,257 @@ fn handleTrashPurge(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
     if (op_err) |err| return respondSmbError(req, alloc, err);
     const Ok = struct { ok: bool };
     return respondJson(req, alloc, .ok, Ok{ .ok = true });
+}
+
+fn parentDirPath(cp: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, cp, '\\')) |idx| return cp[0..idx];
+    return "";
+}
+
+fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
+    // C6 order: auth 401 -> method/CT/parse 400 -> cap 413.
+    const auth = switch (authRequest(req, io, alloc)) {
+        .ok => |a| a,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    const creds = auth.creds;
+    const owner = auth.token;
+    defer if (creds.password.len > 0) zeroize(creds.password);
+
+    if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
+    if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
+    const body = switch (readBodyChecked(req, alloc)) {
+        .body => |b| b,
+        .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
+        .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
+    };
+    const Req = struct {
+        from_share: []const u8,
+        from_path: []const u8,
+        to_share: []const u8,
+        to_path: []const u8,
+    };
+    var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    defer parsed.deinit();
+    const r = parsed.value;
+
+    if (!smb.validShareName(r.from_share) or !smb.validShareName(r.to_share))
+        return respondError(req, alloc, .bad_request, "bad request");
+    if (std.ascii.eqlIgnoreCase(r.from_share, r.to_share))
+        return respondError(req, alloc, .bad_request, "bad request");
+    const from_cp = smb.validatePublicPath(alloc, r.from_path) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    const to_cp = smb.validatePublicPath(alloc, r.to_path) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    if (to_cp.len == 0) return respondError(req, alloc, .bad_request, "bad request");
+    if (!smb.validNewName(smb.lastSegment(to_cp)))
+        return respondError(req, alloc, .bad_request, "bad request");
+
+    // Step 3: active caps precheck (authoritative recheck at insert).
+    var saturated = false;
+    {
+        jobs_mu.lockUncancelable(io);
+        defer jobs_mu.unlock(io);
+        sweepJobsLocked(io, nowMs(io));
+        saturated = activeCapsExceededLocked(owner);
+    }
+    if (saturated) return respondError(req, alloc, .service_unavailable, "service unavailable");
+
+    // Step 4: SMB prechecks (advisory; worker re-stats authoritatively).
+    const from_info = smb.statPath(alloc, toSmb(&creds), r.from_share, from_cp) catch |err|
+        return respondSmbError(req, alloc, err);
+    if (from_info.reparse) return respondError(req, alloc, .bad_request, "bad request");
+
+    const parent = parentDirPath(to_cp);
+    const parent_info = smb.statPath(alloc, toSmb(&creds), r.to_share, parent) catch |err|
+        return respondSmbError(req, alloc, err);
+    if (parent_info.reparse or !parent_info.is_dir)
+        return respondError(req, alloc, .bad_request, "bad request");
+
+    if (smb.statPath(alloc, toSmb(&creds), r.to_share, to_cp)) |_| {
+        return respondError(req, alloc, .conflict, "conflict");
+    } else |err| {
+        if (err != error.NotFound) return respondSmbError(req, alloc, err);
+    }
+
+    var id_bytes: [16]u8 = undefined;
+    io.randomSecure(&id_bytes) catch return respondError(req, alloc, .bad_gateway, "request failed");
+    const created_ms = nowMs(io);
+    const kind: smb.CopyKind = if (from_info.is_dir) .dir else .file;
+    const job = allocJob(id_bytes, owner, creds, r.from_share, from_cp, r.to_share, to_cp, kind, created_ms) catch
+        return respondError(req, alloc, .bad_gateway, "request failed");
+
+    const InsertResult = enum { ok, saturated, oom };
+    var insert_result: InsertResult = .ok;
+    var free_job = true;
+    {
+        jobs_mu.lockUncancelable(io);
+        defer jobs_mu.unlock(io);
+        sweepJobsLocked(io, nowMs(io));
+        if (activeCapsExceededLocked(owner) or !ensureRetainedRoomLocked(owner)) {
+            insert_result = .saturated;
+        } else {
+            jobs.put(std.heap.page_allocator, id_bytes, job) catch {
+                insert_result = .oom;
+            };
+            if (insert_result == .ok) {
+                free_job = false; // map owns it now
+                job_queue.append(std.heap.page_allocator, id_bytes) catch {
+                    if (jobs.fetchRemove(id_bytes)) |kv| destroyJob(kv.value);
+                    insert_result = .oom;
+                };
+            }
+            if (insert_result == .ok) {
+                ensureWorkersStartedLocked(io);
+                jobs_cond.signal(io);
+            }
+        }
+    }
+    if (insert_result != .ok) {
+        if (free_job) destroyJob(job);
+        return switch (insert_result) {
+            .saturated => respondError(req, alloc, .service_unavailable, "service unavailable"),
+            .oom => respondError(req, alloc, .bad_gateway, "request failed"),
+            .ok => unreachable,
+        };
+    }
+
+    const id_hex = std.fmt.bytesToHex(id_bytes, .lower);
+    const Resp = struct { job_id: []const u8 };
+    return respondJson(req, alloc, .accepted, Resp{ .job_id = id_hex[0..] });
+}
+
+fn handleJobs(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
+    if (req.head.method != .GET) return respondError(req, alloc, .bad_request, "bad request");
+    const auth = switch (authRequest(req, io, alloc)) {
+        .ok => |a| a,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    const creds = auth.creds;
+    const owner = auth.token;
+    defer if (creds.password.len > 0) zeroize(creds.password);
+
+    const id_param = queryParam(alloc, query, "id") catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    if (id_param) |id| {
+        if (!smb.validTrashId(id)) return respondError(req, alloc, .bad_request, "bad request");
+        var key: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&key, id) catch return respondError(req, alloc, .bad_request, "bad request");
+        var resp_opt: ?JobResp = null;
+        var found = false;
+        var oom = false;
+        {
+            jobs_mu.lockUncancelable(io);
+            defer jobs_mu.unlock(io);
+            sweepJobsLocked(io, nowMs(io));
+            if (jobs.get(key)) |job| {
+                if (std.mem.eql(u8, owner[0..], job.owner[0..])) {
+                    found = true;
+                    if (jobToResp(alloc, job)) |resp| {
+                        resp_opt = resp;
+                    } else |_| {
+                        oom = true;
+                    }
+                }
+            }
+        }
+        if (oom) return respondError(req, alloc, .bad_gateway, "request failed");
+        if (!found or resp_opt == null) return respondError(req, alloc, .not_found, "not found");
+        return respondJson(req, alloc, .ok, resp_opt.?);
+    }
+
+    const ListItem = struct { created_ms: i64, resp: JobResp };
+    var items: std.ArrayList(ListItem) = .empty;
+    var oom = false;
+    {
+        jobs_mu.lockUncancelable(io);
+        defer jobs_mu.unlock(io);
+        sweepJobsLocked(io, nowMs(io));
+        var it = jobs.iterator();
+        while (it.next()) |e| {
+            const job = e.value_ptr.*;
+            if (!std.mem.eql(u8, owner[0..], job.owner[0..])) continue;
+            const resp = jobToResp(alloc, job) catch {
+                oom = true;
+                break;
+            };
+            items.append(alloc, .{ .created_ms = job.created_ms, .resp = resp }) catch {
+                oom = true;
+                break;
+            };
+        }
+    }
+    if (oom) return respondError(req, alloc, .bad_gateway, "request failed");
+    std.mem.sort(ListItem, items.items, {}, struct {
+        fn lessThan(_: void, a: ListItem, b: ListItem) bool {
+            return a.created_ms > b.created_ms;
+        }
+    }.lessThan);
+    var resps: std.ArrayList(JobResp) = .empty;
+    for (items.items) |item| {
+        resps.append(alloc, item.resp) catch return respondError(req, alloc, .bad_gateway, "request failed");
+    }
+    const ListResp = struct { jobs: []const JobResp };
+    return respondJson(req, alloc, .ok, ListResp{ .jobs = resps.items });
+}
+
+fn handleJobsCancel(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
+    if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
+    if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
+    const auth = switch (authRequest(req, io, alloc)) {
+        .ok => |a| a,
+        .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
+    };
+    const creds = auth.creds;
+    const owner = auth.token;
+    defer if (creds.password.len > 0) zeroize(creds.password);
+
+    const body = switch (readBodyChecked(req, alloc)) {
+        .body => |b| b,
+        .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
+        .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
+    };
+    const Req = struct { id: []const u8 };
+    var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+    defer parsed.deinit();
+    if (!smb.validTrashId(parsed.value.id)) return respondError(req, alloc, .bad_request, "bad request");
+    var key: [16]u8 = undefined;
+    _ = std.fmt.hexToBytes(&key, parsed.value.id) catch
+        return respondError(req, alloc, .bad_request, "bad request");
+
+    var state_slice: ?[]const u8 = null;
+    var not_found = false;
+    {
+        jobs_mu.lockUncancelable(io);
+        defer jobs_mu.unlock(io);
+        const now = nowMs(io);
+        sweepJobsLocked(io, now);
+        if (jobs.get(key)) |job| {
+            if (!std.mem.eql(u8, owner[0..], job.owner[0..])) {
+                not_found = true;
+            } else {
+                if (jobIsActive(job.state)) {
+                    job.cancel.store(true, .release);
+                    if (job.state == .queued) {
+                        job.state = .cancelled;
+                        job.finished_ms = now;
+                        job.err_msg = null;
+                    } else if (job.state == .running) {
+                        job.state = .cancelling;
+                    }
+                }
+                state_slice = @tagName(job.state);
+            }
+        } else not_found = true;
+    }
+    if (not_found or state_slice == null) return respondError(req, alloc, .not_found, "not found");
+    const Resp = struct { ok: bool, state: []const u8 };
+    return respondJson(req, alloc, .ok, Resp{ .ok = true, .state = state_slice.? });
 }
 
 fn percentDecode(allocator: std.mem.Allocator, s: []const u8, plus_as_space: bool) ![]u8 {
