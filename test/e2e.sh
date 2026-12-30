@@ -507,14 +507,14 @@ s3_cancel_dir() {
     fail S3 "login HTTP $HTTP_CODE"
     return
   fi
-  dd if=/dev/urandom of="$unit" bs=1024 count=1024 2>/dev/null || { fail S3 "dd fallo"; return; }
+  dd if=/dev/urandom of="$unit" bs=1024 count=8192 2>/dev/null || { fail S3 "dd fallo"; return; }
   src_hash=$(sha256_file "$unit")
   api_mkdir src s3-src
   if [ "$HTTP_CODE" != "200" ]; then fail S3 "mkdir s3-src HTTP $HTTP_CODE"; return; fi
   upload src s3-src f01.bin "$unit"
   if [ "$HTTP_CODE" != "200" ]; then fail S3 "upload f01.bin HTTP $HTTP_CODE"; return; fi
   if ! container_sh 'for i in 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16; do cp /shares/src/s3-src/f01.bin /shares/src/s3-src/f$i.bin; done; chmod 644 /shares/src/s3-src/*.bin'; then
-    fail S3 "no se pudo duplicar el fixture de 16x1MiB"
+    fail S3 "no se pudo duplicar el fixture de 16x8MiB"
     return
   fi
 
