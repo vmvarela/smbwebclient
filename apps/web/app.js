@@ -64,6 +64,7 @@
       delete: 'Eliminar',
       deleteNamed: 'Eliminar {name}',
       deleteConfirm: '¿Mover «{name}» a la papelera? Podrás restaurarlo desde la Papelera.',
+      deleteManyConfirm: '¿Eliminar {count} elementos? Se moverán a la papelera.',
       trash: 'Papelera',
       trashTitle: 'Papelera',
       backToFiles: 'Volver a los ficheros',
@@ -98,6 +99,7 @@
       modified: 'Modificado',
       oneItem: '1 elemento',
       oneSelected: '1 elemento seleccionado',
+      manySelected: '{count} seleccionados',
       noResults: 'Sin resultados para «{q}»',
       error400: 'La solicitud no es válida. Revisa los datos e inténtalo de nuevo.',
       error404: 'No se ha encontrado el recurso.',
@@ -186,6 +188,7 @@
       delete: 'Delete',
       deleteNamed: 'Delete {name}',
       deleteConfirm: 'Move "{name}" to the trash? You can restore it from the Trash.',
+      deleteManyConfirm: 'Delete {count} items? They will move to the trash.',
       trash: 'Trash',
       trashTitle: 'Trash',
       backToFiles: 'Back to files',
@@ -220,6 +223,7 @@
       modified: 'Modified',
       oneItem: '1 item',
       oneSelected: '1 item selected',
+      manySelected: '{count} selected',
       noResults: 'No results for "{q}"',
       error400: 'The request is not valid. Check the details and try again.',
       error404: 'The resource was not found.',
@@ -349,6 +353,7 @@
   let cachedTrash = [];
   // Explorer selection / sort / search / view (client-side only)
   let selectedName = '';
+  let selectedNames = new Set();
   let selectedTrashId = '';
   let sortMode = 'name';
   let sortDir = 1;
@@ -367,6 +372,7 @@
 
   function setBusy(v) {
     busy = v;
+    if (v) closeEntryMenu();
     busyEl.hidden = !v;
     listWrap.setAttribute('aria-busy', v ? 'true' : 'false');
     syncActionButtons();
@@ -380,7 +386,7 @@
     trashCmdBtn.disabled = busy || !hasShare;
     const sel = viewMode === 'trash' ? getSelectedTrash() : getSelectedEntry();
     renameBtn.disabled = busy || viewMode !== 'files' || !sel;
-    deleteCmdBtn.disabled = busy || viewMode !== 'files' || !sel;
+    deleteCmdBtn.disabled = busy || viewMode !== 'files' || !selectedNames.size;
     downloadCmdBtn.disabled = busy || viewMode !== 'files' || !sel || !!(sel && sel.is_dir);
     copyBtn.disabled = busy || viewMode !== 'files' || !sel;
     restoreBtn.disabled = busy || viewMode !== 'trash' || !sel || !!sel.incomplete;
@@ -621,6 +627,7 @@
     cachedTrash = [];
     trashShare = '';
     selectedName = '';
+    selectedNames.clear();
     selectedTrashId = '';
     jobs = [];
     jobsOpen = false;
@@ -722,6 +729,29 @@
     });
   }
 
+  breadcrumbEl.closest('.address-bar').addEventListener('click', (e) => {
+    if (busy || !current.share || viewMode !== 'files' || e.target.closest('button, input')) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = current.path;
+    input.setAttribute('aria-label', t('breadcrumb'));
+    breadcrumbEl.replaceChildren(input);
+    input.addEventListener('blur', () => {
+      if (input.isConnected) renderBreadcrumb();
+    });
+    input.addEventListener('keydown', (event) => {
+      if (event.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return;
+      event.preventDefault();
+      const path = input.value.trim();
+      renderBreadcrumb();
+      if (event.key === 'Enter' && !path.split(/[\\/]/).includes('..')) {
+        goTo(current.share, path.startsWith('/') ? path : '/' + path);
+      }
+    });
+    input.focus();
+    input.select();
+  });
+
   function formatSize(bytes) {
     if (typeof bytes !== 'number' || !isFinite(bytes) || bytes < 0) return '—';
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -786,7 +816,8 @@
     const markup =
       '<svg width="' + (size || 18) + '" height="' + (size || 18) + '" viewBox="0 0 24 24" fill="none"' +
       ' stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"' +
-      ' aria-hidden="true" focusable="false" class="icon-svg">' + inner + '</svg>';
+      ' aria-hidden="true" focusable="false" class="icon-svg' +
+      (name === 'folder' || name === 'folderPlus' ? ' icon-folder' : '') + '">' + inner + '</svg>';
     const doc = new DOMParser().parseFromString(markup, 'text/html');
     return doc.querySelector('svg');
   }
@@ -883,7 +914,11 @@
   }
 
   function getSelectedEntry() {
-    return cachedEntries.find((e) => e.name === selectedName) || null;
+    return selectedNames.size === 1 ? getSelectedEntries()[0] || null : null;
+  }
+
+  function getSelectedEntries() {
+    return cachedEntries.filter((entry) => selectedNames.has(entry.name));
   }
 
   function getSelectedTrash() {
@@ -893,16 +928,44 @@
   function updateStatusCount() {
     const list = viewMode === 'trash' ? visibleTrash() : visibleEntries();
     let text = list.length === 1 ? t('oneItem') : t('itemsCount', { count: list.length });
-    const sel = viewMode === 'trash' ? getSelectedTrash() : getSelectedEntry();
-    if (sel) text += ' · ' + t('oneSelected');
+    const count = viewMode === 'trash' ? Number(!!getSelectedTrash()) : selectedNames.size;
+    if (count === 1) text += ' · ' + t('oneSelected');
+    else if (count > 1) text += ' · ' + t('manySelected', { count });
     statusCountEl.textContent = text;
   }
 
-  function selectEntry(entry) {
-    if (selectedName === entry.name) return;
-    selectedName = entry.name;
-    renderEntries();
+  function applyEntrySelection() {
+    // Keep the nodes (and focus) intact across clicks so dblclick can fire.
+    filesWrap.querySelectorAll('[data-entry-name]').forEach((node) => {
+      const selected = selectedNames.has(node.dataset.entryName);
+      node.classList.toggle('selected', selected);
+      node.setAttribute(node.tagName === 'TR' ? 'aria-selected' : 'aria-pressed', String(selected));
+    });
+    updateStatusCount();
+    syncActionButtons();
     renderDetails();
+  }
+
+  function selectEntry(entry, ev) {
+    if (busy) return;
+    const name = entry.name;
+    if (ev?.shiftKey) {
+      const list = visibleEntries();
+      const anchor = list.findIndex((e) => e.name === selectedName);
+      const end = list.indexOf(entry);
+      if (anchor !== -1 && end !== -1) {
+        selectedNames = new Set(list.slice(Math.min(anchor, end), Math.max(anchor, end) + 1).map((e) => e.name));
+        applyEntrySelection();
+        return;
+      }
+    }
+    if (ev?.ctrlKey || ev?.metaKey) {
+      if (!selectedNames.delete(name)) selectedNames.add(name);
+    } else {
+      selectedNames = new Set([name]);
+    }
+    selectedName = name;
+    applyEntrySelection();
   }
 
   function openEntry(entry, entryPath) {
@@ -937,13 +1000,14 @@
       list.forEach((entry) => {
         const isDir = !!entry.is_dir;
         const entryPath = joinPath(basePath, entry.name);
-        const isSelected = entry.name === selectedName;
+        const isSelected = selectedNames.has(entry.name);
 
         const tr = document.createElement('tr');
+        tr.dataset.entryName = entry.name;
         if (isDir) tr.classList.add('row-dir');
         if (isSelected) tr.classList.add('selected');
         tr.tabIndex = 0;
-        if (isSelected) tr.setAttribute('aria-selected', 'true');
+        tr.setAttribute('aria-selected', String(isSelected));
 
         const nameTd = document.createElement('td');
         nameTd.className = 'entry-name-cell';
@@ -966,7 +1030,8 @@
         dateTd.textContent = fileDate(entry) || '—';
         tr.appendChild(dateTd);
 
-        tr.addEventListener('click', () => { selectEntry(entry); });
+        tr.addEventListener('click', (e) => { selectEntry(entry, e); });
+        tr.addEventListener('contextmenu', (e) => { openEntryMenu(e, entry, entryPath); });
         tr.addEventListener('dblclick', () => { openEntry(entry, entryPath); });
         tr.addEventListener('keydown', (e) => {
           if (e.key === 'Enter') { e.preventDefault(); openEntry(entry, entryPath); }
@@ -976,14 +1041,17 @@
 
         const card = document.createElement('button');
         card.type = 'button';
+        card.dataset.entryName = entry.name;
         card.className = 'item-card' + (isSelected ? ' selected' : '');
+        card.setAttribute('aria-pressed', String(isSelected));
         card.appendChild(iconSpan(fileIconName(entry), 42));
         const cardName = document.createElement('span');
         cardName.className = 'item-name';
         cardName.textContent = entry.name;
         card.appendChild(cardName);
         card.setAttribute('aria-label', isDir ? t('openFolder', { name: entry.name }) : t('downloadNamed', { name: entry.name }));
-        card.addEventListener('click', () => { selectEntry(entry); });
+        card.addEventListener('click', (e) => { selectEntry(entry, e); });
+        card.addEventListener('contextmenu', (e) => { openEntryMenu(e, entry, entryPath); });
         card.addEventListener('dblclick', () => { openEntry(entry, entryPath); });
         card.addEventListener('keydown', (e) => {
           if (e.key === 'Enter') { e.preventDefault(); openEntry(entry, entryPath); }
@@ -999,6 +1067,7 @@
   /* ── Listing & download ── */
   async function loadList() {
     selectedName = '';
+    selectedNames.clear();
     if (!current.share) {
       cachedEntries = [];
       renderEntries();
@@ -1184,10 +1253,28 @@
     }
   }
 
-  async function deleteEntry(entry, entryPath, share) {
-    if (busy) return;
+  async function deleteEntry() {
+    if (busy || viewMode !== 'files') return;
+    const entries = getSelectedEntries();
+    const [entry] = entries;
+    if (!entry) return;
+    const { share, path } = current;
+    if (entries.length > 1) {
+      if (!window.confirm(t('deleteManyConfirm', { count: entries.length }))) return;
+      const gen = sessionGen;
+      let error = '';
+      for (const item of entries) {
+        if (!await runPost('/api/delete', { share, path: joinPath(path, item.name) })) {
+          if (gen !== sessionGen) return;
+          error ||= statusEl.textContent;
+        }
+      }
+      await loadList();
+      if (error && gen === sessionGen) setStatus(error, true);
+      return;
+    }
     if (!window.confirm(t('deleteConfirm', { name: entry.name }))) return;
-    if (await runPost('/api/delete', { share, path: entryPath })) {
+    if (await runPost('/api/delete', { share, path: joinPath(path, entry.name) })) {
       await loadList();
     }
   }
@@ -1408,7 +1495,7 @@
       ));
       actions.appendChild(detailsAction(t('copy'), 'copy', () => { openCopyPicker(); }));
       actions.appendChild(detailsAction(t('rename'), 'pencil', () => { renameEntry(entry, entryPath, basePath, share); }));
-      actions.appendChild(detailsAction(t('delete'), 'trash', () => { deleteEntry(entry, entryPath, share); }, true));
+      actions.appendChild(detailsAction(t('delete'), 'trash', deleteEntry, true));
       detailsPane.appendChild(actions);
     }
     detailsPane.hidden = false;
@@ -1735,10 +1822,7 @@
     const entry = getSelectedEntry();
     if (entry) renameEntry(entry, joinPath(current.path, entry.name), current.path, current.share);
   });
-  deleteCmdBtn.addEventListener('click', () => {
-    const entry = getSelectedEntry();
-    if (entry) deleteEntry(entry, joinPath(current.path, entry.name), current.share);
-  });
+  deleteCmdBtn.addEventListener('click', deleteEntry);
   downloadCmdBtn.addEventListener('click', () => {
     const entry = getSelectedEntry();
     if (entry && !entry.is_dir) downloadEntry(entry, joinPath(current.path, entry.name));
@@ -1759,6 +1843,7 @@
   searchInput.addEventListener('input', () => {
     searchText = searchInput.value.trim().toLowerCase();
     selectedName = '';
+    selectedNames.clear();
     selectedTrashId = '';
     renderEntries();
     renderTrash();
@@ -1766,7 +1851,46 @@
   });
 
   /* Floating menus (Nuevo / Ordenar / Vista) */
+  function closeEntryMenu() {
+    $('ctx-menu')?.remove();
+  }
+
+  function openEntryMenu(e, entry, entryPath) {
+    e.preventDefault();
+    if (busy || viewMode !== 'files') return;
+    closeAllMenus();
+    if (!selectedNames.has(entry.name)) selectEntry(entry);
+    const menu = document.createElement('div');
+    menu.id = 'ctx-menu';
+    menu.className = 'menu ctx-menu';
+    menu.setAttribute('role', 'menu');
+    const add = (label, action) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('role', 'menuitem');
+      button.textContent = t(label);
+      button.addEventListener('click', () => {
+        closeEntryMenu();
+        action();
+      });
+      menu.appendChild(button);
+    };
+    if (selectedNames.size === 1) {
+      // On files, opening already downloads the file.
+      add(entry.is_dir ? 'open' : 'download', () => openEntry(entry, entryPath));
+      add('rename', () => renameBtn.click());
+      add('copy', () => copyBtn.click());
+    }
+    add('delete', deleteEntry);
+    document.body.appendChild(menu);
+    const { width, height } = menu.getBoundingClientRect();
+    menu.style.left = Math.max(0, Math.min(e.clientX, document.documentElement.clientWidth - width)) + 'px';
+    menu.style.top = Math.max(0, Math.min(e.clientY, document.documentElement.clientHeight - height)) + 'px';
+    menu.querySelector('button').focus({ preventScroll: true });
+  }
+
   function closeAllMenus() {
+    closeEntryMenu();
     document.querySelectorAll('.menu').forEach((m) => { m.hidden = true; });
     document.querySelectorAll('.menu-wrap > button').forEach((b) => {
       b.setAttribute('aria-expanded', 'false');
@@ -1787,10 +1911,34 @@
   }
 
   document.addEventListener('click', (e) => {
-    if (!e.target.closest('.menu-wrap')) closeAllMenus();
+    if (!e.target.closest('.menu-wrap, #ctx-menu')) closeAllMenus();
+    else if (!e.target.closest('#ctx-menu')) closeEntryMenu();
   });
+  window.addEventListener('resize', closeEntryMenu);
+  window.addEventListener('scroll', closeEntryMenu, true);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeAllMenus();
+    if (e.defaultPrevented || viewMode !== 'files' || !current.share || copyDialog.open ||
+        e.target.closest('input, textarea, select, [contenteditable]')) return;
+    if (e.key === 'Escape') {
+      if (!selectedNames.size && !selectedName) return;
+      selectedName = '';
+      selectedNames.clear();
+      applyEntrySelection();
+    } else if (busy) return;
+    else if (e.key === 'F2' && !renameBtn.disabled) {
+      e.preventDefault();
+      renameBtn.click();
+    } else if (e.key === 'Delete' && !deleteCmdBtn.disabled) {
+      e.preventDefault();
+      deleteEntry();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      closeEntryMenu();
+      selectedNames = new Set(visibleEntries().map((entry) => entry.name));
+      if (!selectedNames.has(selectedName)) selectedName = selectedNames.values().next().value || '';
+      applyEntrySelection();
+    }
   });
 
   wireMenu('btn-new', 'menu-new');
