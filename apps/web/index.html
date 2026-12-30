@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>SMB · Explorador de archivos</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">◧</span>
+        <h1 data-i18n="appTitle">SMB · Explorador de archivos</h1>
+      </div>
+      <div class="topbar-right">
+        <label for="lang-select" data-i18n="language">Idioma</label>
+        <select id="lang-select">
+          <option value="es" selected>ES</option>
+          <option value="en">EN</option>
+        </select>
+      </div>
+    </header>
+
+    <main>
+      <!-- Login view (shown when there is no session) -->
+      <section id="login-view" class="login-view">
+        <form id="login-form" class="login-card" autocomplete="off">
+          <h2 data-i18n="loginTitle">Conectar a un servidor SMB</h2>
+          <p class="subtitle" data-i18n="loginSubtitle">Introduce los datos del servidor. Tu contraseña solo se usa para iniciar sesión.</p>
+
+          <div class="field">
+            <label for="server" data-i18n="server">Servidor</label>
+            <input id="server" name="server" type="text" required
+                   data-i18n-placeholder="serverPlaceholder" placeholder="NAS.local o 192.168.1.10">
+          </div>
+
+          <div class="field">
+            <label for="domain" data-i18n="domain">Dominio (opcional)</label>
+            <input id="domain" name="domain" type="text"
+                   data-i18n-placeholder="domainPlaceholder" placeholder="WORKGROUP">
+          </div>
+
+          <div class="field">
+            <label for="user" data-i18n="user">Usuario</label>
+            <input id="user" name="user" type="text" required autocomplete="username">
+          </div>
+
+          <div class="field">
+            <label for="password" data-i18n="password">Contraseña</label>
+            <input id="password" name="password" type="password" required autocomplete="current-password">
+          </div>
+
+          <p id="login-error" class="login-error" role="alert" hidden></p>
+
+          <button id="login-btn" class="primary" type="submit" data-i18n="login">Entrar</button>
+        </form>
+      </section>
+
+      <!-- File browser (shown after login) -->
+      <section id="app-view" hidden>
+        <div class="toolbar">
+          <button id="btn-back" class="ghost" type="button" data-i18n="back">← Atrás</button>
+          <nav id="breadcrumb" class="breadcrumb" data-i18n-aria="breadcrumb" aria-label="Ruta"></nav>
+          <button id="btn-logout" class="ghost" type="button" data-i18n="logout">Cerrar sesión</button>
+        </div>
+
+        <div class="layout">
+          <aside class="sidebar">
+            <h2 data-i18n="shares">Recursos compartidos</h2>
+            <label class="toggle">
+              <input id="show-hidden" type="checkbox">
+              <span data-i18n="showHidden">Mostrar ocultos e IPC</span>
+            </label>
+            <ul id="shares-list" class="shares"></ul>
+          </aside>
+
+          <section id="list-wrap" class="main-pane" aria-busy="false" data-i18n-aria="fileList" aria-label="Lista de ficheros">
+            <div class="table-wrap">
+              <table class="file-table">
+                <thead>
+                  <tr>
+                    <th scope="col" data-i18n="name">Nombre</th>
+                    <th scope="col" class="num" data-i18n="size">Tamaño</th>
+                    <th scope="col" data-i18n="type">Tipo</th>
+                    <th scope="col" data-i18n="actions">Acción</th>
+                  </tr>
+                </thead>
+                <tbody id="entries-body"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <footer class="status-bar">
+      <span id="busy-indicator" class="spinner" aria-hidden="true" hidden></span>
+      <p id="status" class="status" role="status" aria-live="polite" data-i18n="ready">Listo</p>
+      <span id="wasm-note" class="wasm-note"></span>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

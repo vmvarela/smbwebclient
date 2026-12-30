@@ -1,0 +1,20 @@
+.{
+    .name = .smbwebclient,
+    .version = "0.1.0",
+    .fingerprint = 0x3562e016fd46ce,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .libsmb2 = .{
+            .url = "git+https://github.com/sahlberg/libsmb2#libsmb2-7.0.0",
+            .hash = "N-V-__8AAEJMRgATg41YEtAqMMSqFsLLB6lZ1bksR5vu-oa0",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "smbwebclient_root.zig",
+        "src",
+        "apps",
+        "config",
+    },
+}

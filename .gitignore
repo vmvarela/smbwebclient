@@ -8,7 +8,14 @@ composer.lock
 /smb-share1/
 /smb-share2/
 *.html
+!apps/web/index.html
 REFACTORING.md
 /.act/
 /.phpunit.cache/
 /coverage/
+
+# Zig build artifacts
+/.zig-cache/
+/zig-out/
+/zig-pkg/
+/out-*/
