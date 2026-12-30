@@ -27,9 +27,12 @@ Workflow: **Zig Release** (`.github/workflows/release.yml`).
    Release» con `workflow_dispatch` (el dispatch es siempre ensayo: no crea
    release, sea cual sea el valor del input `dry_run`). El ensayo compila y
    valida los 21 ficheros/checksums sin publicar nada. No continuar si falla.
-2. **Tag**: con autorización expresa, crear el tag `v3.1.0` desde el commit
-   de `next` que se quiera publicar y empujarlo. El push del tag se hace
-   manualmente y este documento **no** lo autoriza.
+2. **Tag**: con autorización expresa, crear primero el tag pre-release
+   `v3.1.0-rc.1` desde el commit de `next` que se quiera publicar y
+   empujarlo. Los tags `-rc.N` producen una GitHub Release marcada
+   **prerelease**; el tag estable `v3.1.0` queda libre para la release final
+   una vez validada la rc. El push del tag se hace manualmente y este
+   documento **no** lo autoriza.
 3. **Publicación automática**: el push del tag dispara «Zig Release», que
    construye los artefactos, crea la release en **draft**, verifica que están
    los 21 assets (binarios, `.o`, `.a`, licencias y `SHA256SUMS`) y solo
@@ -50,7 +53,7 @@ Workflow: **Zig Release** (`.github/workflows/release.yml`).
    (en Windows, `smbwebclient-x86_64-windows.exe serve`).
 4. El banner de arranque muestra la versión embebida
    (`smbwebclient <versión> en http://127.0.0.1:<puerto>`); debe coincidir
-   con el tag publicado (p. ej. `v3.1.0`).
+   con el tag publicado (p. ej. `v3.1.0-rc.1` en pre-release).
 
 ## Actualización de dependencia (zig-deps)
 
