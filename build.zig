@@ -103,9 +103,10 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     // LGPL objects step: only when explicitly requested, install the static
-    // libsmb2 library and its licence alongside the binary. The default
-    // `zig build` does not install the library.
-    const objects_step = b.step("objects", "Install libsmb2.a and LGPL licence into zig-out/lib");
+    // libsmb2 library, the application object (relinkable against a modified
+    // libsmb2.a) and its licence alongside the binary. The default
+    // `zig build` does not install these.
+    const objects_step = b.step("objects", "Install libsmb2.a, smbwebclient.o and LGPL licence into zig-out/lib");
     const install_lib = b.addInstallArtifact(lib, .{
         .dest_sub_path = "libsmb2.a",
         .pdb_dir = .disabled,
@@ -113,6 +114,23 @@ pub fn build(b: *std.Build) void {
         .h_dir = .disabled,
     });
     objects_step.dependOn(&install_lib.step);
+    // Clone of exe_mod, mirroring exe_mod; keep in sync (same root, wasm anonymous import + build_options)
+    // without linkLibrary(lib): with linkLibrary the emitted object also
+    // contains libsmb2 symbols, which breaks relinking against libsmb2.a
+    // (duplicate definitions, verified on macos/aarch64).
+    const obj_mod = b.createModule(.{
+        .root_source_file = b.path("smbwebclient_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    obj_mod.addIncludePath(dep.path("include"));
+    obj_mod.addIncludePath(dep.path("include/smb2"));
+    obj_mod.addAnonymousImport("app_wasm", .{ .root_source_file = wasm_lp });
+    obj_mod.addOptions("build_options", build_options);
+    const app_obj = b.addObject(.{ .name = "smbwebclient", .root_module = obj_mod });
+    const install_obj = b.addInstallFileWithDir(app_obj.getEmittedBin(), .lib, "smbwebclient.o");
+    objects_step.dependOn(&install_obj.step);
     const install_licence = b.addInstallFileWithDir(dep.path("LICENCE-LGPL-2.1.txt"), .lib, "LICENCE-LGPL-2.1.txt");
     objects_step.dependOn(&install_licence.step);
 

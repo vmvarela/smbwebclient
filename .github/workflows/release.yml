@@ -1,0 +1,109 @@
+name: Zig Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and upload artifacts without creating a GitHub release"
+        type: boolean
+        default: true
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zig-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & publish Zig release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check release tag
+        id: guard
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice::Tag '$TAG' is not a release tag (^v\\d+\\.\\d+\\.\\d+$); skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Zig
+        if: steps.guard.outputs.skip != 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/zig
+          key: zig-cache-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: zig-cache-${{ runner.os }}-
+
+      - name: Build release artifacts
+        if: steps.guard.outputs.skip != 'true'
+        run: ./packaging/release-local.sh
+
+      - name: LGPL relink test
+        if: steps.guard.outputs.skip != 'true'
+        run: ./test/relink-lgpl.sh
+
+      - name: Upload artifacts
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zig-release-dist
+          path: dist/
+
+      - name: Create draft release
+        if: github.event_name == 'push' && steps.guard.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.guard.outputs.tag }}
+        run: gh release create "$TAG" dist/* --draft --generate-notes
+
+      - name: Verify 21 draft assets
+        if: github.event_name == 'push' && steps.guard.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.guard.outputs.tag }}
+        run: |
+          count="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" \
+            --jq "[.[] | select(.tag_name == \"${TAG}\" and .draft == true)] | first | .assets | length")"
+          echo "draft release assets: $count"
+          if [ "$count" != "21" ]; then
+            echo "error: expected 21 assets, got $count" >&2
+            exit 1
+          fi
+
+      - name: Publish release
+        if: github.event_name == 'push' && steps.guard.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.guard.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false

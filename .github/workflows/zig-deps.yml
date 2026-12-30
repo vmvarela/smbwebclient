@@ -1,0 +1,64 @@
+name: Zig dependency updates
+
+# The schedule trigger only runs from the repository's default branch, so it is
+# inert until this workflow reaches that branch. workflow_dispatch works from
+# next; set create_pr=true to publish a PR from the current branch when it is
+# the configured base branch.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      create_pr:
+        description: Create or update the dependency PR if changes are found
+        type: boolean
+        default: false
+
+env:
+  ZIG_DEPS_BASE: next
+
+concurrency:
+  group: zig-deps-update
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.propose.outputs.changed }}
+      on_base: ${{ steps.base.outputs.on_base }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check base branch
+        id: base
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF}" = "refs/heads/${ZIG_DEPS_BASE}" ]; then
+            echo "on_base=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: ./.github/actions/zig-deps
+        id: propose
+        with:
+          token: ${{ github.token }}
+
+  publish:
+    needs: propose
+    if: needs.propose.outputs.changed == 'true' && needs.propose.outputs.on_base == 'true' && github.repository == 'vmvarela/smbwebclient' && (github.event_name == 'schedule' || inputs.create_pr == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/zig-deps
+        with:
+          mode: publish
+          token: ${{ secrets.GITHUB_TOKEN }}

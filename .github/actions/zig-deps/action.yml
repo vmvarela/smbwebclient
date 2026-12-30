@@ -1,0 +1,71 @@
+name: Zig dependency updates
+description: Prepare a stable dependency update or publish a signed review PR.
+# The supporting workflow's schedule trigger only runs from the repository's
+# default branch, so scheduled updates stay inert until zig-deps.yml lands
+# there; workflow_dispatch works from next (with create_pr=true to publish).
+inputs:
+  mode:
+    description: Prepare a patch (propose) or publish the prepared patch (publish).
+    default: propose
+  token:
+    description: GitHub token (read-only for propose; write permissions for publish).
+    required: false
+outputs:
+  changed:
+    description: Whether the proposal produced a dependency patch.
+    value: ${{ steps.propose.outputs.changed }}
+runs:
+  using: composite
+  steps:
+    - name: Validate mode
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: |
+        case "$MODE" in propose|publish) ;; *) exit 1 ;; esac
+    - uses: mlugg/setup-zig@v2
+      if: inputs.mode == 'propose'
+      with:
+        version: 0.17.1
+        use-cache: false
+    - name: Test updater
+      if: inputs.mode == 'propose'
+      shell: bash
+      run: python3 -B -m unittest discover -s "$GITHUB_ACTION_PATH/tests" -p 'test_zig_deps_*.py'
+    - name: Prepare local update
+      if: inputs.mode == 'propose'
+      id: propose
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      working-directory: ${{ github.workspace }}
+      run: |
+        set -o pipefail
+        python3 -B "$GITHUB_ACTION_PATH/zig-deps-update.py" --apply | tee -a "$GITHUB_STEP_SUMMARY"
+        git diff --stat | tee -a "$GITHUB_STEP_SUMMARY"
+        git diff -- build.zig.zon > "$RUNNER_TEMP/zig-deps.patch"
+        if [ -s "$RUNNER_TEMP/zig-deps.patch" ]; then
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Validate build with updated dependency
+      if: inputs.mode == 'propose' && steps.propose.outputs.changed == 'true'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: zig build test
+    - uses: actions/upload-artifact@v4
+      if: inputs.mode == 'propose' && steps.propose.outputs.changed == 'true'
+      with:
+        name: zig-deps-patch
+        path: ${{ runner.temp }}/zig-deps.patch
+    - uses: actions/download-artifact@v4
+      if: inputs.mode == 'publish'
+      with:
+        name: zig-deps-patch
+        path: ${{ runner.temp }}
+    - name: Create or update dependency PR
+      if: inputs.mode == 'publish'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: python3 -B "$GITHUB_ACTION_PATH/zig-deps-pr.py" "$RUNNER_TEMP/zig-deps.patch"

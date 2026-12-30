@@ -9,6 +9,37 @@
 
 A modern PHP 8 web-based file browser for SMB/CIFS network shares, powered by FrankenPHP and the icewind/smb library.
 
+## Zig releases (next)
+
+Prebuilt single-binary Zig builds are published as GitHub Releases. Each
+release ships 21 files: the binaries
+`smbwebclient-{x86_64,aarch64}-{linux,macos,windows}` (`.exe` on Windows),
+the matching application objects `smbwebclient-<arch>-<os>.o`, the static
+libraries `libsmb2-<arch>-<os>.a`, the licence files and `SHA256SUMS`.
+
+```bash
+# Verify checksums (macOS / Linux)
+shasum -a 256 -c SHA256SUMS    # or: sha256sum -c SHA256SUMS
+
+# Run (the `serve` subcommand is required)
+./smbwebclient-x86_64-macos serve
+```
+
+The server listens on loopback (`127.0.0.1`) only and speaks plain HTTP; do
+not expose it directly to the network. For HTTPS put an external TLS proxy
+(Caddy) in front — see [docs/https-proxy.md](docs/https-proxy.md).
+
+Build from source instead:
+
+```bash
+zig build -Doptimize=ReleaseSafe
+./zig-out/bin/smbwebclient serve
+```
+
+Release archives include the app object files and `libsmb2.a` so the LGPL
+library can be replaced and relinked; see [docs/release.md](docs/release.md)
+for the release runbook, verification steps and relink recipe.
+
 ## Features
 
 - 🚀 **PHP 8.2+** with modern syntax (typed properties, constructor promotion, strict typing)

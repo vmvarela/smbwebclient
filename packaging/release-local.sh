@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Local multi-target release build: stages binaries, LGPL static libs,
-# licences and SHA256SUMS into dist/ at the repo root.
+# Local multi-target release build: stages binaries, relinkable app objects,
+# LGPL static libs, licences and SHA256SUMS into dist/ at the repo root.
 #
 # Pass 5 hardening:
 # - refuses a dirty worktree (tracked or untracked) unless ALLOW_DIRTY=1
 # - builds in dist.tmp.$$ (same fs) and only swaps dist/ after full success
 # - verifies the embedded version (native smoke + grep on all 6 binaries)
+# Pass 6: also stages smbwebclient-<arch>-<os>.o (release layout: 20 files
+# + SHA256SUMS = 21 entries; relink check in test/relink-lgpl.sh).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -67,6 +69,7 @@ for entry in "${TARGETS[@]}"; do
   zig build objects -Dtarget="$triple" -Doptimize=ReleaseSafe
   bin_name="smbwebclient-$arch-$os$ext"
   cp "zig-out/bin/smbwebclient$ext" "$STAGE/$bin_name"
+  cp zig-out/lib/smbwebclient.o "$STAGE/smbwebclient-$arch-$os.o"
   cp zig-out/lib/libsmb2.a "$STAGE/libsmb2-$arch-$os.a"
   STAGED_BINS+=("$bin_name")
 done
@@ -148,6 +151,6 @@ rm -rf -- "$DIST"
 mv -- "$STAGE" "$DIST"
 TMP_DIST=""
 
-# LGPL relink verification is deferred until the public release (pass 5 known-issue).
+# LGPL relink verification is test/relink-lgpl.sh (run after this script).
 echo "==> staged in $DIST"
 ls -l "$DIST"
