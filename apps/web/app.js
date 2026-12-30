@@ -61,6 +61,7 @@
       trashTitle: 'Papelera',
       backToFiles: 'Volver a los ficheros',
       trashEmpty: 'La papelera está vacía.',
+      trashIncomplete: 'Eliminación incompleta',
       originalPath: 'Ruta original',
       deletedAt: 'Eliminado el',
       deletedBy: 'Eliminado por',
@@ -173,6 +174,7 @@
       trashTitle: 'Trash',
       backToFiles: 'Back to files',
       trashEmpty: 'The trash is empty.',
+      trashIncomplete: 'Incomplete deletion',
       originalPath: 'Original path',
       deletedAt: 'Deleted at',
       deletedBy: 'Deleted by',
@@ -311,6 +313,7 @@
   const copySubmitBtn = $('copy-submit');
 
   /* ── State ── */
+  let sessionGen = 0;
   let token = '';
   let shares = [];
   let current = { share: '', path: '' };
@@ -357,7 +360,7 @@
     deleteCmdBtn.disabled = busy || viewMode !== 'files' || !sel;
     downloadCmdBtn.disabled = busy || viewMode !== 'files' || !sel || !!(sel && sel.is_dir);
     copyBtn.disabled = busy || viewMode !== 'files' || !sel;
-    restoreBtn.disabled = busy || viewMode !== 'trash' || !sel;
+    restoreBtn.disabled = busy || viewMode !== 'trash' || !sel || !!sel.incomplete;
     purgeBtn.disabled = busy || viewMode !== 'trash' || !sel;
   }
 
@@ -514,20 +517,33 @@
   /* ── HTTP API ──
      Errors arrive as {error} JSON; anything else (e.g. an HTML error
      page) is shown as a generic readable message, never dumped raw. */
+  function staleError() {
+    const err = new Error('stale');
+    err.stale = true;
+    err.status = 0;
+    return err;
+  }
+
   async function fetchJson(url, options) {
+    const gen = sessionGen;
+    const genToken = token;
     const opts = options || {};
     opts.headers = Object.assign({}, opts.headers || {});
-    if (token && url !== '/api/login') opts.headers.Authorization = 'Bearer ' + token;
+    if (genToken && url !== '/api/login') opts.headers.Authorization = 'Bearer ' + genToken;
     let res;
     try {
       res = await fetch(url, opts);
     } catch (e) {
+      if (gen !== sessionGen) throw staleError();
       const err = new Error(t('networkError'));
       err.status = 0;
       throw err;
     }
+    if (gen !== sessionGen) throw staleError();
     let data = null;
-    try { data = await res.json(); } catch (e) { data = null; }
+    let badJson = false;
+    try { data = await res.json(); } catch (e) { badJson = true; }
+    if (gen !== sessionGen) throw staleError();
     if (!res.ok) {
       // Known statuses map by STATUS to localized copy (409 conflict,
       // 400/404/503): never show the server's English string for them.
@@ -546,6 +562,11 @@
       err.status = res.status;
       throw err;
     }
+    if (badJson) {
+      const err = new Error(t('genericError', { status: res.status }));
+      err.status = res.status;
+      throw err;
+    }
     return data;
   }
 
@@ -558,11 +579,13 @@
   }
 
   function handleApiError(err) {
+    if (err && err.stale) return;
     if (err && err.status === 401) expireSession(err.message);
     else setStatus(err && err.message ? err.message : t('genericError', { status: 0 }), true);
   }
 
   function expireSession(message, isError) {
+    sessionGen += 1;
     // Reset the WASM module too (token + navigation history live there);
     // covers manual logout and the 401 expiry paths, which funnel here.
     if (wasmOk && wasmExports && typeof wasmExports.sw_init === 'function') {
@@ -588,6 +611,7 @@
     jsHistory = [];
     uploadInput.value = '';
     showFilesView();
+    setBusy(false);
     appView.hidden = true;
     loginView.hidden = false;
     loginError.hidden = true;
@@ -956,6 +980,7 @@
       renderEntries();
       return;
     }
+    const gen = sessionGen;
     setBusy(true);
     setStatus(t('loading'));
     try {
@@ -963,6 +988,7 @@
         '?share=' + encodeURIComponent(current.share) +
         '&path=' + encodeURIComponent(current.path);
       const data = await fetchJson('/api/list' + qs);
+      if (gen !== sessionGen) return;
       cachedEntries =
         data && Array.isArray(data.entries)
           ? data.entries.filter((e) => e && typeof e.name === 'string')
@@ -970,12 +996,13 @@
       renderEntries();
       setStatus(t('ready'));
     } catch (err) {
+      if (gen !== sessionGen || (err && err.stale)) return;
       cachedEntries = [];
       renderEntries();
       if (err.status === 401) expireSession(err.message);
       else setStatus(err.message, true);
     } finally {
-      setBusy(false);
+      if (gen === sessionGen) setBusy(false);
     }
   }
 
@@ -990,6 +1017,8 @@
 
   async function downloadEntry(entry, entryPath) {
     if (busy) return;
+    const gen = sessionGen;
+    const genToken = token;
     setBusy(true);
     setStatus(t('downloading', { name: entry.name }));
     try {
@@ -999,23 +1028,27 @@
       let res;
       try {
         res = await fetch('/api/download' + qs, {
-          headers: { Authorization: 'Bearer ' + token }
+          headers: { Authorization: 'Bearer ' + genToken }
         });
       } catch (e) {
+        if (gen !== sessionGen) return;
         setStatus(t('networkError'), true);
         return;
       }
+      if (gen !== sessionGen) return;
       if (!res.ok) {
         let msg = '';
         try {
           const data = await res.json();
           if (data && typeof data.error === 'string' && data.error.trim()) msg = data.error;
         } catch (e) { /* non-JSON error body: show the generic message */ }
+        if (gen !== sessionGen) return;
         if (res.status === 401) expireSession(msg || t('sessionExpired'));
         else setStatus(msg || t('genericError', { status: res.status }), true);
         return;
       }
       const blob = await res.blob();
+      if (gen !== sessionGen) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -1027,7 +1060,7 @@
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
       setStatus(t('ready'));
     } finally {
-      setBusy(false);
+      if (gen === sessionGen) setBusy(false);
     }
   }
 
@@ -1037,13 +1070,16 @@
   const MAX_UPLOAD = 512 * 1024 * 1024;
 
   async function runPost(url, body) {
+    const gen = sessionGen;
     setBusy(true);
     setStatus(t('loading'));
     try {
       await postJson(url, body);
+      if (gen !== sessionGen) return false;
       setBusy(false);
       return true;
     } catch (err) {
+      if (gen !== sessionGen || (err && err.stale)) return false;
       setBusy(false);
       handleApiError(err);
       return false;
@@ -1062,6 +1098,7 @@
       '?share=' + encodeURIComponent(current.share) +
       '&path=' + encodeURIComponent(current.path) +
       '&name=' + encodeURIComponent(file.name);
+    const gen = sessionGen;
     setBusy(true);
     setStatus(t('uploading', { name: file.name }));
     let ok = false;
@@ -1071,13 +1108,15 @@
       await fetchJson('/api/upload' + qs, { method: 'POST', body: file });
       ok = true;
     } catch (err) {
+      if (gen !== sessionGen || (err && err.stale)) return;
       handleApiError(err);
     }
+    if (gen !== sessionGen) return;
     uploadInput.value = '';
     setBusy(false);
     if (ok) {
       await loadList();
-      if (token) setStatus(t('uploaded', { name: file.name }));
+      if (token && gen === sessionGen) setStatus(t('uploaded', { name: file.name }));
     }
   }
 
@@ -1140,10 +1179,12 @@
   async function loadTrash() {
     selectedTrashId = '';
     if (!trashShare) return;
+    const gen = sessionGen;
     setBusy(true);
     setStatus(t('loading'));
     try {
       const data = await fetchJson('/api/trash?share=' + encodeURIComponent(trashShare));
+      if (gen !== sessionGen) return;
       cachedTrash =
         data && Array.isArray(data.entries)
           ? data.entries.filter(
@@ -1153,11 +1194,12 @@
       renderTrash();
       setStatus(t('ready'));
     } catch (err) {
+      if (gen !== sessionGen || (err && err.stale)) return;
       cachedTrash = [];
       renderTrash();
       handleApiError(err);
     } finally {
-      setBusy(false);
+      if (gen === sessionGen) setBusy(false);
     }
   }
 
@@ -1191,6 +1233,12 @@
         pathSpan.className = 'wrap-anywhere';
         pathSpan.textContent = entry.original_path;
         pathTd.appendChild(pathSpan);
+        if (entry.incomplete) {
+          const badge = document.createElement('span');
+          badge.className = 'job-state st-error';
+          badge.textContent = t('trashIncomplete');
+          pathTd.appendChild(badge);
+        }
         tr.appendChild(pathTd);
 
         const atTd = document.createElement('td');
@@ -1275,9 +1323,17 @@
       detailRow(list, t('size'), entry.is_dir || typeof entry.size !== 'number' ? '—' : formatSize(entry.size));
       detailRow(list, t('type'), entry.is_dir ? t('folder') : t('file'));
       detailsPane.appendChild(list);
+      if (entry.incomplete) {
+        const warn = document.createElement('p');
+        warn.className = 'job-error';
+        warn.textContent = t('trashIncomplete');
+        detailsPane.appendChild(warn);
+      }
       const actions = document.createElement('div');
       actions.className = 'details-actions';
-      actions.appendChild(detailsAction(t('restore'), 'restore', () => { restoreEntry(entry, share); }));
+      const restoreAction = detailsAction(t('restore'), 'restore', () => { restoreEntry(entry, share); });
+      if (entry.incomplete) restoreAction.disabled = true;
+      actions.appendChild(restoreAction);
       actions.appendChild(detailsAction(t('purge'), 'trash', () => { purgeEntry(entry, share); }, true));
       detailsPane.appendChild(actions);
     } else {
@@ -1317,7 +1373,7 @@
   }
 
   async function restoreEntry(entry, share) {
-    if (busy) return;
+    if (busy || entry.incomplete) return;
     if (await runPost('/api/trash/restore', { share, id: entry.id })) {
       await loadList();
       await loadTrash();
@@ -1483,8 +1539,10 @@
   }
 
   async function refreshJobs() {
+    const gen = sessionGen;
     try {
       const data = await fetchJson('/api/jobs');
+      if (gen !== sessionGen) return;
       jobs =
         data && Array.isArray(data.jobs)
           ? data.jobs.filter((j) => j && typeof j.id === 'string' && typeof j.state === 'string')
@@ -1492,22 +1550,27 @@
       renderJobs();
       updateJobsBadge();
     } catch (err) {
+      if (gen !== sessionGen || (err && err.stale)) return;
       // Polling stays silent except for session expiry.
       if (err && err.status === 401) expireSession(err.message);
     }
+    if (gen !== sessionGen) return;
     syncJobsPolling();
   }
 
   async function cancelJob(id) {
     if (busy) return;
+    const gen = sessionGen;
     setBusy(true);
     try {
       await postJson('/api/jobs/cancel', { id });
     } catch (err) {
+      if (gen !== sessionGen || (err && err.stale)) return;
       setBusy(false);
       handleApiError(err);
       return;
     }
+    if (gen !== sessionGen) return;
     setBusy(false);
     refreshJobs();
   }
@@ -1533,6 +1596,7 @@
     const name = copyToNameEl.value.trim();
     if (!name) return;
     const toPath = copyJoin(copyToDirEl.value, name);
+    const gen = sessionGen;
     copySubmitBtn.disabled = true;
     try {
       await postJson('/api/copy', {
@@ -1542,6 +1606,7 @@
         to_path: toPath
       });
     } catch (err) {
+      if (gen !== sessionGen || (err && err.stale)) return;
       copySubmitBtn.disabled = false;
       if (err && err.status === 401) handleApiError(err);
       else {
@@ -1550,6 +1615,7 @@
       }
       return;
     }
+    if (gen !== sessionGen) return;
     copyDialog.close();
     setStatus(t('copyStarted'));
     openJobsPanel();
@@ -1706,6 +1772,7 @@
       if (!data || typeof data.token !== 'string' || !data.token) {
         throw new Error(t('genericError', { status: 200 }));
       }
+      sessionGen += 1;
       token = data.token;
       shares = Array.isArray(data.shares)
         ? data.shares.filter((s) => s && typeof s.name === 'string')
@@ -1757,7 +1824,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: '{}'
         });
-      } catch (e) { logoutError = e; }
+      } catch (e) { logoutError = e && e.stale ? null : e; }
     }
     expireSession(logoutError ? logoutError.message : t('loggedOut'), !!logoutError);
   });

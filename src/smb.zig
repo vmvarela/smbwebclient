@@ -85,6 +85,7 @@ const PURGE_MAX_DEPTH: u32 = 64;
 
 const trash_dir = ".smbwebclient-trash";
 const temp_prefix = ".smbwebclient-tmp-";
+const copy_temp_prefix = ".smbwebclient-copy-";
 
 // O_* values of the C runtime libsmb2 is compiled against (not POSIX-wide).
 const O_RDONLY: c_int = 0;
@@ -140,6 +141,7 @@ pub const TrashEntry = struct {
     size: ?u64,
     deleted_at: []const u8,
     deleted_by: []const u8,
+    incomplete: bool,
 };
 
 const Sidecar = struct {
@@ -159,6 +161,7 @@ const LoadedSidecar = struct {
     size: u64,
     deleted_at: []u8,
     deleted_by: []u8,
+    incomplete: bool,
 };
 
 fn zeroize(s: []u8) void {
@@ -279,6 +282,13 @@ fn isTempName(name: []const u8) bool {
     return true;
 }
 
+fn isCopyTempName(name: []const u8) bool {
+    if (name.len != copy_temp_prefix.len + 32) return false;
+    if (!std.ascii.eqlIgnoreCase(name[0..copy_temp_prefix.len], copy_temp_prefix)) return false;
+    for (name[copy_temp_prefix.len..]) |c| if (!isHexLower(c)) return false;
+    return true;
+}
+
 pub fn validTrashId(id: []const u8) bool {
     if (id.len != 32) return false;
     for (id) |c| if (!isHexLower(c)) return false;
@@ -300,6 +310,8 @@ pub fn validNewName(name: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(name, trash_dir)) return false;
     if (name.len >= temp_prefix.len and std.ascii.eqlIgnoreCase(name[0..temp_prefix.len], temp_prefix))
         return false;
+    if (name.len >= copy_temp_prefix.len and std.ascii.eqlIgnoreCase(name[0..copy_temp_prefix.len], copy_temp_prefix))
+        return false;
     return true;
 }
 
@@ -313,6 +325,10 @@ fn payloadPath(allocator: std.mem.Allocator, id: []const u8) Error![]u8 {
 
 fn sidecarTmpPath(allocator: std.mem.Allocator, id: []const u8) Error![]u8 {
     return std.fmt.allocPrint(allocator, "{s}\\{s}.json.tmp-{s}", .{ trash_dir, id, id[0..8] });
+}
+
+fn incompletePath(allocator: std.mem.Allocator, id: []const u8) Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}\\{s}.incomplete", .{ trash_dir, id });
 }
 
 fn mapStatus(status: c_int, ctx: *Context) Error {
@@ -550,7 +566,7 @@ pub fn list(allocator: std.mem.Allocator, creds: Creds, share: []const u8, path:
     while (smb2_readdir(conn.ctx, dir)) |ent| {
         const raw = std.mem.span(ent.name);
         if (std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) continue;
-        if (isTempName(raw)) continue;
+        if (isTempName(raw) or isCopyTempName(raw)) continue;
         if (is_root and std.ascii.eqlIgnoreCase(raw, trash_dir)) continue;
         try entries.append(allocator, .{
             .name = try sanitizeUtf8(allocator, raw),
@@ -671,6 +687,13 @@ fn loadSidecar(allocator: std.mem.Allocator, ctx: *Context, id: []const u8) Erro
     const deleted_by = try sanitizeUtf8(allocator, sc.deleted_by);
     const deleted_at = try sanitizeUtf8(allocator, sc.deleted_at);
 
+    const inc_rel = try incompletePath(allocator, id);
+    const inc_z = try dupZ(allocator, inc_rel);
+    var inc_st: Stat64 = undefined;
+    const inc_rc = smb2_stat(ctx, inc_z.ptr, &inc_st);
+    // Missing marker => complete; any other stat error is fail-closed.
+    const incomplete = if (inc_rc == 0) true else mapStatus(inc_rc, ctx) != error.NotFound;
+
     return LoadedSidecar{
         .original_cp = orig_cp,
         .original_display = display,
@@ -678,6 +701,7 @@ fn loadSidecar(allocator: std.mem.Allocator, ctx: *Context, id: []const u8) Erro
         .size = sc.size,
         .deleted_at = deleted_at,
         .deleted_by = deleted_by,
+        .incomplete = incomplete,
     };
 }
 
@@ -793,7 +817,7 @@ pub fn trashList(allocator: std.mem.Allocator, creds: Creds, share: []const u8) 
         return err;
     }
     if (tst.smb2_type != SMB2_TYPE_DIRECTORY or tst.smb2_reparse_tag != 0)
-        return allocator.alloc(TrashEntry, 0);
+        return error.Unavailable;
 
     const dir = smb2_opendir(conn.ctx, trash_z.ptr) orelse return mapStatus(0, conn.ctx);
     var ids: std.ArrayList([]const u8) = .empty;
@@ -817,13 +841,13 @@ pub fn trashList(allocator: std.mem.Allocator, creds: Creds, share: []const u8) 
         const payload_z = try dupZ(allocator, payload_rel);
         var pst: Stat64 = undefined;
         const prc = smb2_stat(conn.ctx, payload_z.ptr, &pst);
-        if (prc < 0) continue; // payload missing: skip silently
+        if (prc < 0) {
+            const perr = mapStatus(prc, conn.ctx);
+            if (perr == error.NotFound) continue; // missing payload: structural, skip
+            return perr;
+        }
 
-        const loaded_opt = loadSidecar(allocator, conn.ctx, id) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            continue;
-        };
-        const loaded = loaded_opt orelse continue;
+        const loaded = (try loadSidecar(allocator, conn.ctx, id)) orelse continue;
         const is_dir = pst.smb2_type == SMB2_TYPE_DIRECTORY;
         try entries.append(allocator, .{
             .id = id,
@@ -832,6 +856,7 @@ pub fn trashList(allocator: std.mem.Allocator, creds: Creds, share: []const u8) 
             .size = if (is_dir) null else pst.smb2_size,
             .deleted_at = loaded.deleted_at,
             .deleted_by = loaded.deleted_by,
+            .incomplete = loaded.incomplete,
         });
     }
     return entries.toOwnedSlice(allocator);
@@ -846,6 +871,7 @@ pub fn restore(allocator: std.mem.Allocator, creds: Creds, share: []const u8, id
 
     const loaded_opt = try loadSidecar(allocator, conn.ctx, id);
     const loaded = loaded_opt orelse return error.NotFound;
+    if (loaded.incomplete) return error.Unavailable;
 
     const payload_rel = try payloadPath(allocator, id);
     const payload_z = try dupZ(allocator, payload_rel);
@@ -952,13 +978,41 @@ pub fn purge(allocator: std.mem.Allocator, creds: Creds, share: []const u8, id: 
         return err;
     }
 
-    // Payload first, sidecar after; on partial failure the sidecar is kept.
-    try removeTree(conn.ctx, allocator, payload_rel, 0);
+    // Payload first; partial failure leaves the incomplete marker so restore
+    // refuses the reduced tree. Sidecar goes last.
+    removeTree(conn.ctx, allocator, payload_rel, 0) catch |err| {
+        markIncomplete(allocator, conn.ctx, id);
+        return err;
+    };
+
+    const inc_rel = try incompletePath(allocator, id);
+    const inc_z = try dupZ(allocator, inc_rel);
+    const mrc = smb2_unlink(conn.ctx, inc_z.ptr);
+    if (mrc < 0) {
+        const merr = mapStatus(mrc, conn.ctx);
+        if (merr != error.NotFound) return merr;
+    }
 
     const sc_rel = try sidecarPath(allocator, id);
     const sc_z = try dupZ(allocator, sc_rel);
     const urc = smb2_unlink(conn.ctx, sc_z.ptr);
     if (urc < 0) return mapStatus(urc, conn.ctx);
+}
+
+fn markIncomplete(allocator: std.mem.Allocator, ctx: *Context, id: []const u8) void {
+    const inc_rel = incompletePath(allocator, id) catch |e| {
+        std.debug.print("smb: incomplete marker path failed: {s}\n", .{@errorName(e)});
+        return;
+    };
+    const inc_z = dupZ(allocator, inc_rel) catch |e| {
+        std.debug.print("smb: incomplete marker alloc failed: {s}\n", .{@errorName(e)});
+        return;
+    };
+    var st: Stat64 = undefined;
+    if (smb2_stat(ctx, inc_z.ptr, &st) == 0) return; // already marked
+    writeWholeFile(ctx, inc_z, "") catch |err| {
+        if (err != error.Conflict) std.debug.print("smb: incomplete marker write failed for {s}: {s}\n", .{ id, @errorName(err) });
+    };
 }
 
 pub const UploadFile = struct {
@@ -1100,6 +1154,13 @@ fn makeTempPath(allocator: std.mem.Allocator, dir_cp: []const u8, nonce: [16]u8,
     return joinRel(allocator, dir_cp, name);
 }
 
+fn copyStagingPath(allocator: std.mem.Allocator, final_cp: []const u8, nonce: [16]u8) Error![]u8 {
+    const hex = std.fmt.bytesToHex(nonce, .lower);
+    const name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ copy_temp_prefix, hex[0..] });
+    defer allocator.free(name);
+    return joinRel(allocator, parentDir(final_cp), name);
+}
+
 fn copyFileContent(
     arena: std.mem.Allocator,
     src: *Conn,
@@ -1113,14 +1174,17 @@ fn copyFileContent(
     counter: *u64,
 ) Error!void {
     try checkCancel(cancel);
-    const sst = try statOnCtx(src.ctx, arena, src_cp);
-    if (sst.reparse or sst.is_dir) return error.InvalidPath;
-    // Snapshot size at start: source growth is ignored, shrink below the
-    // snapshot is an error (pread returns 0 before snapshot is reached).
-    const size = sst.size;
+    const src_z = try dupZ(arena, src_cp);
+    var sst: Stat64 = undefined;
+    const src_stat_rc = smb2_stat(src.ctx, src_z.ptr, &sst);
+    if (src_stat_rc < 0) return mapStatus(src_stat_rc, src.ctx);
+    const sst_info = infoFromStat(sst);
+    if (sst_info.reparse or sst_info.is_dir) return error.InvalidPath;
+    // Snapshot size+mtime+ctime at start: any change (growth, shrink or
+    // touch) is detected by re-fstat after the loop and fails before publish.
+    const size = sst_info.size;
     if (size > std.math.maxInt(i64)) return error.Unavailable;
 
-    const src_z = try dupZ(arena, src_cp);
     const src_fh = smb2_open(src.ctx, src_z.ptr, O_RDONLY) orelse return mapStatus(0, src.ctx);
     defer _ = smb2_close(src.ctx, src_fh);
 
@@ -1148,6 +1212,14 @@ fn copyFileContent(
         offset += @intCast(n);
         _ = progress.bytes_done.fetchAdd(@intCast(n), .monotonic);
     }
+
+    var cur: Stat64 = undefined;
+    const cur_rc = smb2_fstat(src.ctx, src_fh, &cur);
+    if (cur_rc < 0) return mapStatus(cur_rc, src.ctx);
+    if (cur.smb2_size != sst.smb2_size or
+        cur.smb2_mtime != sst.smb2_mtime or cur.smb2_mtime_nsec != sst.smb2_mtime_nsec or
+        cur.smb2_ctime != sst.smb2_ctime or cur.smb2_ctime_nsec != sst.smb2_ctime_nsec)
+        return error.Unavailable;
 
     const crc = smb2_close(dst.ctx, temp_fh);
     temp_closed = true;
@@ -1220,7 +1292,7 @@ const TreeWalk = struct {
             for (children.items) |child| {
                 try checkCancel(self.cancel);
                 if (src_cp.len == 0 and std.ascii.eqlIgnoreCase(child.name, trash_dir)) continue;
-                if (isTempName(child.name)) {
+                if (isTempName(child.name) or isCopyTempName(child.name)) {
                     _ = self.progress.files_skipped.fetchAdd(1, .monotonic);
                     continue;
                 }
@@ -1288,10 +1360,19 @@ pub fn copyJob(
             .progress = progress,
             .cancel = cancel,
         };
-        try walker.walk(from_path_cp, to_path_cp, 0);
+        const staging_cp = try copyStagingPath(arena, to_path_cp, nonce);
+        try walker.walk(from_path_cp, staging_cp, 0);
         progress.bytes_total.store(walker.total_bytes, .monotonic);
         progress.files_total.store(walker.total_files, .monotonic);
-        for (plan.items) |node| {
+        try checkCancel(cancel);
+        // Staging dir is created after walk (walk requires destination absent).
+        const staging_z = try dupZ(arena, staging_cp);
+        const mrc = smb2_mkdir(dst_conn.ctx, staging_z.ptr);
+        if (mrc < 0) return mapStatus(mrc, dst_conn.ctx);
+        var published = false;
+        defer if (!published) removeTree(dst_conn.ctx, arena, staging_cp, 0) catch {};
+        for (plan.items, 0..) |node, idx| {
+            if (idx == 0) continue; // root staging dir already created above
             try checkCancel(cancel);
             switch (node.kind) {
                 .dir => {
@@ -1304,6 +1385,17 @@ pub fn copyJob(
                 },
             }
         }
+        try checkCancel(cancel);
+        // Publish atomically: final must be absent; rename is authoritative.
+        const final_z = try dupZ(arena, to_path_cp);
+        var fst: Stat64 = undefined;
+        const frc = smb2_stat(dst_conn.ctx, final_z.ptr, &fst);
+        if (frc == 0) return error.Conflict;
+        const ferr = mapStatus(frc, dst_conn.ctx);
+        if (ferr != error.NotFound) return ferr;
+        const rrc = smb2_rename(dst_conn.ctx, staging_z.ptr, final_z.ptr);
+        if (rrc < 0) return mapStatus(rrc, dst_conn.ctx);
+        published = true;
     } else {
         if (top.size > std.math.maxInt(i64)) return error.Unavailable;
         progress.bytes_total.store(@intCast(top.size), .monotonic);
@@ -1382,4 +1474,34 @@ test "validTrashId" {
     try std.testing.expect(!validTrashId("0123456789abcdef0123456789abcde"));
     try std.testing.expect(!validTrashId("0123456789ABCDEF0123456789abcdef"));
     try std.testing.expect(!validTrashId("../0123456789abcdef0123456789ab"));
+}
+
+test "isCopyTempName: prefix case-insensitive, 32 lowercase hex" {
+    try std.testing.expect(isCopyTempName(".smbwebclient-copy-0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(isCopyTempName(".SMBWEBCLIENT-COPY-0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!isCopyTempName(".smbwebclient-copy-0123456789ABCDEF0123456789abcdef"));
+    try std.testing.expect(!isCopyTempName(".smbwebclient-copy-short"));
+    try std.testing.expect(!isCopyTempName(".smbwebclient-copy-0123456789abcdef0123456789abcdef0"));
+    try std.testing.expect(!isCopyTempName(".smbwebclient-tmp-0123456789abcdef"));
+    try std.testing.expect(!isCopyTempName("copy-0123456789abcdef0123456789abcdef"));
+}
+
+test "validNewName rejects copy staging prefix and accepts legitimate names" {
+    try std.testing.expect(!validNewName(".smbwebclient-copy-0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!validNewName(".SMBWEBCLIENT-COPY-0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!validNewName(".smbwebclient-copy-anything"));
+    try std.testing.expect(validNewName(".smbwebclient-copy"));
+    try std.testing.expect(validNewName(".smbwebclient-copyx"));
+    try std.testing.expect(validNewName("copy-file.txt"));
+    try std.testing.expect(!validNewName(".smbwebclient-copy-0123456789abcdef0123456789abcdef.txt"));
+    try std.testing.expect(validNewName("my.smbwebclient-copy-x"));
+}
+
+test "copyStagingPath: sibling name derived from nonce" {
+    const alloc = std.testing.allocator;
+    const nonce: [16]u8 = .{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef };
+    const staging = try copyStagingPath(alloc, "dir\\sub\\final", nonce);
+    defer alloc.free(staging);
+    try std.testing.expectEqualStrings("dir\\sub\\.smbwebclient-copy-0123456789abcdef0123456789abcdef", staging);
+    try std.testing.expect(isCopyTempName(lastSegment(staging)));
 }

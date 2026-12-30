@@ -68,3 +68,15 @@ El backend debe arrancarse con el mismo `SMBWEBCLIENT_PORT`.
   acceso directo, usar un túnel SSH o redes de confianza.
 - No uses el `Caddyfile` de la raíz del repo: es la configuración legacy del
   backend PHP/FrankenPHP.
+
+## Limitación conocida: origen real y exposición remota
+
+La reescritura de `Host` y `Origin` en el proxy hace que el backend pierda el
+origen real de la petición: todas las peticiones legítimas le parecen locales,
+de modo que su comprobación Host/Origin ya no distingue el nombre público ni
+protege por sí sola frente a CSRF/DNS rebinding. Este ejemplo está pensado
+para loopback o redes de confianza. Antes de exponerlo a Internet, el proxy
+debe validar el origen real (por ejemplo `Origin`/`Referer` frente al dominio
+público y protección CSRF en métodos de escritura) y el backend debe limitar
+los destinos SMB administrados a los que puede conectarse. El servidor sigue
+ignorando `X-Forwarded-*`: esa validación no se delega en ellos.

@@ -244,7 +244,7 @@ var jobs: std.AutoHashMapUnmanaged([16]u8, *Job) = .empty;
 var job_queue: std.ArrayList([16]u8) = .empty;
 var jobs_mu: std.Io.Mutex = .init;
 var jobs_cond: std.Io.Condition = .init;
-var jobs_workers_started: bool = false;
+var jobs_workers_count: usize = 0;
 
 fn dupePage(s: []const u8) ![]u8 {
     return std.heap.page_allocator.dupe(u8, s);
@@ -256,6 +256,11 @@ fn freeCredsPage(creds: *Creds) void {
     std.heap.page_allocator.free(creds.domain);
     std.heap.page_allocator.free(creds.user);
     std.heap.page_allocator.free(creds.password);
+}
+
+fn clearJobCredsLocked(job: *Job) void {
+    freeCredsPage(&job.creds);
+    job.creds = .{ .server = &.{}, .domain = &.{}, .user = &.{}, .password = &.{} };
 }
 
 fn destroyJob(job: *Job) void {
@@ -343,6 +348,7 @@ fn sweepJobsLocked(io: std.Io, now_ms: i64) void {
                 job.state = .cancelled;
                 job.finished_ms = now_ms;
                 job.err_msg = null;
+                clearJobCredsLocked(job);
             } else if (job.state == .running) {
                 job.state = .cancelling;
             }
@@ -435,9 +441,8 @@ fn ensureRetainedRoomLocked(owner: [32]u8) bool {
     }
 }
 
-fn ensureWorkersStartedLocked(io: std.Io) void {
-    if (jobs_workers_started) return;
-    jobs_workers_started = true;
+fn ensureWorkersStartedLocked(io: std.Io) bool {
+    if (jobs_workers_count > 0) return true;
     var i: usize = 0;
     while (i < job_worker_count) : (i += 1) {
         const t = std.Thread.spawn(.{}, workerMain, .{io}) catch {
@@ -445,7 +450,9 @@ fn ensureWorkersStartedLocked(io: std.Io) void {
             continue;
         };
         t.detach();
+        jobs_workers_count += 1;
     }
+    return jobs_workers_count > 0;
 }
 
 fn jobErrString(err: smb.Error) []const u8 {
@@ -470,6 +477,14 @@ fn workerMain(io: std.Io) void {
                     const id = job_queue.orderedRemove(0);
                     if (jobs.get(id)) |j| {
                         if (j.state == .queued) {
+                            const now = nowMs(io);
+                            if (!sessions.exists(io, j.owner, now)) {
+                                j.state = .cancelled;
+                                j.finished_ms = now;
+                                j.err_msg = null;
+                                clearJobCredsLocked(j);
+                                continue;
+                            }
                             j.state = .running;
                             job_opt = j;
                             break;
@@ -510,13 +525,12 @@ fn workerMain(io: std.Io) void {
             }
         }
         j.finished_ms = finished;
+        clearJobCredsLocked(j);
         jobs_mu.unlock(io);
     }
 }
 
-fn cancelJobsForOwner(io: std.Io, owner: [32]u8, now_ms: i64) void {
-    jobs_mu.lockUncancelable(io);
-    defer jobs_mu.unlock(io);
+fn cancelJobsForOwnerLocked(owner: [32]u8, now_ms: i64) void {
     var it = jobs.iterator();
     while (it.next()) |e| {
         const job = e.value_ptr.*;
@@ -527,6 +541,7 @@ fn cancelJobsForOwner(io: std.Io, owner: [32]u8, now_ms: i64) void {
             job.state = .cancelled;
             job.finished_ms = now_ms;
             job.err_msg = null;
+            clearJobCredsLocked(job);
         } else if (job.state == .running) {
             job.state = .cancelling;
         }
@@ -644,13 +659,13 @@ fn handleConnectionThread(
 
 fn handleConnection(io: std.Io, stream: std.Io.net.Stream, listen_port: u16) !void {
     defer stream.close(io);
+    setSocketTimeouts(stream.socket.handle);
     var in_buf: [65536]u8 = undefined;
     var out_buf: [65536]u8 = undefined;
     var connection_reader = stream.reader(io, &in_buf);
     var connection_writer = stream.writer(io, &out_buf);
     var srv = std.http.Server.init(&connection_reader.interface, &connection_writer.interface);
 
-    if (!waitReadable(&connection_reader.interface, stream.socket.handle, idle_timeout_ms)) return;
     var req = try srv.receiveHead();
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -814,13 +829,36 @@ fn isAllowedHost(host_header: ?[]const u8, listen_port: u16) bool {
     return listen_port == 80;
 }
 
-/// Idle first-byte timeout (same poll gate as damas server.zig).
-fn waitReadable(reader: *const std.Io.Reader, fd: std.posix.fd_t, timeout_ms: i32) bool {
-    if (reader.end > reader.seek) return true;
-    if (builtin.target.os.tag == .windows) return true;
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    const n = std.posix.poll(&fds, timeout_ms) catch return true;
-    return n > 0;
+/// Per-read/write socket timeout (idle_timeout_ms) on every OS.
+fn setSocketTimeouts(handle: std.Io.net.Socket.Handle) void {
+    const timeout_ms: u32 = @intCast(idle_timeout_ms);
+    if (comptime builtin.target.os.tag == .windows) {
+        // Windows std.Io exposes AFD handles, not Winsock sockets; best-effort
+        // only (compile-verified, runtime unverified on Windows).
+        const ws2 = std.os.windows.ws2_32;
+        const winsock = struct {
+            extern "ws2_32" fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const anyopaque,
+                optlen: i32,
+            ) callconv(.winapi) i32;
+        };
+        const h: usize = @intFromPtr(handle);
+        const rc_in = winsock.setsockopt(h, ws2.SOL.SOCKET, ws2.SO.RCVTIMEO, @ptrCast(&timeout_ms), @sizeOf(u32));
+        const rc_out = winsock.setsockopt(h, ws2.SOL.SOCKET, ws2.SO.SNDTIMEO, @ptrCast(&timeout_ms), @sizeOf(u32));
+        if (rc_in != 0 or rc_out != 0) std.debug.print("server: failed to set socket timeouts\n", .{});
+    } else {
+        var tv = std.posix.timeval{ .sec = @intCast(@divTrunc(idle_timeout_ms, 1000)), .usec = 0 };
+        const bytes = std.mem.asBytes(&tv);
+        std.posix.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes) catch |err| {
+            std.debug.print("server: failed to set SO_RCVTIMEO: {s}\n", .{@errorName(err)});
+        };
+        std.posix.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes) catch |err| {
+            std.debug.print("server: failed to set SO_SNDTIMEO: {s}\n", .{@errorName(err)});
+        };
+    }
 }
 
 fn jsonContentType(req: *const std.http.Server.Request) bool {
@@ -994,10 +1032,17 @@ fn handleLogout(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
     }
-    // Flag cancellation for all active jobs of this owner BEFORE removing the
-    // session; respond immediately without waiting for workers.
-    cancelJobsForOwner(io, token, nowMs(io));
-    if (!sessions.remove(io, token, nowMs(io))) return respondError(req, alloc, .unauthorized, "unauthorized");
+    // Cancel active jobs and remove the session atomically under jobs_mu
+    // (lock order jobs_mu -> sessions.mu); respond without waiting for workers.
+    var removed = false;
+    {
+        jobs_mu.lockUncancelable(io);
+        defer jobs_mu.unlock(io);
+        const now = nowMs(io);
+        cancelJobsForOwnerLocked(token, now);
+        removed = sessions.remove(io, token, now);
+    }
+    if (!removed) return respondError(req, alloc, .unauthorized, "unauthorized");
     const OkResp = struct { ok: bool };
     return respondJson(req, alloc, .ok, OkResp{ .ok = true });
 }
@@ -1379,14 +1424,17 @@ fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
     const job = allocJob(id_bytes, owner, creds, r.from_share, from_cp, r.to_share, to_cp, kind, created_ms) catch
         return respondError(req, alloc, .bad_gateway, "request failed");
 
-    const InsertResult = enum { ok, saturated, oom };
+    const InsertResult = enum { ok, saturated, oom, unauthorized, no_workers };
     var insert_result: InsertResult = .ok;
     var free_job = true;
     {
         jobs_mu.lockUncancelable(io);
         defer jobs_mu.unlock(io);
-        sweepJobsLocked(io, nowMs(io));
-        if (activeCapsExceededLocked(owner) or !ensureRetainedRoomLocked(owner)) {
+        const now = nowMs(io);
+        sweepJobsLocked(io, now);
+        if (!sessions.exists(io, owner, now)) {
+            insert_result = .unauthorized;
+        } else if (activeCapsExceededLocked(owner) or !ensureRetainedRoomLocked(owner)) {
             insert_result = .saturated;
         } else {
             jobs.put(std.heap.page_allocator, id_bytes, job) catch {
@@ -1394,21 +1442,24 @@ fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
             };
             if (insert_result == .ok) {
                 free_job = false; // map owns it now
-                job_queue.append(std.heap.page_allocator, id_bytes) catch {
+                if (!ensureWorkersStartedLocked(io)) {
                     if (jobs.fetchRemove(id_bytes)) |kv| destroyJob(kv.value);
-                    insert_result = .oom;
-                };
-            }
-            if (insert_result == .ok) {
-                ensureWorkersStartedLocked(io);
-                jobs_cond.signal(io);
+                    insert_result = .no_workers;
+                } else {
+                    job_queue.append(std.heap.page_allocator, id_bytes) catch {
+                        if (jobs.fetchRemove(id_bytes)) |kv| destroyJob(kv.value);
+                        insert_result = .oom;
+                    };
+                    if (insert_result == .ok) jobs_cond.signal(io);
+                }
             }
         }
     }
     if (insert_result != .ok) {
         if (free_job) destroyJob(job);
         return switch (insert_result) {
-            .saturated => respondError(req, alloc, .service_unavailable, "service unavailable"),
+            .saturated, .no_workers => respondError(req, alloc, .service_unavailable, "service unavailable"),
+            .unauthorized => respondError(req, alloc, .unauthorized, "unauthorized"),
             .oom => respondError(req, alloc, .bad_gateway, "request failed"),
             .ok => unreachable,
         };
@@ -1537,6 +1588,7 @@ fn handleJobsCancel(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
                         job.state = .cancelled;
                         job.finished_ms = now;
                         job.err_msg = null;
+                        clearJobCredsLocked(job);
                     } else if (job.state == .running) {
                         job.state = .cancelling;
                     }
@@ -1622,6 +1674,32 @@ fn contentDisposition(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
         }
     }
     return out.toOwnedSlice(alloc);
+}
+
+test "clearJobCredsLocked is idempotent" {
+    var job: Job = .{
+        .id = undefined,
+        .owner = undefined,
+        .creds = try dupCreds(std.heap.page_allocator, .{
+            .server = "srv",
+            .domain = "dom",
+            .user = "usr",
+            .password = "secret",
+        }),
+        .from_share = &.{},
+        .from_path = &.{},
+        .to_share = &.{},
+        .to_path = &.{},
+        .kind = .file,
+        .created_ms = 0,
+    };
+    clearJobCredsLocked(&job);
+    try std.testing.expectEqual(@as(usize, 0), job.creds.server.len);
+    try std.testing.expectEqual(@as(usize, 0), job.creds.domain.len);
+    try std.testing.expectEqual(@as(usize, 0), job.creds.user.len);
+    try std.testing.expectEqual(@as(usize, 0), job.creds.password.len);
+    clearJobCredsLocked(&job);
+    try std.testing.expectEqual(@as(usize, 0), job.creds.password.len);
 }
 
 test "percentDecode and queryParam" {
