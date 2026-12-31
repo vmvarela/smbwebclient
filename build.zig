@@ -21,6 +21,14 @@ const smb2_sources = [_][]const u8{
     "unicode.c",            "usha.c",
 };
 
+fn addCaptureAdapter(b: *std.Build, module: *std.Build.Module, dep: *std.Build.Dependency, flags: []const []const u8) void {
+    module.addIncludePath(b.path("config"));
+    module.addIncludePath(dep.path("include"));
+    module.addIncludePath(dep.path("include/smb2"));
+    module.addIncludePath(dep.path("lib"));
+    module.addCSourceFile(.{ .file = b.path("src/smb_capture.c"), .flags = flags });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -94,6 +102,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addIncludePath(dep.path("include"));
     exe_mod.addIncludePath(dep.path("include/smb2"));
+    addCaptureAdapter(b, exe_mod, dep, cflags.items);
     exe_mod.linkLibrary(lib);
     exe_mod.addAnonymousImport("app_wasm", .{ .root_source_file = wasm_lp });
     const build_options = b.addOptions();
@@ -126,6 +135,7 @@ pub fn build(b: *std.Build) void {
     });
     obj_mod.addIncludePath(dep.path("include"));
     obj_mod.addIncludePath(dep.path("include/smb2"));
+    addCaptureAdapter(b, obj_mod, dep, cflags.items);
     obj_mod.addAnonymousImport("app_wasm", .{ .root_source_file = wasm_lp });
     obj_mod.addOptions("build_options", build_options);
     const app_obj = b.addObject(.{ .name = "smbwebclient", .root_module = obj_mod });
@@ -164,6 +174,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         });
+        addCaptureAdapter(b, smb_tests_mod, dep, cflags.items);
         smb_tests_mod.linkLibrary(lib);
         const smb_tests = b.addTest(.{ .root_module = smb_tests_mod });
         test_step.dependOn(&b.addRunArtifact(smb_tests).step);
@@ -178,6 +189,7 @@ pub fn build(b: *std.Build) void {
         });
         server_tests_mod.addIncludePath(dep.path("include"));
         server_tests_mod.addIncludePath(dep.path("include/smb2"));
+        addCaptureAdapter(b, server_tests_mod, dep, cflags.items);
         server_tests_mod.linkLibrary(lib);
         server_tests_mod.addAnonymousImport("app_wasm", .{ .root_source_file = wasm_lp });
         const server_tests = b.addTest(.{ .root_module = server_tests_mod });

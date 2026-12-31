@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const trash_store = @import("trash_store.zig");
 
 // Manual bindings for the pinned libsmb2 sync API (mirrors include/smb2/*.h).
 const Context = opaque {};
@@ -72,6 +73,9 @@ extern "c" fn smb2_rmdir(ctx: *Context, path: [*:0]const u8) c_int;
 extern "c" fn smb2_unlink(ctx: *Context, path: [*:0]const u8) c_int;
 extern "c" fn smb2_rename(ctx: *Context, oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
 extern "c" fn smb2_get_max_write_size(ctx: *Context) u32;
+extern "c" fn smb2_set_sign(ctx: *Context, required: c_int) void;
+extern "c" fn smbwebclient_capture_open(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh) c_int;
+extern "c" fn smbwebclient_capture_delete(ctx: *?*Context, fh: *Fh) c_int;
 
 const SMB2_NEGOTIATE_SIGNING_ENABLED: u16 = 0x0001;
 const SMB2_SHARE_INFO_1: c_int = 1;
@@ -1143,6 +1147,83 @@ pub const Progress = struct {
 
 fn checkCancel(cancel: *const std.atomic.Value(bool)) Error!void {
     if (cancel.load(.acquire)) return error.Cancelled;
+}
+
+/// Capture a regular file through a dedicated, signed SMB connection. The
+/// source handle denies concurrent SMB write/delete opens and is the same
+/// handle used for deletion. Local staging must already belong to the caller.
+pub fn captureFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    creds: Creds,
+    share: []const u8,
+    path: []const u8,
+    stage: *trash_store.Stage,
+    metadata: []const u8,
+    max_bytes: u64,
+    progress: *Progress,
+    cancel: *const std.atomic.Value(bool),
+) Error!void {
+    if (!validShareName(share)) return error.InvalidPath;
+    const cp = try validatePublicPath(allocator, path);
+    if (cp.len == 0) return error.InvalidPath;
+    try checkCancel(cancel);
+    const path_z = try dupZ(allocator, cp);
+    var ctx: ?*Context = try newContext(allocator, creds);
+    defer if (ctx) |c| {
+        _ = smb2_disconnect_share(c);
+        smb2_destroy_context(c);
+    };
+    smb2_set_sign(ctx.?, 1);
+    try connectShare(ctx.?, allocator, creds, share);
+    var fh: ?*Fh = null;
+    const rc = smbwebclient_capture_open(&ctx, path_z.ptr, &fh);
+    if (rc < 0 or fh == null) return error.Unavailable;
+    defer if (ctx) |c| if (fh) |f| {
+        _ = smb2_close(c, f);
+    };
+    var before: Stat64 = undefined;
+    const stat_rc = smb2_fstat(ctx.?, fh.?, &before);
+    if (stat_rc < 0) return mapStatus(stat_rc, ctx.?);
+    if (before.smb2_type == SMB2_TYPE_DIRECTORY or before.smb2_reparse_tag != 0) return error.InvalidPath;
+    if (before.smb2_size > max_bytes or before.smb2_size > std.math.maxInt(i64)) return error.Unavailable;
+    progress.bytes_total.store(@intCast(before.smb2_size), .monotonic);
+    progress.files_total.store(1, .monotonic);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    const buf = try allocator.alloc(u8, MAX_WRITE_CHUNK);
+    defer allocator.free(buf);
+    var offset: u64 = 0;
+    while (offset < before.smb2_size) {
+        try checkCancel(cancel);
+        const want: usize = @intCast(@min(before.smb2_size - offset, buf.len));
+        const n = try preadBounded(ctx.?, fh.?, buf[0..want], offset);
+        if (n == 0) return error.Unavailable;
+        stage.payload.writeStreamingAll(io, buf[0..n]) catch return error.Unavailable;
+        hash.update(buf[0..n]);
+        offset += n;
+        _ = progress.bytes_done.fetchAdd(n, .monotonic);
+    }
+    stage.commit(io, offset, hash.finalResult(), metadata) catch return error.Unavailable;
+    var after: Stat64 = undefined;
+    const after_rc = smb2_fstat(ctx.?, fh.?, &after);
+    if (after_rc < 0) return mapStatus(after_rc, ctx.?);
+    if (after.smb2_ino != before.smb2_ino or after.smb2_size != before.smb2_size or
+        after.smb2_mtime != before.smb2_mtime or after.smb2_mtime_nsec != before.smb2_mtime_nsec or
+        after.smb2_ctime != before.smb2_ctime or after.smb2_ctime_nsec != before.smb2_ctime_nsec)
+        return error.Unavailable;
+    try checkCancel(cancel);
+    if (smbwebclient_capture_delete(&ctx, fh.?) < 0) return error.Unavailable;
+    const close_rc = smb2_close(ctx.?, fh.?);
+    fh = null;
+    if (close_rc < 0) return error.Unavailable;
+    progress.files_done.store(1, .monotonic);
+}
+
+test "capture refuses the share root before contacting SMB" {
+    var stage: trash_store.Stage = undefined;
+    var progress: Progress = .{};
+    const cancel: std.atomic.Value(bool) = .init(false);
+    try std.testing.expectError(error.InvalidPath, captureFile(std.testing.allocator, std.testing.io, .{ .server = "", .domain = "", .user = "", .password = "" }, "test", "", &stage, "{}", 10, &progress, &cancel));
 }
 
 fn parentDir(cp: []const u8) []const u8 {
