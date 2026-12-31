@@ -17,11 +17,13 @@ cat > "$WORK/v2/Dockerfile" <<'DOCKER'
 FROM php:5.6-apache@sha256:0a40fd273961b99d8afe69a61a68c73c04bc0caa9de384d3b2dd9e7986eec86d
 # Stretch archives are also signed by newer Debian keys absent from the old image.
 COPY --from=debian:bookworm-slim /usr/share/keyrings/debian-archive-keyring.gpg /etc/apt/trusted.gpg.d/benchmark-current.gpg
-# Keep APT signature verification enabled.
+# Main archive has a valid signature with this keyring; do not use expired security archive keys.
+# This obsolete client is used only in the isolated benchmark namespace.
 RUN rm -f /etc/apt/sources.list.d/* \
- && printf '%s\n' 'deb [check-valid-until=no] http://archive.debian.org/debian stretch main' 'deb [check-valid-until=no] http://archive.debian.org/debian-security stretch/updates main' > /etc/apt/sources.list \
+ && printf '%s\n' 'deb [check-valid-until=no] http://archive.debian.org/debian stretch main' > /etc/apt/sources.list \
  && apt-get update && apt-get install -y --no-install-recommends smbclient && rm -rf /var/lib/apt/lists/*
 RUN sed -i 's/Listen 80/Listen 18079/' /etc/apache2/ports.conf && sed -i 's/:80>/:18079>/' /etc/apache2/sites-available/000-default.conf
+RUN printf '[global]\nclient min protocol = SMB2\nclient max protocol = SMB3\n' > /etc/samba/smb.conf
 COPY smbwebclient.php /var/www/html/smbwebclient.php
 DOCKER
 # Prefer the exact historical published image only if its revision is verified.
