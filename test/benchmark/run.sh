@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Standalone experiment; not a production pipeline.
+set -euo pipefail
+export LC_ALL=C
+ROOT="$PWD"
+WORK="$RUNNER_TEMP/smbbench"
+mkdir -p "$WORK"/{v2,v3,share,trash,out}
+test "$(git rev-parse v2.9.1^{})" = bdef6b9f7c7aeb7701f05fc0abfdfdcde74e395e
+test "$(git rev-parse v3.0.0^{})" = 925fcbd61f926d40ed663361e18e5fa1ad85907a
+git archive v2.9.1 | tar -x -C "$WORK/v2"
+git archive v3.0.0 | tar -x -C "$WORK/v3"
+git diff --exit-code 215968074a2e19b7a2bec8e772820c4198d5dc62 HEAD -- src apps config build.zig build.zig.zon smbwebclient_root.zig
+zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -Dversion=4.0.0-bench
+sha256sum zig-out/bin/smbwebclient | tee "$WORK/out/zig-binary.sha256"
+cat > "$WORK/v2/Dockerfile" <<'DOCKER'
+FROM php:7.4-apache
+RUN apt-get update && apt-get install -y --no-install-recommends smbclient && rm -rf /var/lib/apt/lists/*
+RUN sed -i 's/Listen 80/Listen 18079/' /etc/apache2/ports.conf && sed -i 's/:80>/:18079>/' /etc/apache2/sites-available/000-default.conf
+COPY smbwebclient.php /var/www/html/smbwebclient.php
+DOCKER
+# Prefer the exact historical published image only if its revision is verified.
+if docker pull ghcr.io/vmvarela/smbwebclient:3.0.0 && [ "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' ghcr.io/vmvarela/smbwebclient:3.0.0)" = 925fcbd61f926d40ed663361e18e5fa1ad85907a ]; then
+  docker tag ghcr.io/vmvarela/smbwebclient:3.0.0 smbbench-v3
+  echo 'v3 published image with exact revision' | tee "$WORK/out/v3-build.txt"
+else
+  docker build -t smbbench-v3 "$WORK/v3"
+  echo 'v3.0.0 source rebuild; runtime and Composer versions recorded, no historical lock file' | tee "$WORK/out/v3-build.txt"
+fi
+# A failed legacy image is reported separately; don't prevent v3-v4 results.
+if docker build -t smbbench-v2 "$WORK/v2"; then
+  echo 'v2.9.1 source on PHP 7.4 Apache with distro smbclient' > "$WORK/out/v2-build.txt"
+  V2=1
+else
+  echo 'v2 image build failed; see runner log' > "$WORK/out/v2-build.txt"
+  V2=0
+fi
+docker build -t smbbench-samba -f test/Dockerfile.samba test/
+cat > "$WORK/smb.conf" <<'CONF'
+[global]
+workgroup = WORKGROUP
+server role = standalone server
+security = user
+map to guest = Never
+server min protocol = SMB2_02
+server max protocol = SMB3_11
+server signing = mandatory
+load printers = no
+printing = bsd
+disable spoolss = yes
+[bench]
+path = /shares/bench
+read only = no
+valid users = alice
+follow symlinks = no
+CONF
+cat > "$WORK/benchmark.ini" <<'INI'
+display_errors=Off
+log_errors=On
+upload_max_filesize=128M
+post_max_size=140M
+memory_limit=256M
+max_execution_time=120
+INI
+sed 's/^:80 {/:18080 {/' "$WORK/v3/Caddyfile" > "$WORK/Caddyfile"
+chmod 0777 "$WORK/share"
+chmod 0700 "$WORK/trash"
+docker network create --internal smbbench-isolated
+cleanup() {
+  set +e
+  for c in smbbench-2 smbbench-3 smbbench-4 smbbench-smb; do
+    docker logs --tail 100 "$c" > "$WORK/out/$c.log" 2>&1 || true
+    docker rm -f "$c" >/dev/null 2>&1 || true
+  done
+  docker network rm smbbench-isolated >/dev/null 2>&1 || true
+  sudo chown -R "$(id -u):$(id -g)" "$WORK/out"
+}
+trap cleanup EXIT
+# All servers use one isolated network namespace and the same loopback Samba.
+docker run -d --name smbbench-smb --network smbbench-isolated -v "$WORK/share:/shares/bench" -v "$WORK/smb.conf:/etc/samba/smb.conf:ro" smbbench-samba
+if [ "$V2" = 1 ]; then
+  docker run -d --name smbbench-2 --network container:smbbench-smb -v "$WORK/benchmark.ini:/usr/local/etc/php/conf.d/zz-benchmark.ini:ro" -e LANG=C smbbench-v2
+fi
+docker run -d --name smbbench-3 --network container:smbbench-smb -v "$WORK/Caddyfile:/app/Caddyfile:ro" -v "$WORK/benchmark.ini:/usr/local/etc/php/conf.d/zz-benchmark.ini:ro" -e SERVER_NAME=:18080 -e SMB_DEFAULT_SERVER=127.0.0.1 -e SMB_SERVER_LIST=127.0.0.1 -e APP_DEFAULT_LANGUAGE=en smbbench-v3
+docker run -d --name smbbench-4 --user "$(id -u):$(id -g)" --network container:smbbench-smb -v "$ROOT/zig-out/bin/smbwebclient:/smbwebclient:ro" -v "$WORK/trash:/trash" -e SMBWEBCLIENT_PORT=18081 -e SMBWEBCLIENT_TRASH_DIR=/trash --entrypoint /smbwebclient debian:bookworm-slim serve
+{
+  date -u
+  uname -a
+  lscpu
+  free -m
+  zig version
+  docker version --format '{{.Server.Version}}'
+  docker exec smbbench-smb smbd --version
+  docker exec smbbench-smb testparm -s
+  docker exec smbbench-3 php -v
+  docker exec smbbench-3 php --ri smbclient
+  docker exec smbbench-3 composer show icewind/smb --format=json
+  docker exec smbbench-3 frankenphp version
+  if [ "$V2" = 1 ]; then
+    docker exec smbbench-2 php -v
+    docker exec smbbench-2 smbclient --version
+  fi
+  docker inspect --format '{{.Name}} {{.Image}}' smbbench-smb smbbench-3 smbbench-4
+  if [ "$V2" = 1 ]; then docker inspect --format '{{.Name}} {{.Image}}' smbbench-2; fi
+} > "$WORK/out/environment.txt" 2>&1 || true
+cat "$WORK/out/environment.txt"
+sudo nsenter --net --target "$(docker inspect -f '{{.State.Pid}}' smbbench-smb)" python3 "$ROOT/test/benchmark/study.py" "$WORK" "$V2"
