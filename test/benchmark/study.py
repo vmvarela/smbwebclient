@@ -69,14 +69,14 @@ class Client:
         self.version = version
         self.user, self.password = user, password
         self.base = f"http://127.0.0.1:{PORTS[version]}"
-        self.body = OUT / f"http-{version}{slot}.body"
+        self.body = WORK / f"http-{version}{slot}.body"
         self.cookie = WORK / f"cookie-{version}{slot}"
         self.token = None
         self.csrf = None
 
     def request(self, path, args=(), status=(200,)):
         cmd = ["curl", "--silent", "--show-error", "--noproxy", "*",
-               "--connect-timeout", "5", "--max-time", "90", "--http1.1",
+               "--connect-timeout", "5", "--max-time", "12", "--http1.1",
                "-H", "Accept-Language: en", "-H", "Accept-Encoding: identity",
                "-b", str(self.cookie), "-c", str(self.cookie),
                "-o", str(self.body), "-w", "%{http_code} %{time_total} %{time_starttransfer} %{size_download}"]

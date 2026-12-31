@@ -100,32 +100,55 @@ def main():
     clients = {}
     baseline = {}
     batches = []
+    preflight = []
+    def checkpoint():
+        findings = summary(batches, baseline)
+        data = dict(method="5 randomized paired rounds, one warm-up; 1/4/8 transfers plus one listing session; 3 accounts, independent cookies/tokens; 64MiB SHA256 checked; p95 nearest rank, list samples only when overlapping; serialized version order; sampled cgroup v2 peaks; request cutoff 12 seconds; skip repeated failed combinations after two errors", hashes=hashes, **findings,
+                    failures=FAILURES, batches=batches, baseline_raw=baseline, preflight=preflight)
+        (OUT / "concurrency.json").write_text(json.dumps(data, indent=2))
+        return data
     try:
         for v in VERSIONS:
             clients[v] = [login(v, i) for i in range(max(COUNTS)+1)]
             print(f"{v}: 9 verified independent sessions, three accounts", flush=True)
             baseline[v] = [clients[v][0].list_directory(1000) for _ in range(15)]
+            for i in range(3):
+                c = clients[v][i]
+                for kind in ("upload", "download"):
+                    try:
+                        result = (c.upload(64, hashes, f"preflight-{i}") if kind == "upload"
+                                  else c.download(64, hashes))
+                        preflight.append(dict(version=v, user=c.user, kind=kind, **result))
+                        print("PREFLIGHT_OK", v, c.user, kind, result["elapsed_s"], flush=True)
+                    except Exception as e:
+                        item = dict(version=v, user=c.user, kind=kind, phase="serial_preflight", error=str(e))
+                        preflight.append(item)
+                        FAILURES.append(item)
+                        print("PREFLIGHT_FAIL", item, flush=True)
+            checkpoint()
         for workers in COUNTS:
             for kind in ("upload", "download", "mixed"):
                 if kind == "mixed" and workers == 1:
                     continue
+                errors = {v:0 for v in VERSIONS}
                 for sample in range(-1, REPS):
                     order = list(VERSIONS)
                     RNG.shuffle(order)
                     for version in order:
+                        if errors[version] >= 2:
+                            continue
                         try:
                             result = batch(version, clients[version], workers, kind, sample, hashes)
                             if sample >= 0:
                                 batches.append(result)
                         except Exception as e:
+                            errors[version] += 1
                             FAILURES.append(dict(version=version, workers=workers, kind=kind, sample=sample, error=str(e)))
                             print("FAILED", FAILURES[-1], flush=True)
+                    checkpoint()
                     print(f"{workers} workers; {kind}; round {sample}", flush=True)
     finally:
-        findings = summary(batches, baseline)
-        data = dict(method="5 randomized paired rounds, one warm-up; 1/4/8 transfers plus one listing session; 3 accounts, independent cookies/tokens; 64MiB SHA256 checked; p95 nearest rank, list samples only when overlapping; serialized version order; sampled cgroup v2 peaks", hashes=hashes, **findings,
-                    failures=FAILURES, batches=batches, baseline_raw=baseline)
-        (OUT / "concurrency.json").write_text(json.dumps(data, indent=2))
+        data = checkpoint()
         print("BENCHMARK_SUMMARY_START")
         print(json.dumps({k:v for k,v in data.items() if k not in ("batches","baseline_raw")}, indent=2))
         print("BENCHMARK_SUMMARY_END")
