@@ -50,6 +50,7 @@
       fileList: 'Lista de ficheros',
       openFolder: 'Abrir carpeta {name}',
       downloadNamed: 'Descargar {name}',
+      unsupportedStreams: 'No se puede mover este archivo a la papelera sin perder flujos de datos adicionales.',
       conflict: 'Ya existe algo con ese nombre.',
       upload: 'Subir',
       uploading: 'Subiendo {name}…',
@@ -69,7 +70,7 @@
       trashTitle: 'Papelera',
       backToFiles: 'Volver a los ficheros',
       trashEmpty: 'La papelera está vacía.',
-      trashIncomplete: 'Eliminación incompleta',
+      trashIncomplete: 'Entrada de papelera incompleta',
       originalPath: 'Ruta original',
       deletedAt: 'Eliminado el',
       deletedBy: 'Eliminado por',
@@ -188,6 +189,7 @@
       fileList: 'File list',
       openFolder: 'Open folder {name}',
       downloadNamed: 'Download {name}',
+      unsupportedStreams: 'This file cannot be moved to trash without safely preserving additional data streams.',
       conflict: 'Something with that name already exists.',
       upload: 'Upload',
       uploading: 'Uploading {name}…',
@@ -207,7 +209,7 @@
       trashTitle: 'Trash',
       backToFiles: 'Back to files',
       trashEmpty: 'The trash is empty.',
-      trashIncomplete: 'Incomplete deletion',
+      trashIncomplete: 'Incomplete trash entry',
       originalPath: 'Original path',
       deletedAt: 'Deleted at',
       deletedBy: 'Deleted by',
@@ -627,6 +629,7 @@
         503: t('error503')
       };
       const msg =
+        (data?.error === 'alternate data streams cannot be safely preserved' ? t('unsupportedStreams') : null) ||
         statusCopy[res.status] ||
         (data && typeof data.error === 'string' && data.error.trim()
           ? data.error

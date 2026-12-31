@@ -256,11 +256,12 @@ cat >"$smb_conf" <<'EOF'
    path = /shares/dst
    browseable = yes
    read only = no
+   delete readonly = no
    guest ok = no
    valid users = alice, bob, carol
    create mask = 0666
    directory mask = 0777
-   vfs objects =
+   vfs objects = streams_xattr
 EOF
 
 VOL="smbwebclient-e2e-vol-$$-$RANDOM"
@@ -794,6 +795,41 @@ s7_legacy_trash_preserved() {
   call GET '/api/trash?share=dst' "$TOKEN"
   [ "$HTTP_CODE" = "200" ] && ! printf '%s' "$HTTP_BODY" | grep -q 'keep' || { fail S7 "legacy contents exposed"; return; }
   container_sh 'test "$(cat /shares/dst/.smbwebclient-trash/keep)" = legacy' || { fail S7 "legacy contents modified"; return; }
+  # Corrupt metadata must not hide other entries or prevent explicit purge.
+  local f="$TMP/s7-file.txt" id entry_dir entry
+  printf 'discardable test copy\n' >"$f"
+  upload dst "" s7-corrupt.txt "$f"
+  [ "$HTTP_CODE" = "200" ] || { fail S7 "upload failed"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s7-corrupt.txt"}'
+  [ "$HTTP_CODE" = "200" ] || { fail S7 "capture failed"; return; }
+  id=$(json_string id "$HTTP_BODY")
+  entry_dir=$(find "$TMP/trash" -type d -name "$id" -print -quit)
+  [ -n "$entry_dir" ] || { fail S7 "entry directory missing"; return; }
+  printf '{broken' >"$entry_dir/metadata.json"
+  call GET '/api/trash?share=dst' "$TOKEN"
+  entry=$(trash_entry "$HTTP_BODY" "$id")
+  [ "$HTTP_CODE" = "200" ] && printf '%s' "$entry" | grep -q '"incomplete":true' || { fail S7 "corrupt metadata poisoned list"; return; }
+  call POST /api/trash/purge "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\"}"
+  [ "$HTTP_CODE" = "200" ] || { fail S7 "corrupt entry purge failed"; return; }
+
+  # SMB named streams must stay intact when capture cannot preserve them.
+  upload dst "" s7-ads.txt "$f"
+  [ "$HTTP_CODE" = "200" ] || { fail S7 "ADS base upload failed"; return; }
+  container_sh 'printf alternate > /tmp/ads-fixture' || { fail S7 "ADS fixture failed"; return; }
+  docker exec "$CID" smbclient //127.0.0.1/dst -U "$E2E_USER%$E2E_PASS" -c 'put /tmp/ads-fixture s7-ads.txt:extra' >/dev/null 2>&1 || { fail S7 "ADS creation failed"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s7-ads.txt"}'
+  [ "$HTTP_CODE" = "409" ] || { fail S7 "ADS deletion returned HTTP $HTTP_CODE"; return; }
+  docker exec "$CID" smbclient //127.0.0.1/dst -U "$E2E_USER%$E2E_PASS" -c 'get s7-ads.txt:extra /tmp/ads-out' >/dev/null 2>&1 && container_sh 'cmp /tmp/ads-fixture /tmp/ads-out' || { fail S7 "ADS lost"; return; }
+  # A server-side refusal must not consume the original or fill the local trash.
+  upload dst "" s7-readonly.txt "$f"
+  [ "$HTTP_CODE" = "200" ] || { fail S7 "read-only base upload failed"; return; }
+  docker exec "$CID" smbclient //127.0.0.1/dst -U "$E2E_USER%$E2E_PASS" -c 'setmode s7-readonly.txt +r' >/dev/null 2>&1 || { fail S7 "read-only fixture failed"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s7-readonly.txt"}'
+  [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "000" ] || { fail S7 "read-only deletion not rejected"; return; }
+  call GET '/api/trash?share=dst' "$TOKEN"
+  [ "$HTTP_CODE" = "200" ] && ! printf '%s' "$HTTP_BODY" | grep -q 's7-readonly.txt' || { fail S7 "rejected deletion left a trash entry"; return; }
+  download dst s7-readonly.txt "$TMP/s7-readonly-out"
+  [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s7-readonly-out" || { fail S7 "read-only source lost"; return; }
   pass S7
 }
 

@@ -492,6 +492,7 @@ fn jobErrString(err: smb.Error) []const u8 {
         error.AccessDenied => "forbidden",
         error.NotFound => "not found",
         error.Conflict => "conflict",
+        error.UnsupportedStreams => "alternate data streams cannot be safely preserved",
         error.Unavailable, error.OutOfMemory => "bad gateway",
         error.Cancelled => "bad gateway",
     };
@@ -805,6 +806,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.AccessDenied => return respondError(req, alloc, .forbidden, "forbidden"),
         error.NotFound => return respondError(req, alloc, .not_found, "not found"),
         error.Conflict => return respondError(req, alloc, .conflict, "conflict"),
+        error.UnsupportedStreams => return respondError(req, alloc, .conflict, "alternate data streams cannot be safely preserved"),
         error.OutOfMemory, error.Unavailable, error.Cancelled => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }
@@ -1307,13 +1309,16 @@ fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
 
     var progress: smb.Progress = .{};
     const cancel: std.atomic.Value(bool) = .init(false);
-    trash_mu.lockUncancelable(io);
-    defer trash_mu.unlock(io);
-    const id = smb.captureFile(alloc, io, toSmb(&creds), parsed.value.share, parsed.value.path, trash_root_path, id_bytes, .{
-        .original_path = "",
-        .deleted_at = deleted_at,
-        .deleted_by = deleted_by,
-    }, max_upload_bytes, &progress, &cancel) catch |err| return respondSmbError(req, alloc, err);
+    const result = blk: {
+        trash_mu.lockUncancelable(io);
+        defer trash_mu.unlock(io);
+        break :blk smb.captureFile(alloc, io, toSmb(&creds), parsed.value.share, parsed.value.path, trash_root_path, id_bytes, .{
+            .original_path = "",
+            .deleted_at = deleted_at,
+            .deleted_by = deleted_by,
+        }, max_upload_bytes, &progress, &cancel);
+    };
+    const id = result catch |err| return respondSmbError(req, alloc, err);
     const Resp = struct { ok: bool, id: []const u8 };
     return respondJson(req, alloc, .ok, Resp{ .ok = true, .id = id });
 }

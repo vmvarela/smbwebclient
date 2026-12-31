@@ -6,17 +6,10 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-// Length framing prevents collisions between different server/principal/share
-// tuples. Use an authenticated principal identifier, never a display name.
-pub fn scopeKey(server: []const u8, principal: []const u8, share: []const u8) [64]u8 {
-    var hash = Sha256.init(.{});
-    for ([_][]const u8{ server, principal, share }) |part| {
-        var length: [8]u8 = undefined;
-        std.mem.writeInt(u64, &length, part.len, .little);
-        hash.update(&length);
-        hash.update(part);
-    }
-    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+fn scopeKey(part: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    Sha256.hash(part, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 fn dirPermissions() Io.Dir.Permissions {
@@ -30,9 +23,10 @@ fn filePermissions() Io.File.Permissions {
 extern "c" fn smbwebclient_private_dir(dir: Io.Dir.Handle, created: c_int) c_int;
 extern "c" fn smbwebclient_sync_dir(dir: Io.Dir.Handle) c_int;
 
-pub fn openPrivateRoot(io: Io, path: []const u8) !Io.Dir {
+pub fn openPrivateRoot(io: Io, path: []const u8, create: bool) !Io.Dir {
     if (!Io.Dir.path.isAbsolute(path)) return error.InvalidPath;
     const cwd = Io.Dir.cwd();
+    if (!create) return checkedDir(cwd, io, path, false);
     // Only directories newly created by us need their parent namespace synced.
     var existing_parent = Io.Dir.path.dirname(path);
     while (existing_parent) |name| {
@@ -45,6 +39,14 @@ pub fn openPrivateRoot(io: Io, path: []const u8) !Io.Dir {
         break;
     }
     const created = (try cwd.createDirPathStatus(io, path, dirPermissions())) == .created;
+    errdefer if (created) {
+        cwd.deleteDir(io, path) catch {};
+        var parent = Io.Dir.path.dirname(path);
+        while (parent) |name| : (parent = Io.Dir.path.dirname(name)) {
+            if (existing_parent) |existing| if (std.mem.eql(u8, name, existing)) break;
+            cwd.deleteDir(io, name) catch break;
+        }
+    };
     const dir = try checkedDir(cwd, io, path, created);
     errdefer dir.close(io);
     if (created) {
@@ -67,9 +69,17 @@ fn privateChild(root: Io.Dir, io: Io, key: []const u8) !Io.Dir {
         };
         break :blk true;
     };
-    const dir = try checkedDir(root, io, key, created);
+    const dir = checkedDir(root, io, key, created) catch |err| blk: {
+        if (builtin.os.tag != .windows or created or err != error.UnsafePermissions) return err;
+        const empty = try root.openDir(io, key, .{ .iterate = true, .follow_symlinks = false });
+        defer empty.close(io);
+        var it = empty.iterate();
+        if (try it.next(io) != null) return err;
+        // A crash between creating an empty child and protecting its ACL is recoverable.
+        break :blk try checkedDir(root, io, key, true);
+    };
     errdefer dir.close(io);
-    if (created) try syncDir(root, io);
+    try syncDir(root, io);
     return dir;
 }
 
@@ -84,15 +94,17 @@ fn label(allocator: std.mem.Allocator, name: []const u8, suffix: []const u8) ![]
     return std.fmt.allocPrint(allocator, "x-{s}-{s}", .{ slug[0..n], suffix });
 }
 
-pub fn openScope(root: Io.Dir, io: Io, allocator: std.mem.Allocator, server: []const u8, guid: []const u8, share: []const u8, domain: []const u8, user: []const u8) !Io.Dir {
+pub fn openScope(root: Io.Dir, io: Io, allocator: std.mem.Allocator, server: []const u8, share: []const u8, domain: []const u8, user: []const u8, create: bool) !Io.Dir {
     var current = root;
     var owned = false;
     defer if (owned) current.close(io);
-    for ([_][]const u8{ server, share, domain, user }, 0..) |part, i| {
-        const hash = if (i == 0) scopeKey(server, guid, "") else scopeKey(part, "", "");
+    const host = try std.ascii.allocLowerString(allocator, server);
+    defer allocator.free(host);
+    for ([_][]const u8{ host, share, domain, user }) |part| {
+        const hash = scopeKey(part);
         const name = try label(allocator, part, hash[0..32]);
         defer allocator.free(name);
-        const next = try privateChild(current, io, name);
+        const next = if (create) try privateChild(current, io, name) else try checkedDir(current, io, name, false);
         if (owned) current.close(io);
         current = next;
         owned = true;
@@ -156,7 +168,10 @@ pub fn openEntry(scope: Io.Dir, io: Io, allocator: std.mem.Allocator, id: []cons
     if (!validId(id)) return error.InvalidPath;
     const dir = try checkedDir(scope, io, id, false);
     errdefer dir.close(io);
-    const ready_file = try dir.openFile(io, "ready", .{ .follow_symlinks = false, .allow_directory = false });
+    const ready_file = dir.openFile(io, "ready", .{ .follow_symlinks = false, .allow_directory = false }) catch |err| {
+        if (err == error.FileNotFound) return error.EntryNotReady;
+        return err;
+    };
     ready_file.close(io);
     const meta_file = try dir.openFile(io, "metadata.json", .{ .follow_symlinks = false, .allow_directory = false });
     defer meta_file.close(io);
@@ -213,6 +228,7 @@ pub const Stage = struct {
         if (!self.ready) {
             self.dir.deleteFile(io, payloadName(self.name)) catch {};
             self.dir.deleteFile(io, "metadata.json") catch {};
+            self.dir.deleteFile(io, "ready") catch {};
         }
         self.dir.close(io);
         if (!self.ready) self.parent.deleteDir(io, self.name) catch {};
@@ -239,6 +255,7 @@ pub const Stage = struct {
         metadata.sha256 = std.fmt.bytesToHex(expected_digest, .lower);
         const encoded = try std.json.Stringify.valueAlloc(allocator, metadata, .{});
         defer allocator.free(encoded);
+        if (encoded.len > 32 * 1024) return error.InvalidMetadata;
         {
             const file = try self.dir.createFile(io, "metadata.json", .{ .exclusive = true, .permissions = filePermissions() });
             defer file.close(io);
@@ -252,14 +269,12 @@ pub const Stage = struct {
         try marker.sync(io);
         try syncDir(self.dir, io);
         try syncDir(self.parent, io);
+        if (builtin.os.tag == .macos and std.c.fcntl(marker.handle, std.c.F.FULLFSYNC) < 0) return error.SyncFailed;
     }
 };
 
-test "scope keys distinguish principal, server and share without ambiguous framing" {
-    const a = scopeKey("ab", "c", "d");
-    try std.testing.expect(!std.mem.eql(u8, &a, &scopeKey("a", "bc", "d")));
-    try std.testing.expect(!std.mem.eql(u8, &a, &scopeKey("ab", "other", "d")));
-    try std.testing.expect(!std.mem.eql(u8, &a, &scopeKey("ab", "c", "other")));
+test "scope keys preserve case-sensitive account identities" {
+    try std.testing.expect(!std.mem.eql(u8, &scopeKey("Alice"), &scopeKey("alice")));
 }
 
 test "only a verified local capture can become ready" {
@@ -300,22 +315,29 @@ test "only a verified local capture can become ready" {
 }
 
 test "private directory rejects broad Unix permissions and isolates namespaces" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest; // Native Windows ACL verification pending.
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.createDir(io, "shared", .fromMode(0o700));
-    const shared = try tmp.dir.openDir(io, "shared", .{ .iterate = true });
-    defer shared.close(io);
-    try shared.setPermissions(io, .fromMode(0o755));
-    try std.testing.expectError(error.UnsafePermissions, checkedDir(tmp.dir, io, "shared", false));
-    const a = try openScope(tmp.dir, io, std.testing.allocator, "server", "guid", "share", "domain", "alice");
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.createDir(io, "shared", .fromMode(0o700));
+        const shared = try tmp.dir.openDir(io, "shared", .{ .iterate = true });
+        defer shared.close(io);
+        try shared.setPermissions(io, .fromMode(0o755));
+        try std.testing.expectError(error.UnsafePermissions, checkedDir(tmp.dir, io, "shared", false));
+    }
+    const a = try openScope(tmp.dir, io, std.testing.allocator, "server", "share", "domain", "alice", true);
     defer a.close(io);
-    const b = try openScope(tmp.dir, io, std.testing.allocator, "server", "guid", "share", "domain", "bob");
+    const b = try openScope(tmp.dir, io, std.testing.allocator, "server", "share", "domain", "bob", true);
     defer b.close(io);
     const file = try a.createFile(io, "sentinel", .{ .exclusive = true, .permissions = filePermissions() });
     file.close(io);
     try std.testing.expectError(error.FileNotFound, b.statFile(io, "sentinel", .{}));
+    const same_host = try openScope(tmp.dir, io, std.testing.allocator, "SERVER", "share", "domain", "alice", true);
+    defer same_host.close(io);
+    _ = try same_host.statFile(io, "sentinel", .{});
+    const distinct_case = try openScope(tmp.dir, io, std.testing.allocator, "server", "share", "domain", "Alice", true);
+    defer distinct_case.close(io);
+    try std.testing.expectError(error.FileNotFound, distinct_case.statFile(io, "sentinel", .{}));
 }
 
 test "portable entry names preserve recognizable labels without traversal" {

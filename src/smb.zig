@@ -75,9 +75,9 @@ extern "c" fn smb2_unlink(ctx: *Context, path: [*:0]const u8) c_int;
 extern "c" fn smb2_rename(ctx: *Context, oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
 extern "c" fn smb2_get_max_write_size(ctx: *Context) u32;
 extern "c" fn smb2_set_sign(ctx: *Context, required: c_int) void;
-extern "c" fn smb2_get_server_guid(ctx: *Context) ?[*]const u8;
 extern "c" fn smbwebclient_capture_open(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh) c_int;
-extern "c" fn smbwebclient_capture_delete(ctx: *?*Context, fh: *Fh) c_int;
+extern "c" fn smbwebclient_capture_check_streams(ctx: *?*Context, fh: *Fh) c_int;
+extern "c" fn smbwebclient_capture_delete(ctx: *?*Context, fh: *Fh, rejected: *c_int) c_int;
 
 const SMB2_NEGOTIATE_SIGNING_ENABLED: u16 = 0x0001;
 const SMB2_SHARE_INFO_1: c_int = 1;
@@ -117,6 +117,7 @@ pub const Error = error{
     Unavailable,
     OutOfMemory,
     Cancelled,
+    UnsupportedStreams,
 };
 
 pub const Creds = struct {
@@ -421,12 +422,10 @@ fn openSignedShare(allocator: std.mem.Allocator, creds: Creds, share: []const u8
     return .{ .ctx = ctx, .connected = true };
 }
 
-fn localTrashScope(io: std.Io, allocator: std.mem.Allocator, root_path: []const u8, ctx: *Context, creds: Creds, share: []const u8) Error!std.Io.Dir {
-    const guid = (smb2_get_server_guid(ctx) orelse return error.Unavailable)[0..16];
-    if (std.mem.allEqual(u8, guid, 0)) return error.Unavailable;
-    const root = trash_store.openPrivateRoot(io, root_path) catch return error.Unavailable;
+fn localTrashScope(io: std.Io, allocator: std.mem.Allocator, root_path: []const u8, creds: Creds, share: []const u8, create: bool) Error!std.Io.Dir {
+    const root = trash_store.openPrivateRoot(io, root_path, create) catch |err| return if (err == error.FileNotFound) error.NotFound else error.Unavailable;
     defer root.close(io);
-    return trash_store.openScope(root, io, allocator, creds.server, guid, share, creds.domain, creds.user) catch error.Unavailable;
+    return trash_store.openScope(root, io, allocator, creds.server, share, creds.domain, creds.user, create) catch |err| return if (err == error.FileNotFound) error.NotFound else error.Unavailable;
 }
 
 fn isEagain(rc: c_int) bool {
@@ -836,7 +835,7 @@ pub fn captureFile(
 ) Error![]u8 {
     if (!validShareName(share)) return error.InvalidPath;
     const cp = try validatePublicPath(allocator, path);
-    if (cp.len == 0) return error.InvalidPath;
+    if (cp.len == 0 or std.mem.indexOfScalar(u8, cp, ':') != null) return error.InvalidPath;
     try checkCancel(cancel);
     const path_z = try dupZ(allocator, cp);
     const conn = try openSignedShare(allocator, creds, share);
@@ -845,7 +844,7 @@ pub fn captureFile(
         _ = smb2_disconnect_share(c);
         smb2_destroy_context(c);
     };
-    const scope = try localTrashScope(io, allocator, root_path, ctx.?, creds, share);
+    const scope = try localTrashScope(io, allocator, root_path, creds, share, true);
     defer scope.close(io);
     var fh: ?*Fh = null;
     const rc = smbwebclient_capture_open(&ctx, path_z.ptr, &fh);
@@ -853,6 +852,7 @@ pub fn captureFile(
     defer if (ctx) |c| if (fh) |f| {
         _ = smb2_close(c, f);
     };
+    if (smbwebclient_capture_check_streams(&ctx, fh.?) < 0) return error.UnsupportedStreams;
     var before: Stat64 = undefined;
     const stat_rc = smb2_fstat(ctx.?, fh.?, &before);
     if (stat_rc < 0) return mapStatus(stat_rc, ctx.?);
@@ -860,6 +860,10 @@ pub fn captureFile(
     if (before.smb2_size > max_bytes or before.smb2_size > std.math.maxInt(i64)) return error.Unavailable;
     var stage = trash_store.Stage.begin(scope, io, allocator, id, lastSegment(cp)) catch return error.Unavailable;
     defer stage.deinit(io);
+    var deletion_attempted = false;
+    defer if (!deletion_attempted) {
+        stage.ready = false;
+    };
     progress.bytes_total.store(@intCast(before.smb2_size), .monotonic);
     progress.files_total.store(1, .monotonic);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -887,7 +891,13 @@ pub fn captureFile(
         after.smb2_ctime != before.smb2_ctime or after.smb2_ctime_nsec != before.smb2_ctime_nsec)
         return error.Unavailable;
     try checkCancel(cancel);
-    if (smbwebclient_capture_delete(&ctx, fh.?) < 0) return error.Unavailable;
+    if (smbwebclient_capture_check_streams(&ctx, fh.?) < 0) return error.UnsupportedStreams;
+    deletion_attempted = true;
+    var rejected: c_int = 0;
+    if (smbwebclient_capture_delete(&ctx, fh.?, &rejected) < 0) {
+        if (rejected != 0) deletion_attempted = false;
+        return error.Unavailable;
+    }
     const close_rc = smb2_close(ctx.?, fh.?);
     fh = null;
     if (close_rc < 0) return error.Unavailable;
@@ -904,15 +914,27 @@ test "capture refuses the share root before contacting SMB" {
 pub fn trashList(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []const u8, root_path: []const u8) Error![]TrashEntry {
     var conn = try openSignedShare(allocator, creds, share);
     defer conn.deinit();
-    const scope = try localTrashScope(io, allocator, root_path, conn.ctx, creds, share);
+    const scope = localTrashScope(io, allocator, root_path, creds, share, false) catch |err| {
+        if (err == error.NotFound) return allocator.alloc(TrashEntry, 0);
+        return err;
+    };
     defer scope.close(io);
     var entries: std.ArrayList(TrashEntry) = .empty;
     var it = scope.iterate();
     while (it.next(io) catch return error.Unavailable) |dir_entry| {
         if (dir_entry.kind != .directory or !trash_store.validId(dir_entry.name)) continue;
         const entry = trash_store.openEntry(scope, io, allocator, dir_entry.name) catch |err| {
-            if (err == error.FileNotFound) continue;
-            return error.Unavailable;
+            if (err == error.EntryNotReady or err == error.UnsafePermissions) continue;
+            try entries.append(allocator, .{
+                .id = try allocator.dupe(u8, dir_entry.name),
+                .original_path = try allocator.dupe(u8, dir_entry.name),
+                .is_dir = false,
+                .size = null,
+                .deleted_at = "",
+                .deleted_by = "",
+                .incomplete = true,
+            });
+            continue;
         };
         defer entry.close(io);
         try entries.append(allocator, .{
@@ -932,11 +954,9 @@ pub fn purge(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []co
     if (!trash_store.validId(id)) return error.InvalidPath;
     var conn = try openSignedShare(allocator, creds, share);
     defer conn.deinit();
-    const scope = try localTrashScope(io, allocator, root_path, conn.ctx, creds, share);
+    const scope = try localTrashScope(io, allocator, root_path, creds, share, false);
     defer scope.close(io);
-    const entry = trash_store.openEntry(scope, io, allocator, id) catch return error.NotFound;
-    entry.close(io);
-    trash_store.purgeEntry(scope, io, id) catch return error.Unavailable;
+    trash_store.purgeEntry(scope, io, id) catch |err| return if (err == error.FileNotFound) error.NotFound else error.Unavailable;
 }
 
 pub fn restore(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []const u8, root_path: []const u8, id: []const u8) Error!void {
@@ -944,7 +964,7 @@ pub fn restore(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []
     var conn = try openSignedShare(allocator, creds, share);
     var conn_owned = true;
     defer if (conn_owned) conn.deinit();
-    const scope = try localTrashScope(io, allocator, root_path, conn.ctx, creds, share);
+    const scope = try localTrashScope(io, allocator, root_path, creds, share, false);
     defer scope.close(io);
     {
         const entry = trash_store.openEntry(scope, io, allocator, id) catch return error.NotFound;

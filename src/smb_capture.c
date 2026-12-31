@@ -38,6 +38,20 @@ static void opened(struct smb2_context *ctx, int status, void *data, void *opaqu
     complete(ctx, status, data, opaque);
 }
 
+static void streams_checked(struct smb2_context *ctx, int status, void *data, void *opaque) {
+    if (!status && data) {
+        struct smb2_query_info_reply *rep = data;
+        struct smb2_file_stream_info *stream = rep->output_buffer;
+        if (!stream || stream->next_entry_offset ||
+            (stream->stream_name_length && (!stream->stream_name || strcmp(stream->stream_name, "::$DATA"))))
+            status = SMB2_STATUS_NOT_SUPPORTED;
+        if (stream) smb2_free_data(ctx, stream);
+    } else if (!status) {
+        status = SMB2_STATUS_UNSUCCESSFUL;
+    }
+    complete(ctx, status, data, opaque);
+}
+
 /* The caller owns a dedicated connection. On a failed wait destroy it before
    returning: a queued callback must never outlive its stack-owned reply. */
 static uint64_t monotonic_ms(void) {
@@ -97,7 +111,17 @@ int smbwebclient_capture_open(struct smb2_context **ctx, const char *path, struc
     return 0;
 }
 
-int smbwebclient_capture_delete(struct smb2_context **ctx, struct smb2fh *file) {
+int smbwebclient_capture_check_streams(struct smb2_context **ctx, struct smb2fh *file) {
+    struct reply r = {0};
+    struct smb2_query_info_request req = {0};
+    req.info_type = SMB2_0_INFO_FILE;
+    req.file_info_class = SMB2_FILE_STREAM_INFORMATION;
+    req.output_buffer_length = 65536;
+    memcpy(req.file_id, *smb2_get_file_id(file), sizeof(req.file_id));
+    return exchange(ctx, smb2_cmd_query_info_async(*ctx, &req, streams_checked, &r), &r);
+}
+
+int smbwebclient_capture_delete(struct smb2_context **ctx, struct smb2fh *file, int *rejected) {
     struct reply r = {0};
     struct smb2_file_disposition_info disposition = { .delete_pending = 1 };
     struct smb2_set_info_request req = {0};
@@ -105,5 +129,10 @@ int smbwebclient_capture_delete(struct smb2_context **ctx, struct smb2fh *file) 
     req.file_info_class = SMB2_FILE_DISPOSITION_INFORMATION;
     memcpy(req.file_id, *smb2_get_file_id(file), sizeof(req.file_id));
     req.input_data = &disposition;
-    return exchange(ctx, smb2_cmd_set_info_async(*ctx, &req, complete, &r), &r);
+    int rc = exchange(ctx, smb2_cmd_set_info_async(*ctx, &req, complete, &r), &r);
+    *rejected = r.done && ((uint32_t)r.status == SMB2_STATUS_ACCESS_DENIED ||
+        (uint32_t)r.status == SMB2_STATUS_CANNOT_DELETE ||
+        (uint32_t)r.status == SMB2_STATUS_SHARING_VIOLATION ||
+        (uint32_t)r.status == SMB2_STATUS_MEDIA_WRITE_PROTECTED);
+    return rc;
 }
