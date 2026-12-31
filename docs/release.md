@@ -2,7 +2,7 @@
 
 Este documento describe cómo se publican los binarios Zig del repositorio y
 cómo verificarlos. **No autoriza nada**: pulsar el tag y publicar la release
-requiere autorización expresa del responsable del repositorio.
+requiere autorización expresa del responsable del repositorio. La misma autorización se aplica a una PR de publicación.
 
 ## Contenido de una release (31 ficheros)
 
@@ -60,14 +60,21 @@ Workflow: **Zig Release** (`.github/workflows/release.yml`).
    release, sea cual sea el valor del input `dry_run`). El ensayo compila,
    ejecuta el relink LGPL y valida `dist/` sin crear draft, sin paquetes y sin
    distribuir a ningún canal. No continuar si falla.
-2. **Tag**: con autorización expresa, crear primero el tag pre-release
+2. **PR de pre-release**: con autorización expresa, crear una PR que actualice
+   `.github/prerelease-version` (por ejemplo `v4.0.0-rc.2`). Si procede,
+   actualizar también las referencias de versión en el README. Tras revisar y
+   fusionar a `master`, el workflow compila ese commit, crea el tag con
+   `GITHUB_TOKEN` y publica la candidata. Solo acepta versiones `-rc.N`;
+   no distribuye a canales estables ni necesita un token personal. Un tag que
+   apunta a otro commit o una release ya publicada no se sobrescribe.
+   Los tags manuales siguen admitidos: crear primero el tag pre-release
    `v4.0.0-rc.1` desde el commit de `next` que se quiera publicar y
    empujarlo. Los tags `-rc.N` producen una GitHub Release marcada
    **prerelease**; el tag estable `v4.0.0` queda libre para la release final
    (la eliminación del backend PHP es un cambio mayor: por eso 4.0.0)
    una vez validada la rc. El push del tag se hace manualmente y este
    documento **no** lo autoriza.
-3. **Publicación automática**: el push del tag dispara «Zig Release»:
+3. **Publicación automática**: el push del tag o el merge de una PR que actualiza la versión dispara «Zig Release»:
    - job `build`: construye los artefactos, verifica el relink LGPL, crea la
      release en **draft** y sube los 31 ficheros.
    - job `packages` (solo estables): genera y sube los 6 paquetes.
