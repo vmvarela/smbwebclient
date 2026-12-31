@@ -490,7 +490,7 @@ test "capture refuses the share root before contacting SMB" {
 }
 
 pub fn trashList(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []const u8, root_path: []const u8) Error![]TrashEntry {
-    var conn = try lib.openSignedShare(allocator, creds, share);
+    var conn = try lib.openShare(allocator, creds, share);
     defer conn.deinit();
     const scope = localTrashScope(io, allocator, root_path, creds, share, false) catch |err| {
         if (err == error.NotFound) return allocator.alloc(TrashEntry, 0);
@@ -530,7 +530,7 @@ pub fn trashList(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: 
 
 pub fn purge(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []const u8, root_path: []const u8, id: []const u8) Error!void {
     if (!trash_store.validId(id)) return error.InvalidPath;
-    var conn = try lib.openSignedShare(allocator, creds, share);
+    var conn = try lib.openShare(allocator, creds, share);
     defer conn.deinit();
     const scope = try localTrashScope(io, allocator, root_path, creds, share, false);
     defer scope.close(io);
@@ -539,7 +539,7 @@ pub fn purge(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []co
 
 pub fn restore(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []const u8, root_path: []const u8, id: []const u8) Error!void {
     if (!trash_store.validId(id)) return error.InvalidPath;
-    var conn = try lib.openSignedShare(allocator, creds, share);
+    var conn = try lib.openShare(allocator, creds, share);
     var conn_owned = true;
     defer if (conn_owned) conn.deinit();
     const scope = try localTrashScope(io, allocator, root_path, creds, share, false);
@@ -705,7 +705,7 @@ fn capture(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []cons
     const cp = try validatePublicPath(arena, path);
     if (cp.len == 0 or std.mem.indexOfScalar(u8, cp, ':') != null) return error.InvalidPath;
     try checkCancel(cancel);
-    const conn = try lib.openSignedShare(arena, creds, share);
+    const conn = try lib.openShare(arena, creds, share);
     var ctx: ?*lib.Context = conn.ctx;
     defer if (ctx) |c| {
         _ = lib.smb2_disconnect_share(c);
@@ -883,7 +883,7 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try checkCancel(cancel);
-    const conn = try lib.openSignedShare(arena, creds, share);
+    const conn = try lib.openShare(arena, creds, share);
     var ctx: ?*lib.Context = conn.ctx;
     defer if (ctx) |c| {
         _ = lib.smb2_disconnect_share(c);
