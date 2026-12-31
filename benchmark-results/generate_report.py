@@ -66,7 +66,7 @@ memratio=mem["3.0.0"]["sampled_peak_anon_MiB"]/mem["4.0.0-dev"]["sampled_peak_an
 url="https://github.com/vmvarela/smbwebclient"
 branch=url+"/tree/bench/three-generations"
 rawbranch=branch+"/benchmark-results"
-mode=("La descarga de 2.9.1 se midió en modo de caché local fría: una opción documentada mediante subclase, sin tocar el original. La ruta directa predeterminada devolvió 0 bytes y quedó excluida."
+mode=("En 2.9.1, la descarga de 1 MiB solo fue válida usando caché local fría (opción documentada mediante subclase, sin modificar la fuente). La ruta directa devolvió 0 bytes y, aun con caché fría, la de 64 MiB falló: N/D. No son resultados de streaming histórico."
       if legacy_cache else "La descarga directa de 2.9.1 devolvió 0 bytes; no hay muestras válidas de esa operación histórica. No se asigna velocidad a un fallo.")
 # Shared visual style, high-contrast color and labeled points.
 plt.rcParams.update({"font.family":"DejaVu Sans","font.size":9,"axes.labelcolor":"#243a4a","axes.edgecolor":"#b9c9d0","xtick.color":"#435b69","ytick.color":"#243a4a","figure.facecolor":"white"})
@@ -114,7 +114,7 @@ method=[
 ]
 conclusions=[
 f"El salto más sólido es la navegación: en {count} runners la 4 lista 1.000 archivos {rg(pairrange('list1000'))} más rápido frente a la 3, con ratios calculados en cada mismo runner. Frente a la 2.9.1, en el run de referencia la mejora es {fmt(listgain,1)}×. No atribuir íntegramente el factor a Zig: el volumen y formato de la respuesta, la arquitectura y el protocolo de acceso también cambian.",
-f"Las descargas de 64 MiB empiezan antes: primer byte {rg(ttfbrange())} más rápido frente a la 3. En la 3 se crea primero un archivo temporal; en la 4 se transmite directamente. El tiempo total mejora de forma menos uniforme; una red real puede ser el límite.",
+f"Las descargas de 64 MiB empiezan antes: primer byte {rg(ttfbrange())} más rápido frente a la 3. En la 3 se crea primero un archivo temporal; en la 4 se transmite directamente. El tiempo total mejora de forma menos uniforme; una red real puede ser el límite. En 2.9.1, 1 MiB tardó aproximadamente 13 s usando el modo alternativo de caché y 64 MiB no se pudo validar.",
 f"Subida de 1 MiB: la 4 gana de forma consistente frente a la 3 ({rg(pairrange('upload1MiB'))}). En 64 MiB, en cambio, gana {wins} de {count} ejecuciones; no se puede afirmar que todas las subidas sean más rápidas. El código de la 4 usa creación exclusiva y sincronización SMB antes del rename; la 3 delega el put de Icewind sin fsync explícito equivalente. Esta diferencia es una hipótesis de coste de durabilidad, no causalidad demostrada. Conviene perfilar la fase de escritura y la de flush separadamente, sin eliminar la protección.",
 "El borrado no es funcionalmente equivalente: 2.9.1 y 3.0 eliminan el objeto; 4.0 guarda una copia local verificada, sincroniza y elimina por handle. Tras medir el borrado se recuperó cada archivo en la 4 y se comprobó su hash. Debe presentarse como coste de recuperabilidad, no como regresión del mismo algoritmo.",
 f"El pico de memoria anónima muestreada es {rg(peakrange())} menor frente a la 3. La memoria total se reduce menos por la caché del sistema. Esto favorece el despliegue ligero, pero no permite extrapolar a concurrencia, NAS reales ni consumo del navegador.",
@@ -233,7 +233,7 @@ H("07 / Conclusiones y próximos pasos")
 for title,t in zip(["Navegación","Descarga","Subida","Borrado","Memoria","Prioridades"],conclusions):S(title);P(t)
 PB()
 H("08 / Reproducción y evidencias")
-P("Repositorio independiente de benchmark: "+branch)
+P("Rama independiente de benchmark: "+branch)
 P("Arnés: test/benchmark/run.sh, test/benchmark/study.py, workflow .github/workflows/benchmark-study.yml. Ejecutar bash test/benchmark/run.sh desde la rama, con Docker, Zig 0.17.1, Python 3.11+ y RUNNER_TEMP definido, en un Linux desechable. El pipeline es un único job Ubuntu; no fusionar ni desplegar el PHP histórico.")
 S("Ejecuciones y datos crudos")
 T([["Run GitHub Actions","CPU","ZIP conservado"]]+[[rid,cpu_short(e),"run-"+rid+".zip"] for rid,(d,e) in runs.items()],[42*mm,78*mm,50*mm])
