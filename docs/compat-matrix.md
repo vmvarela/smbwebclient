@@ -129,3 +129,13 @@ libsmb2.
   no hay evidencia de problema del cliente. Si se quiere contenedor 4.12
   funcional en Docker Desktop macOS, usar `-g 'vfs objects ='` o un volumen
   Linux con xattrs.
+
+
+## Actualización: firma obligatoria (#34)
+
+La matriz anterior corresponde a la revisión del 30 de diciembre; no se ha repetido
+contra Samba 4.12.2 ni servidores Windows/macOS nativos. La CI de la PR #49
+verifica Samba 4.17.12 con firma opcional: el cliente exige firma, rechaza una
+sesión de invitado sin firma aceptada por `smbclient` y verifica la subida y descarga
+en un recurso que exige cifrado SMB3. El cifrado no se fuerza globalmente desde
+smbwebclient; debe exigirse en el servidor/recurso cuando se necesite confidencialidad.
