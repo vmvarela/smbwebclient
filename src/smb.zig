@@ -701,6 +701,10 @@ pub const UploadFile = struct {
     }
 
     pub fn finish(self: *UploadFile, expected_size: u64) Error!void {
+        return self.finishVerified(expected_size, null);
+    }
+
+    fn finishVerified(self: *UploadFile, expected_size: u64, expected_digest: ?[]const u8) Error!void {
         if (self.done) return error.Unavailable;
         if (self.offset != expected_size) {
             self.cleanup(true);
@@ -732,8 +736,27 @@ pub const UploadFile = struct {
             self.cleanup(true);
             return err;
         }
-        self.conn.deinit();
-        self.done = true;
+        defer self.cleanup(false);
+        if (expected_digest) |digest| try self.verifyPublished(expected_size, st.smb2_ino, digest);
+    }
+
+    fn verifyPublished(self: *UploadFile, size: u64, inode: u64, digest: []const u8) Error!void {
+        const ctx = self.conn.ctx;
+        const fh = smb2_open(ctx, self.dest_z.ptr, O_RDONLY) orelse return mapStatus(0, ctx);
+        defer _ = smb2_close(ctx, fh);
+        var st: Stat64 = undefined;
+        if (smb2_fstat(ctx, fh, &st) < 0 or st.smb2_size != size or st.smb2_ino != inode or st.smb2_reparse_tag != 0) return error.Unavailable;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var buf: [64 * 1024]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < size) {
+            const want: usize = @intCast(@min(size - offset, buf.len));
+            const n = try preadBounded(ctx, fh, buf[0..want], offset);
+            if (n != want) return error.Unavailable;
+            hash.update(buf[0..n]);
+            offset += n;
+        }
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), digest)) return error.Unavailable;
     }
 };
 
@@ -947,7 +970,7 @@ pub fn restore(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []
         }
         if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), &entry.metadata.sha256)) return error.Unavailable;
         if (smb2_fsync(upload.conn.ctx, upload.fh.?) < 0) return error.Unavailable;
-        try upload.finish(offset);
+        try upload.finishVerified(offset, &entry.metadata.sha256);
     }
     trash_store.purgeEntry(scope, io, id) catch return error.Unavailable;
 }

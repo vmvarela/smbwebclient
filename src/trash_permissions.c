@@ -2,10 +2,30 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <stdio.h>
+#include <string.h>
 
 static int trash_error(const char *operation, DWORD error) {
     fprintf(stderr, "local trash: %s failed (Windows error %lu)\n", operation, (unsigned long)error);
     return 0;
+}
+
+static HANDLE open_dir_access(HANDLE original, DWORD access) {
+    WCHAR path[32768];
+    DWORD length = GetFinalPathNameByHandleW(original, path, ARRAYSIZE(path), FILE_NAME_NORMALIZED);
+    if (!length || length >= ARRAYSIZE(path)) return INVALID_HANDLE_VALUE;
+    HANDLE opened = CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (opened == INVALID_HANDLE_VALUE) return opened;
+    FILE_ID_INFO before, after;
+    if (!GetFileInformationByHandleEx(original, FileIdInfo, &before, sizeof(before)) ||
+        !GetFileInformationByHandleEx(opened, FileIdInfo, &after, sizeof(after)) ||
+        before.VolumeSerialNumber != after.VolumeSerialNumber ||
+        memcmp(&before.FileId, &after.FileId, sizeof(before.FileId)) != 0) {
+        CloseHandle(opened);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    return opened;
 }
 
 static int trusted_sid(PSID sid, PSID user) {
@@ -49,9 +69,7 @@ int smbwebclient_private_dir(HANDLE dir, int created) {
         for (int i = 0; i < 3; ++i)
             if (!AddAccessAllowedAceEx(acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
                                        FILE_ALL_ACCESS, allowed[i])) return trash_error("add private ACE", GetLastError());
-        HANDLE write = ReOpenFile(dir, WRITE_DAC | READ_CONTROL,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        HANDLE write = open_dir_access(dir, WRITE_DAC | READ_CONTROL);
         if (write == INVALID_HANDLE_VALUE) return trash_error("reopen directory for ACL", GetLastError());
         rc = SetSecurityInfo(write, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                                    NULL, NULL, acl, NULL);
@@ -78,9 +96,7 @@ int smbwebclient_private_dir(HANDLE dir, int created) {
     return valid ? 1 : trash_error("verify protected ACL", ERROR_ACCESS_DENIED);
 }
 int smbwebclient_sync_dir(HANDLE dir) {
-    HANDLE write = ReOpenFile(dir, GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    HANDLE write = open_dir_access(dir, GENERIC_WRITE);
     if (write == INVALID_HANDLE_VALUE) return trash_error("reopen directory for flush", GetLastError());
     BOOL ok = FlushFileBuffers(write);
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
