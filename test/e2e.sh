@@ -838,7 +838,10 @@ s7_legacy_trash_preserved() {
   local link_delete_code=$HTTP_CODE
   download dst s7-link-target.txt "$TMP/s7-link-out"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s7-link-out" || { fail S7 "symlink target lost (delete HTTP $link_delete_code)"; return; }
-  [ "$link_delete_code" != "200" ] && [ "$link_delete_code" != "000" ] || { fail S7 "symlink deletion was not safely rejected; target survived"; return; }
+  [ "$link_delete_code" != "000" ] || { fail S7 "symlink request disconnected"; return; }
+  if [ "$link_delete_code" = "200" ]; then
+    container_sh 'test ! -L /shares/dst/s7-link.txt' || { fail S7 "reported deleted symlink still exists"; return; }
+  fi
   pass S7
 }
 

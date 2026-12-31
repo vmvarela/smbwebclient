@@ -87,7 +87,11 @@ before reusing identifiers. Keep the same account spelling for case-sensitive se
 unique IDs, with a `metadata.json` storing the original path and digest. Keep
 an eye on available disk space; files over 512 MiB are not captured in this file
 phase. If the private storage or complete verified capture is unavailable, the
-source is not deleted. Files with additional or unverifiable data streams are rejected. Recoverable deletion also requires the SMB server to return the same normalized path for the opened file (SMB 3.1.1); symbolic paths and servers without this query fail safely.
+source is not deleted. Files with additional or unverifiable data streams are
+rejected. Some SMB servers (including older Samba) expose symbolic links as
+ordinary files. Such links cannot be reliably identified by SMB attributes or
+file IDs; the local copy may contain the linked file rather than the link.
+Recursive directory deletion is not enabled.
 Restores never overwrite existing files and use the
 permissions of the destination; original ACLs may not be retained. Old remote
 `.smbwebclient-trash` directories are not migrated or purged automatically.

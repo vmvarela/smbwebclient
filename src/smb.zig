@@ -571,15 +571,6 @@ pub fn captureFile(
         _ = lib.smb2_disconnect_share(c);
         lib.smb2_destroy_context(c);
     };
-    const parent_z = try lib.dupZ(allocator, parentDir(cp));
-    const entry_inode: u64 = inode: {
-        const dir = lib.smb2_opendir(ctx.?, parent_z.ptr) orelse return error.Unavailable;
-        defer lib.smb2_closedir(ctx.?, dir);
-        while (lib.smb2_readdir(ctx.?, dir)) |ent| {
-            if (std.mem.eql(u8, std.mem.span(ent.name), lastSegment(cp))) break :inode ent.st.smb2_ino;
-        }
-        return error.NotFound;
-    };
     const scope = try localTrashScope(io, allocator, root_path, creds, share, true);
     defer scope.close(io);
     var fh: ?*lib.Fh = null;
@@ -588,12 +579,10 @@ pub fn captureFile(
     defer if (ctx) |c| if (fh) |f| {
         _ = lib.smb2_close(c, f);
     };
-    if (lib.smbwebclient_capture_check_name(&ctx, fh.?, path_z.ptr) < 0) return error.InvalidPath;
     try checkCaptureStreams(&ctx, fh.?);
     var before: lib.Stat64 = undefined;
     const stat_rc = lib.smb2_fstat(ctx.?, fh.?, &before);
     if (stat_rc < 0) return lib.mapStatus(stat_rc, ctx.?);
-    if (entry_inode == 0 or entry_inode != before.smb2_ino) return error.InvalidPath;
     if (before.smb2_type == lib.SMB2_TYPE_DIRECTORY or before.smb2_reparse_tag != 0) return error.InvalidPath;
     if (before.smb2_size > max_bytes or before.smb2_size > std.math.maxInt(i64)) return error.Unavailable;
     var stage = trash_store.Stage.begin(scope, io, allocator, id, lastSegment(cp)) catch return error.Unavailable;
