@@ -26,7 +26,7 @@ fn addCaptureAdapter(b: *std.Build, module: *std.Build.Module, dep: *std.Build.D
     module.addIncludePath(dep.path("include"));
     module.addIncludePath(dep.path("include/smb2"));
     module.addIncludePath(dep.path("lib"));
-    module.addCSourceFile(.{ .file = b.path("src/smb_capture.c"), .flags = flags });
+    module.addCSourceFile(.{ .file = b.path("src/libsmb2/capture.c"), .flags = flags });
     addTrashPermissions(b, module);
 }
 
@@ -70,7 +70,7 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .windows) {
         lib_mod.linkSystemLibrary("ws2_32", .{});
         lib_mod.linkSystemLibrary("bcrypt", .{});
-        lib_mod.addCSourceFile(.{ .file = b.path("src/winshim.c"), .flags = &.{ "-std=gnu11" } });
+        lib_mod.addCSourceFile(.{ .file = b.path("src/libsmb2/winshim.c"), .flags = &.{ "-std=gnu11" } });
     }
 
     // Browser-side WASM (src/wasm_api.zig), built for wasm32-freestanding and

@@ -79,7 +79,7 @@
       restoreNamed: 'Restaurar {name}',
       purge: 'Eliminar definitivo',
       purgeNamed: 'Eliminar definitivamente {name}',
-      restoreConfirm: '¿Restaurar «{name}»? El archivo heredará los permisos del directorio de destino; los originales podrían no conservarse.',
+      restoreConfirm: '¿Restaurar «{name}»? El elemento heredará los permisos del directorio de destino; los originales podrían no conservarse.',
       purgeConfirm: '¿Eliminar definitivamente «{name}»? Esta acción no se puede deshacer.',
       forward: 'Adelante',
       up: 'Subir un nivel',
@@ -219,7 +219,7 @@
       restoreNamed: 'Restore {name}',
       purge: 'Delete forever',
       purgeNamed: 'Delete {name} forever',
-      restoreConfirm: 'Restore \"{name}\"? The file will inherit the destination permissions; its original permissions may not be retained.',
+      restoreConfirm: 'Restore \"{name}\"? The item will inherit the destination permissions; its original permissions may not be retained.',
       purgeConfirm: 'Delete "{name}" forever? This cannot be undone.',
       forward: 'Forward',
       up: 'Up one level',
@@ -402,6 +402,7 @@
   let jobs = [];
   let jobsOpen = false;
   let jobsTimer = null;
+  let jobsRefreshPending = false;
   let copySource = null;
 
   function setStatus(text, isError) {
@@ -684,6 +685,7 @@
     selectedTrashId = '';
     jobs = [];
     jobsOpen = false;
+    jobsRefreshPending = false;
     if (jobsTimer) { clearInterval(jobsTimer); jobsTimer = null; }
     jobsPanel.hidden = true;
     jobsBtn.setAttribute('aria-pressed', 'false');
@@ -1245,9 +1247,10 @@
     setBusy(true);
     setStatus(t('loading'));
     try {
-      await postJson(url, body);
+      const result = await postJson(url, body);
       if (gen !== sessionGen) return false;
       setBusy(false);
+      if (result && result.job_id) openJobsPanel();
       return true;
     } catch (err) {
       if (gen !== sessionGen || (err && err.stale)) return false;
@@ -1385,7 +1388,7 @@
       const gen = sessionGen;
       let error = '';
       for (const item of entries) {
-        if (!await runPost('/api/delete', { share, path: joinPath(path, item.name) })) {
+        if (!await runPost('/api/delete', { share, path: joinPath(path, item.name), is_dir: item.is_dir })) {
           if (gen !== sessionGen) return;
           error ||= statusEl.textContent;
         }
@@ -1395,7 +1398,7 @@
       return;
     }
     if (!window.confirm(t('deleteConfirm', { name: entry.name }))) return;
-    if (await runPost('/api/delete', { share, path: joinPath(path, entry.name) })) {
+    if (await runPost('/api/delete', { share, path: joinPath(path, entry.name), is_dir: entry.is_dir })) {
       await loadList();
     }
   }
@@ -1640,7 +1643,7 @@
   async function restoreEntry(entry, share) {
     if (busy || entry.incomplete) return;
     if (!window.confirm(t('restoreConfirm', { name: entry.original_path }))) return;
-    if (await runPost('/api/trash/restore', { share, id: entry.id })) {
+    if (await runPost('/api/trash/restore', { share, id: entry.id, is_dir: entry.is_dir, original_path: entry.original_path })) {
       await loadList();
       await loadTrash();
     }
@@ -1823,7 +1826,7 @@
   }
 
   function syncJobsPolling() {
-    const shouldPoll = !!token && (jobsOpen || hasActiveJobs());
+    const shouldPoll = !!token && (jobsOpen || hasActiveJobs() || jobsRefreshPending);
     if (shouldPoll && !jobsTimer) {
       jobsTimer = setInterval(() => { refreshJobs(); }, 1000);
     } else if (!shouldPoll && jobsTimer) {
@@ -1861,9 +1864,9 @@
       const title = document.createElement('span');
       title.className = 'job-title';
       title.textContent =
-        String(job.from_share || '') + '/' + String(job.from_path || '') +
+        (job.kind === 'restore_dir' ? t('trash') : String(job.from_share || '') + '/' + String(job.from_path || '')) +
         ' → ' +
-        String(job.to_share || '') + '/' + String(job.to_path || '');
+        (job.kind === 'trash_dir' ? t('trash') : String(job.to_share || '') + '/' + String(job.to_path || ''));
       top.appendChild(title);
       const statePill = document.createElement('span');
       statePill.className =
@@ -1938,12 +1941,19 @@
     try {
       const data = await fetchJson('/api/jobs');
       if (gen !== sessionGen) return;
+      const previous = new Map(jobs.map((job) => [job.id, job.state]));
       jobs =
         data && Array.isArray(data.jobs)
           ? data.jobs.filter((j) => j && typeof j.id === 'string' && typeof j.state === 'string')
           : [];
       renderJobs();
       updateJobsBadge();
+      if (jobs.some((job) => ['trash_dir', 'restore_dir'].includes(job.kind) && !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) jobsRefreshPending = true;
+      if (jobsRefreshPending && !busy) {
+        jobsRefreshPending = false;
+        if (viewMode === 'trash') await loadTrash();
+        else if (viewMode === 'files') await loadList();
+      }
     } catch (err) {
       if (gen !== sessionGen || (err && err.stale)) return;
       // Polling stays silent except for session expiry.
