@@ -835,9 +835,10 @@ s7_legacy_trash_preserved() {
   [ "$HTTP_CODE" = "200" ] || { fail S7 "symlink target upload failed"; return; }
   container_sh 'ln -s s7-link-target.txt /shares/dst/s7-link.txt' || { fail S7 "symlink fixture failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s7-link.txt"}'
-  [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "000" ] || { fail S7 "symlink deletion was not safely rejected"; return; }
+  local link_delete_code=$HTTP_CODE
   download dst s7-link-target.txt "$TMP/s7-link-out"
-  [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s7-link-out" || { fail S7 "symlink target lost"; return; }
+  [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s7-link-out" || { fail S7 "symlink target lost (delete HTTP $link_delete_code)"; return; }
+  [ "$link_delete_code" != "200" ] && [ "$link_delete_code" != "000" ] || { fail S7 "symlink deletion was not safely rejected; target survived"; return; }
   pass S7
 }
 
