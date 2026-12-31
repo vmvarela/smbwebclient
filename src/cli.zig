@@ -27,8 +27,8 @@ pub const help_text: []const u8 =
     \\  -V, --version   Show version
     \\
     \\Environment:
-    \\  SMBWEBCLIENT_PORT   HTTP port (default: 8080)
-    \\  SMBWEBCLIENT_TRASH_DIR  Local trash directory
+    \\  SMBWEBCLIENT_PORT                HTTP port (default: 8080)
+    \\  SMBWEBCLIENT_TRASH_DIR           Local trash directory
     \\  SMBWEBCLIENT_LEGACY_SAFE_SHARES  Trusted legacy server/share pairs (see README)
     \\
     \\Examples:

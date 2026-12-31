@@ -878,6 +878,7 @@ pub fn captureDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     const arena = arena_state.allocator();
     const cp = try validatePublicPath(arena, path);
     if (cp.len == 0 or std.mem.indexOfScalar(u8, cp, ':') != null) return error.InvalidPath;
+    try checkCancel(cancel);
     const conn = try lib.openSignedShare(arena, creds, share);
     var ctx: ?*lib.Context = conn.ctx;
     defer if (ctx) |c| {
@@ -1010,6 +1011,13 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    try checkCancel(cancel);
+    const conn = try lib.openSignedShare(arena, creds, share);
+    var ctx: ?*lib.Context = conn.ctx;
+    defer if (ctx) |c| {
+        _ = lib.smb2_disconnect_share(c);
+        lib.smb2_destroy_context(c);
+    };
     const scope = try localTrashScope(io, arena, root_path, creds, share, false);
     defer scope.close(io);
     const entry = trash_store.openEntry(scope, io, arena, id) catch return error.NotFound;
@@ -1033,12 +1041,6 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
         offset += n;
     }
     if (!std.mem.eql(u8, &std.fmt.bytesToHex(archive_hash.finalResult(), .lower), &entry.metadata.sha256)) return error.Unavailable;
-    const conn = try lib.openSignedShare(arena, creds, share);
-    var ctx: ?*lib.Context = conn.ctx;
-    defer if (ctx) |c| {
-        _ = lib.smb2_disconnect_share(c);
-        lib.smb2_destroy_context(c);
-    };
     var ancestors: LockedTree = .{ .arena = arena, .ctx = &ctx, .max_file_bytes = 0, .cancel = cancel };
     defer ancestors.deinit();
     try ancestors.lockAncestors(cp, legacy_trusted);
@@ -1116,7 +1118,10 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     }
     publication_attempted = true;
     const rename_rc = lib.smbwebclient_restore_rename(&ctx, nodes.items[0].fh.?, dest_z.ptr);
-    if (rename_rc < 0) return if (ctx) |c| if (lib.mapStatus(rename_rc, c) == error.Conflict) error.Conflict else error.DirectoryRestoreIncomplete else error.DirectoryRestoreIncomplete;
+    if (rename_rc < 0) {
+        if (ctx) |c| if (lib.mapStatus(rename_rc, c) == error.Conflict) return error.Conflict;
+        return error.DirectoryRestoreIncomplete;
+    }
     verifyPublishedTree(arena, &ctx, cp, nodes.items, buf) catch return error.DirectoryRestoreIncomplete;
     progress.bytes_done.store(entry.metadata.size, .monotonic);
     progress.files_total.store(@intCast(progress.files_done.load(.monotonic)), .monotonic);
