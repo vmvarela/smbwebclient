@@ -70,8 +70,8 @@ directly to the network. For HTTPS, terminate TLS in an external reverse proxy
 (including its real-origin caveat). Samba server compatibility notes are in
 [docs/compat-matrix.md](docs/compat-matrix.md).
 All SMB connections (including login, browsing, transfers and trash) require
-SMB signing. Anonymous/guest sessions and servers that cannot authenticate
-signed traffic are unsupported. SMB signing protects integrity, not confidentiality;
+SMB signing and nonempty user/password credentials. Anonymous/guest sessions and servers
+that cannot authenticate signed traffic are unsupported. SMB signing protects integrity, not confidentiality;
 libsmb2 automatically uses SMB3 encryption when the server or share requires it.
 For confidentiality, configure the SMB server/share to require encryption;
 smbwebclient does not expose a client-side mandatory-encryption switch.
