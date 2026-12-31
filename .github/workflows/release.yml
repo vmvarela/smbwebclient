@@ -121,7 +121,9 @@ jobs:
           zig build objects -Dtarget="$TARGET" -Doptimize=ReleaseSafe -Dversion="$VERSION"
           mkdir -p stage
           cp "zig-out/bin/smbwebclient${EXT}" "stage/smbwebclient-${ARCH}-${OS}${EXT}"
-          cp zig-out/lib/smbwebclient.o "stage/smbwebclient-${ARCH}-${OS}.o"
+          relink_ext=o
+          if [ "$OS" = windows ]; then relink_ext=a; fi
+          cp "zig-out/lib/smbwebclient.$relink_ext" "stage/smbwebclient-${ARCH}-${OS}.$relink_ext"
           cp zig-out/lib/libsmb2.a "stage/libsmb2-${ARCH}-${OS}.a"
 
       - name: Upload target artifacts
@@ -223,8 +225,8 @@ jobs:
           smbwebclient-aarch64-linux.o
           smbwebclient-aarch64-macos
           smbwebclient-aarch64-macos.o
+          smbwebclient-aarch64-windows.a
           smbwebclient-aarch64-windows.exe
-          smbwebclient-aarch64-windows.o
           smbwebclient-riscv64-linux
           smbwebclient-riscv64-linux.o
           smbwebclient-x86_64-freebsd
@@ -233,8 +235,8 @@ jobs:
           smbwebclient-x86_64-linux.o
           smbwebclient-x86_64-macos
           smbwebclient-x86_64-macos.o
+          smbwebclient-x86_64-windows.a
           smbwebclient-x86_64-windows.exe
-          smbwebclient-x86_64-windows.o
           smbwebclient.1.gz
           EOF
           )"
@@ -450,7 +452,9 @@ jobs:
               "x86_64-freebsd:" "aarch64-freebsd:"; do
               name="${spec%%:*}"; ext="${spec##*:}"
               echo "smbwebclient-${name}${ext}"
-              echo "smbwebclient-${name}.o"
+              relink_ext=o
+              if [ "$ext" = .exe ]; then relink_ext=a; fi
+              echo "smbwebclient-${name}.$relink_ext"
               echo "libsmb2-${name}.a"
             done
             echo LICENCE-LGPL-2.1.txt

@@ -24,7 +24,7 @@ Stable releases additionally include `.deb`, `.rpm` and `.apk` packages for
 `amd64`/`x86_64` and `arm64`/`aarch64`.
 
 The full release layout (31 files) also includes the application objects
-`smbwebclient-<arch>-<os>.o`, the static libraries `libsmb2-<arch>-<os>.a`,
+`smbwebclient-<arch>-<os>.o` (`.a` on Windows), the static libraries `libsmb2-<arch>-<os>.a`,
 `LICENSE`, `LICENCE-LGPL-2.1.txt`, the gzipped man page `smbwebclient.1.gz`
 (generated from `man/smbwebclient.1.scd` with `scdoc`) and `sha256sums.txt`
 (checksums of the staged files, not of the distribution packages).
@@ -140,7 +140,7 @@ steps and the relink recipe.
 ## LGPL / libsmb2
 
 The binaries statically link libsmb2 (LGPL-2.1). Releases publish the
-application object `smbwebclient-<arch>-<os>.o` and the static library
+application object `smbwebclient-<arch>-<os>.o` (`.a` on Windows) and the static library
 `libsmb2-<arch>-<os>.a` so libsmb2 can be replaced and the binary relinked
 without rebuilding the application. The recipe and flags are in
 [docs/release.md](docs/release.md); `test/relink-lgpl.sh` is the executable
