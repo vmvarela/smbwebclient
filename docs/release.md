@@ -11,7 +11,8 @@ Nueve objetivos: los 6 originales
 `x86_64-freebsd` y `aarch64-freebsd`.
 
 - 9 binarios: `smbwebclient-<arch>-<os>` (con `.exe` en Windows).
-- 9 objetos de la aplicación: `smbwebclient-<arch>-<os>.o`.
+- 9 artefactos de relink de la aplicación: `smbwebclient-<arch>-<os>.o`
+  (`.a` en Windows, donde COFF no admite unir varios objetos en uno).
 - 9 bibliotecas estáticas LGPL: `libsmb2-<arch>-<os>.a`.
 - `LICENSE`, `LICENCE-LGPL-2.1.txt`, `smbwebclient.1.gz` (man page
 generada desde `man/smbwebclient.1.scd` con `scdoc`) y `sha256sums.txt`.
@@ -183,6 +184,14 @@ Esquema del comando (los flags por objetivo están en el script):
 ```bash
 zig cc -target <triple> smbwebclient-<arch>-<os>.o libsmb2-modificado.a -o smbwebclient
 ```
+
+En Windows, usar el archivo estático de la aplicación y las bibliotecas del sistema:
+
+```bash
+zig cc -target x86_64-windows-gnu smbwebclient-x86_64-windows.a libsmb2-modificado.a -lws2_32 -lbcrypt -ladvapi32 -o smbwebclient.exe
+```
+
+Para ARM64 sustituir `x86_64` por `aarch64`. La CI comprueba ambos relinks.
 
 ## Limitaciones conocidas
 
