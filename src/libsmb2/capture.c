@@ -222,6 +222,7 @@ int smbwebclient_capture_delete(struct smb2_context **ctx, struct smb2fh *file, 
     int rc = exchange(ctx, smb2_cmd_set_info_async(*ctx, &req, complete, &r), &r);
     *rejected = r.done && ((uint32_t)r.status == SMB2_STATUS_ACCESS_DENIED ||
         (uint32_t)r.status == SMB2_STATUS_CANNOT_DELETE ||
+        (uint32_t)r.status == SMB2_STATUS_DIRECTORY_NOT_EMPTY ||
         (uint32_t)r.status == SMB2_STATUS_SHARING_VIOLATION ||
         (uint32_t)r.status == SMB2_STATUS_MEDIA_WRITE_PROTECTED);
     return rc;

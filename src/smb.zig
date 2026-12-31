@@ -7,7 +7,7 @@ const builtin = @import("builtin");
 const trash_store = @import("trash_store.zig");
 const lib = @import("libsmb2/client.zig");
 
-pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer };
+pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete };
 pub const Creds = lib.Creds;
 pub const validShareName = lib.validShareName;
 
@@ -924,18 +924,21 @@ pub fn captureDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     }
     var remaining = tree.nodes.items.len;
     while (remaining > 0) {
-        try checkCancel(cancel);
+        if (cancel.load(.acquire)) return if (attempted) error.DirectoryDeleteIncomplete else error.Cancelled;
         remaining -= 1;
         const node = &tree.nodes.items[remaining];
         attempted = true;
         var rejected: c_int = 0;
         if (lib.smbwebclient_capture_delete(&ctx, node.fh.?, &rejected) < 0) {
-            if (rejected != 0 and remaining + 1 == tree.nodes.items.len) attempted = false;
-            return error.Unavailable;
+            if (rejected != 0 and remaining + 1 == tree.nodes.items.len) {
+                attempted = false;
+                return error.Unavailable;
+            }
+            return error.DirectoryDeleteIncomplete;
         }
         const rc = lib.smb2_close(ctx.?, node.fh.?);
         node.fh = null;
-        if (rc < 0) return error.Unavailable;
+        if (rc < 0) return error.DirectoryDeleteIncomplete;
     }
     return allocator.dupe(u8, stage.name);
 }
@@ -1113,22 +1116,25 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     }
     publication_attempted = true;
     const rename_rc = lib.smbwebclient_restore_rename(&ctx, nodes.items[0].fh.?, dest_z.ptr);
-    if (rename_rc < 0) return if (ctx) |c| lib.mapStatus(rename_rc, c) else error.Unavailable;
-    // Retain every verified handle through publication verification and purge.
-    try verifyRestoredFile(ctx.?, nodes.items[0].fh.?, nodes.items[0], buf);
-    for (nodes.items[1..]) |*node| {
-        const path = try joinRel(arena, cp, node.relative);
-        const z = try lib.dupZ(arena, path);
-        var fh: ?*lib.Fh = null;
-        if (lib.smbwebclient_capture_open(&ctx, z.ptr, &fh, @intFromBool(node.is_dir), 0) < 0 or fh == null) return error.Unavailable;
-        node.fh = fh;
-        try verifyRestoredFile(ctx.?, fh.?, node.*, buf);
-    }
+    if (rename_rc < 0) return if (ctx) |c| if (lib.mapStatus(rename_rc, c) == error.Conflict) error.Conflict else error.DirectoryRestoreIncomplete else error.DirectoryRestoreIncomplete;
+    verifyPublishedTree(arena, &ctx, cp, nodes.items, buf) catch return error.DirectoryRestoreIncomplete;
     progress.bytes_done.store(entry.metadata.size, .monotonic);
     progress.files_total.store(@intCast(progress.files_done.load(.monotonic)), .monotonic);
     entry.close(io);
     entry_open = false;
-    trash_store.purgeEntry(scope, io, id) catch return error.Unavailable;
+    trash_store.purgeEntry(scope, io, id) catch return error.DirectoryRestoreIncomplete;
+}
+
+fn verifyPublishedTree(arena: std.mem.Allocator, ctx: *?*lib.Context, cp: []const u8, nodes: []RestoredNode, buf: []u8) Error!void {
+    try verifyRestoredFile(ctx.*.?, nodes[0].fh.?, nodes[0], buf);
+    for (nodes[1..]) |*node| {
+        const path = try joinRel(arena, cp, node.relative);
+        const z = try lib.dupZ(arena, path);
+        var fh: ?*lib.Fh = null;
+        if (lib.smbwebclient_capture_open(ctx, z.ptr, &fh, @intFromBool(node.is_dir), 0) < 0 or fh == null) return error.Unavailable;
+        node.fh = fh;
+        try verifyRestoredFile(ctx.*.?, fh.?, node.*, buf);
+    }
 }
 
 fn parentDir(cp: []const u8) []const u8 {

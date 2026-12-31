@@ -508,6 +508,8 @@ fn jobErrString(err: smb.Error) []const u8 {
         error.UnsupportedStreams => "alternate data streams cannot be safely preserved",
         error.StreamCheckFailed => "could not verify SMB data streams",
         error.UnsafeDirectoryServer => "server cannot safely identify links; see legacy share configuration",
+        error.DirectoryDeleteIncomplete => "deletion may be partial; the verified archive is retained in trash",
+        error.DirectoryRestoreIncomplete => "restoration may have published the destination; inspect it before retrying",
         error.Unavailable, error.OutOfMemory => "bad gateway",
         error.Cancelled => "bad gateway",
     };
@@ -598,7 +600,7 @@ fn workerMain(io: std.Io) void {
             j.state = .done;
             j.err_msg = null;
         } else |err| {
-            if (err == error.Cancelled or j.cancel.load(.acquire) or j.state == .cancelling) {
+            if (err != error.DirectoryDeleteIncomplete and err != error.DirectoryRestoreIncomplete and (err == error.Cancelled or j.cancel.load(.acquire) or j.state == .cancelling)) {
                 j.state = .cancelled;
                 j.err_msg = null;
             } else {
@@ -861,6 +863,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.UnsupportedStreams => return respondError(req, alloc, .conflict, "alternate data streams cannot be safely preserved"),
         error.StreamCheckFailed => return respondError(req, alloc, .bad_gateway, "could not verify SMB data streams"),
         error.UnsafeDirectoryServer => return respondError(req, alloc, .conflict, "server cannot safely identify links; see legacy share configuration"),
+        error.DirectoryDeleteIncomplete, error.DirectoryRestoreIncomplete => return respondError(req, alloc, .conflict, jobErrString(err)),
         error.OutOfMemory, error.Unavailable, error.Cancelled => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }

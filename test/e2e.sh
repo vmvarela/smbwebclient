@@ -740,15 +740,17 @@ s5_directory_capture() {
   [ "$HTTP_CODE" = "200" ] || { fail S5 "mkdir failed"; return; }
   api_mkdir dst s5-tree/empty
   [ "$HTTP_CODE" = "200" ] || { fail S5 "mkdir empty failed"; return; }
+  container_sh 'mkdir /shares/dst/s5-tree/bulk && chmod 0777 /shares/dst/s5-tree/bulk && for n in $(seq 1 1000); do touch "/shares/dst/s5-tree/bulk/$n"; done && chmod 0666 /shares/dst/s5-tree/bulk/*' || { fail S5 "bulk directory fixture failed"; return; }
   upload dst s5-tree keep.txt "$f"
   [ "$HTTP_CODE" = "200" ] || { fail S5 "upload failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-tree","is_dir":true}'
   job=$(json_string job_id "$HTTP_BODY")
-  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "done" ] || { fail S5 "directory capture failed: ${JOB_BODY:-$HTTP_BODY}"; return; }
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" 120 && [ "$JOB_STATE" = "done" ] || { fail S5 "directory capture failed: ${JOB_BODY:-$HTTP_BODY}"; return; }
   container_sh 'test ! -e /shares/dst/s5-tree' || { fail S5 "directory remains"; return; }
   archive=$(find "$TMP/trash" -type f -name 'x-s5-tree.tar' -print -quit)
   [ -n "$archive" ] && tar -xOf "$archive" keep.txt >"$TMP/s5-out" && cmp -s "$f" "$TMP/s5-out" || { fail S5 "archive content lost"; return; }
-  tar -tvf "$archive" | grep -Eq '^d.* empty/?$' || { fail S5 "empty directory lost"; return; }
+  tar -tvf "$archive" >"$TMP/s5-tar-list" && grep -Eq '^d.* empty/?$' "$TMP/s5-tar-list" || { fail S5 "empty directory lost"; return; }
+  [ "$(tar -tf "$archive" | grep -Ec '^bulk/[0-9]+$')" = 1000 ] || { fail S5 "bulk archive entries lost"; return; }
   call GET '/api/trash?share=dst' "$TOKEN"
   [ "$HTTP_CODE" = "200" ] && printf '%s' "$HTTP_BODY" | grep -q '"original_path":"s5-tree","is_dir":true' || { fail S5 "directory not listed in trash"; return; }
   local id
@@ -762,16 +764,16 @@ s5_directory_capture() {
   container_sh 'rmdir /shares/dst/s5-tree' || { fail S5 "remove conflict fixture failed"; return; }
   call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true}"
   job=$(json_string job_id "$HTTP_BODY")
-  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "done" ] || { fail S5 "restore failed: ${JOB_BODY:-$HTTP_BODY}"; return; }
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" 120 && [ "$JOB_STATE" = "done" ] || { fail S5 "restore failed: ${JOB_BODY:-$HTTP_BODY}"; return; }
   download dst s5-tree%2Fkeep.txt "$TMP/s5-restore"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s5-restore" || { fail S5 "restored file differs"; return; }
-  container_sh 'test -d /shares/dst/s5-tree/empty' && [ ! -e "$archive" ] || { fail S5 "restore lost empty folder or retained archive"; return; }
+  container_sh 'test -d /shares/dst/s5-tree/empty && test "$(find /shares/dst/s5-tree/bulk -type f | wc -l)" = 1000' && [ ! -e "$archive" ] || { fail S5 "restore lost empty folder or retained archive"; return; }
   # A server-side symlink may be hidden by follow symlinks=no; the target must survive.
   container_sh 'mkdir /shares/dst/s5-links /shares/dst/s5-important && chmod 0777 /shares/dst/s5-links /shares/dst/s5-important && printf keep > /shares/dst/s5-important/keep && ln -s ../s5-important /shares/dst/s5-links/link' || { fail S5 "directory symlink fixture failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-links","is_dir":true}'
   job=$(json_string job_id "$HTTP_BODY")
   [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" || { fail S5 "directory symlink job did not finish"; return; }
-  container_sh 'test "$(cat /shares/dst/s5-important/keep)" = keep' || { fail S5 "directory symlink target lost"; return; }
+  container_sh 'test "$(cat /shares/dst/s5-important/keep)" = keep && test -L /shares/dst/s5-links/link' && [ "$JOB_STATE" = "error" ] || { fail S5 "directory symlink target or link lost"; return; }
   container_sh 'truncate -s 513M /shares/dst/s5-oversize.bin' || { fail S5 "oversize fixture failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-oversize.bin"}'
   [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "000" ] || { fail S5 "oversize deletion must fail"; return; }

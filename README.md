@@ -101,7 +101,10 @@ disabled, the administrator can explicitly list trusted shares in
 `SMBWEBCLIENT_LEGACY_SAFE_SHARES` (comma-separated `server[:port]/share`, exact
 share names, no wildcards). Configure `follow symlinks = no` on each listed
 share or inherit it from global Samba settings, verify its effective value,
-and reconnect after changes. Never list a share that follows links.
+and reconnect after changes. Never list a share that follows links. If a server
+hides inaccessible children, deletion may be partial: only verified archived
+items are removed, the untouched children remain, and the archive is retained.
+Resolve the remaining destination before retrying restoration.
 Restores never overwrite existing files and use the
 permissions of the destination; original ACLs may not be retained. Old remote
 `.smbwebclient-trash` directories are not migrated or purged automatically.

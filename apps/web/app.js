@@ -402,6 +402,7 @@
   let jobs = [];
   let jobsOpen = false;
   let jobsTimer = null;
+  let jobsRefreshPending = false;
   let copySource = null;
 
   function setStatus(text, isError) {
@@ -684,6 +685,7 @@
     selectedTrashId = '';
     jobs = [];
     jobsOpen = false;
+    jobsRefreshPending = false;
     if (jobsTimer) { clearInterval(jobsTimer); jobsTimer = null; }
     jobsPanel.hidden = true;
     jobsBtn.setAttribute('aria-pressed', 'false');
@@ -1824,7 +1826,7 @@
   }
 
   function syncJobsPolling() {
-    const shouldPoll = !!token && (jobsOpen || hasActiveJobs());
+    const shouldPoll = !!token && (jobsOpen || hasActiveJobs() || jobsRefreshPending);
     if (shouldPoll && !jobsTimer) {
       jobsTimer = setInterval(() => { refreshJobs(); }, 1000);
     } else if (!shouldPoll && jobsTimer) {
@@ -1946,7 +1948,9 @@
           : [];
       renderJobs();
       updateJobsBadge();
-      if (jobs.some((job) => ['trash_dir', 'restore_dir'].includes(job.kind) && !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) {
+      if (jobs.some((job) => ['trash_dir', 'restore_dir'].includes(job.kind) && !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) jobsRefreshPending = true;
+      if (jobsRefreshPending && !busy) {
+        jobsRefreshPending = false;
         if (viewMode === 'trash') await loadTrash();
         else if (viewMode === 'files') await loadList();
       }
