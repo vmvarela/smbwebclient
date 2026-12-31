@@ -69,6 +69,13 @@ directly to the network. For HTTPS, terminate TLS in an external reverse proxy
 (Caddy) in front of it — see [docs/https-proxy.md](docs/https-proxy.md)
 (including its real-origin caveat). Samba server compatibility notes are in
 [docs/compat-matrix.md](docs/compat-matrix.md).
+All SMB connections (including login, browsing, transfers and trash) require
+SMB signing. Anonymous/guest sessions and servers that cannot authenticate
+signed traffic are unsupported. SMB signing protects integrity, not confidentiality;
+libsmb2 automatically uses SMB3 encryption when the server or share requires it.
+For confidentiality, configure the SMB server/share to require encryption;
+smbwebclient does not expose a client-side mandatory-encryption switch.
+
 Directory copies are limited to 10,000 entries (including directories) because
 creation handles remain open until publication. Larger trees must be split into
 smaller operations; servers may impose lower handle limits.
