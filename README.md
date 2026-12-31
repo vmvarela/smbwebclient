@@ -69,6 +69,9 @@ directly to the network. For HTTPS, terminate TLS in an external reverse proxy
 (Caddy) in front of it — see [docs/https-proxy.md](docs/https-proxy.md)
 (including its real-origin caveat). Samba server compatibility notes are in
 [docs/compat-matrix.md](docs/compat-matrix.md).
+Directory copies are limited to 10,000 entries (including directories) because
+creation handles remain open until publication. Larger trees must be split into
+smaller operations; servers may impose lower handle limits.
 
 ### Recoverable trash (file phase)
 
@@ -94,8 +97,10 @@ file IDs; the local copy may contain the linked file rather than the link.
 Directory deletion uses a verified local TAR archive; deletion and restoration
 run as background jobs. Restoring a directory stages a new tree, never
 overwrites the original destination, and retains the archive until publication
-is verified. If a failed restore leaves a hidden `.smbwebclient-copy-*`
-staging directory, an administrator can inspect and remove it manually.
+is verified. Interrupted uploads, copies or restores clean up only objects whose original
+creation handles are still open. If cleanup cannot be proved safe, a hidden
+`.smbwebclient-copy-*` or `.smbwebclient-tmp-*` entry may remain for an
+administrator to inspect and remove manually while no operation is active.
 Servers must report reparse-point support. For older Samba with link traversal
 disabled, the administrator can explicitly list trusted shares in
 `SMBWEBCLIENT_LEGACY_SAFE_SHARES` (comma-separated `server[:port]/share`, exact
