@@ -87,7 +87,10 @@ The trash is scoped to the signed SMB connection's server address, share, accoun
 domain, independently of password changes and server restarts. A reassigned server address
 or account can inherit its former trash: administrators must clear or segregate that data
 before reusing identifiers. Keep the same account spelling for case-sensitive servers. The layout uses bounded readable names and
-unique IDs, with a `metadata.json` storing the original path and digest. Keep
+unique IDs, with a `metadata.json` storing the original path and digest. SMB users
+cannot modify this local metadata through the application; restore requests cannot
+supply an alternate destination. The digest checks content integrity, not authenticity
+against modifications by the trusted process account or host administrators. Keep
 an eye on available disk space. Each file is limited to 512 MiB; a directory
 operation is limited to 10,000 entries (including directories) and 64 levels.
 If private storage or verified capture fails, the source is not deleted. Files with additional or unverifiable data streams are
