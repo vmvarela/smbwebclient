@@ -204,6 +204,22 @@ pub fn purgeEntry(scope: Io.Dir, io: Io, id: []const u8) !void {
 
 /// An entry is recoverable once its ready marker is durable. A later ambiguous
 /// remote delete must retain it; callers must not infer deletion from ready.
+pub fn verifyPayload(file: Io.File, io: Io, size: u64, digest: [32]u8, cancel: ?*const std.atomic.Value(bool)) !void {
+    if ((try file.stat(io)).size != size) return error.IncompleteCopy;
+    var hash = Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < size) {
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+        const want: usize = @intCast(@min(size - offset, buf.len));
+        const n = try file.readPositionalAll(io, buf[0..want], offset);
+        if (n != want) return error.IncompleteCopy;
+        hash.update(buf[0..n]);
+        offset += n;
+    }
+    if (!std.mem.eql(u8, &hash.finalResult(), &digest)) return error.IncompleteCopy;
+}
+
 pub const Stage = struct {
     parent: Io.Dir,
     dir: Io.Dir,
@@ -239,18 +255,7 @@ pub const Stage = struct {
     pub fn commit(self: *Stage, io: Io, allocator: std.mem.Allocator, expected_size: u64, expected_digest: [32]u8, meta: Metadata) !void {
         if (self.ready) return error.AlreadyCommitted;
         try self.payload.sync(io);
-        if ((try self.payload.stat(io)).size != expected_size) return error.IncompleteCopy;
-        var hash = Sha256.init(.{});
-        var buf: [64 * 1024]u8 = undefined;
-        var offset: u64 = 0;
-        while (offset < expected_size) {
-            const want: usize = @intCast(@min(expected_size - offset, buf.len));
-            const n = try self.payload.readPositionalAll(io, buf[0..want], offset);
-            if (n != want) return error.IncompleteCopy;
-            hash.update(buf[0..n]);
-            offset += n;
-        }
-        if (!std.mem.eql(u8, &hash.finalResult(), &expected_digest)) return error.IncompleteCopy;
+        try verifyPayload(self.payload, io, expected_size, expected_digest, null);
         var metadata = meta;
         metadata.size = expected_size;
         metadata.sha256 = std.fmt.bytesToHex(expected_digest, .lower);

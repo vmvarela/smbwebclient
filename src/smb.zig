@@ -464,19 +464,10 @@ pub const UploadFile = struct {
         const ctx = self.conn.ctx;
         const fh = lib.smb2_open(ctx, self.dest_z.ptr, lib.O_RDONLY) orelse return lib.mapStatus(0, ctx);
         defer _ = lib.smb2_close(ctx, fh);
-        var st: lib.Stat64 = undefined;
-        if (lib.smb2_fstat(ctx, fh, &st) < 0 or st.smb2_size != size or st.smb2_ino != inode or st.smb2_reparse_tag != 0) return error.Unavailable;
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var expected: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&expected, digest) catch return error.Unavailable;
         var buf: [64 * 1024]u8 = undefined;
-        var offset: u64 = 0;
-        while (offset < size) {
-            const want: usize = @intCast(@min(size - offset, buf.len));
-            const n = try lib.preadBounded(ctx, fh, buf[0..want], offset);
-            if (n != want) return error.Unavailable;
-            hash.update(buf[0..n]);
-            offset += n;
-        }
-        if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), digest)) return error.Unavailable;
+        try verifyRemote(ctx, fh, size, inode, false, expected, &buf);
     }
 };
 
@@ -536,6 +527,13 @@ fn checkCancel(cancel: *const std.atomic.Value(bool)) Error!void {
     if (cancel.load(.acquire)) return error.Cancelled;
 }
 
+fn sameSnapshot(before: lib.Stat64, after: lib.Stat64) bool {
+    return after.smb2_type == before.smb2_type and after.smb2_reparse_tag == 0 and
+        after.smb2_ino == before.smb2_ino and after.smb2_size == before.smb2_size and
+        after.smb2_mtime == before.smb2_mtime and after.smb2_mtime_nsec == before.smb2_mtime_nsec and
+        after.smb2_ctime == before.smb2_ctime and after.smb2_ctime_nsec == before.smb2_ctime_nsec;
+}
+
 fn checkCaptureStreams(ctx: *?*lib.Context, fh: *lib.Fh, directory: bool) Error!void {
     const rc = lib.smbwebclient_capture_check_streams(ctx, fh, @intFromBool(directory));
     if (rc < 0) return error.StreamCheckFailed;
@@ -591,30 +589,22 @@ pub fn captureFile(
     };
     progress.bytes_total.store(@intCast(before.smb2_size), .monotonic);
     progress.files_total.store(1, .monotonic);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
     const buf = try allocator.alloc(u8, lib.MAX_WRITE_CHUNK);
     defer allocator.free(buf);
-    var offset: u64 = 0;
-    while (offset < before.smb2_size) {
+    var file_writer = stage.payload.writerStreaming(io, &.{});
+    var sink = file_writer.interface.hashed(std.crypto.hash.sha2.Sha256.init(.{}), &.{});
+    var reader: RemoteReader = .{ .ctx = ctx.?, .fh = fh.?, .size = before.smb2_size, .buf = buf, .progress = progress, .cancel = cancel };
+    reader.reader.streamExact64(&sink.writer, before.smb2_size) catch {
         try checkCancel(cancel);
-        const want: usize = @intCast(@min(before.smb2_size - offset, buf.len));
-        const n = try lib.preadBounded(ctx.?, fh.?, buf[0..want], offset);
-        if (n == 0) return error.Unavailable;
-        stage.payload.writeStreamingAll(io, buf[0..n]) catch return error.Unavailable;
-        hash.update(buf[0..n]);
-        offset += n;
-        _ = progress.bytes_done.fetchAdd(n, .monotonic);
-    }
+        return error.Unavailable;
+    };
     var meta = metadata;
     meta.original_path = try toSlashPath(allocator, cp);
-    stage.commit(io, allocator, offset, hash.finalResult(), meta) catch return error.Unavailable;
+    stage.commit(io, allocator, before.smb2_size, sink.hasher.finalResult(), meta) catch return error.Unavailable;
     var after: lib.Stat64 = undefined;
     const after_rc = lib.smb2_fstat(ctx.?, fh.?, &after);
     if (after_rc < 0) return lib.mapStatus(after_rc, ctx.?);
-    if (after.smb2_ino != before.smb2_ino or after.smb2_size != before.smb2_size or
-        after.smb2_mtime != before.smb2_mtime or after.smb2_mtime_nsec != before.smb2_mtime_nsec or
-        after.smb2_ctime != before.smb2_ctime or after.smb2_ctime_nsec != before.smb2_ctime_nsec)
-        return error.Unavailable;
+    if (!sameSnapshot(before, after)) return error.Unavailable;
     try checkCancel(cancel);
     try checkCaptureStreams(&ctx, fh.?, false);
     deletion_attempted = true;
@@ -704,19 +694,13 @@ pub fn restore(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []
         conn_owned = false;
         defer upload.abort();
         var buf: [64 * 1024]u8 = undefined;
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        var offset: u64 = 0;
-        while (offset < entry.metadata.size) {
-            const want: usize = @intCast(@min(entry.metadata.size - offset, buf.len));
-            const n = entry.payload.readPositionalAll(io, buf[0..want], offset) catch return error.Unavailable;
-            if (n != want) return error.Unavailable;
-            hash.update(buf[0..n]);
-            try upload.write(buf[0..n]);
-            offset += n;
-        }
-        if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), &entry.metadata.sha256)) return error.Unavailable;
-        if (lib.smb2_fsync(upload.conn.ctx, upload.fh.?) < 0) return error.Unavailable;
-        try upload.finishVerified(offset, &entry.metadata.sha256);
+        var read_buf: [64 * 1024]u8 = undefined;
+        var reader = entry.payload.reader(io, &read_buf);
+        if ((entry.payload.stat(io) catch return error.Unavailable).size != entry.metadata.size) return error.Unavailable;
+        const digest = try uploadContents(upload.conn.ctx, upload.fh.?, &reader.interface, entry.metadata.size, &buf, null, null);
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), &entry.metadata.sha256)) return error.Unavailable;
+        upload.offset = entry.metadata.size;
+        try upload.finishVerified(upload.offset, &entry.metadata.sha256);
     }
     trash_store.purgeEntry(scope, io, id) catch return error.Unavailable;
 }
@@ -738,10 +722,7 @@ fn verifyLocked(ctx: *?*lib.Context, node: LockedNode) Error!void {
     try checkCaptureStreams(ctx, fh, node.is_dir);
     var now: lib.Stat64 = undefined;
     if (lib.smb2_fstat(ctx.*.?, fh, &now) < 0) return error.Unavailable;
-    const old = node.stat;
-    if (now.smb2_type != old.smb2_type or now.smb2_reparse_tag != 0 or now.smb2_ino != old.smb2_ino or
-        now.smb2_size != old.smb2_size or now.smb2_mtime != old.smb2_mtime or now.smb2_mtime_nsec != old.smb2_mtime_nsec or
-        now.smb2_ctime != old.smb2_ctime or now.smb2_ctime_nsec != old.smb2_ctime_nsec) return error.Unavailable;
+    if (!sameSnapshot(node.stat, now)) return error.Unavailable;
 }
 
 const LockedTree = struct {
@@ -822,52 +803,26 @@ const LockedTree = struct {
     }
 };
 
-const ArchiveSink = struct {
-    io: std.Io,
-    file: std.Io.File,
-    hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
-    size: u64 = 0,
-    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
-
-    fn write(self: *ArchiveSink, data: []const u8) std.Io.Writer.Error!void {
-        self.file.writeStreamingAll(self.io, data) catch return error.WriteFailed;
-        self.hash.update(data);
-        self.size = std.math.add(u64, self.size, data.len) catch return error.WriteFailed;
-    }
-
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *ArchiveSink = @alignCast(@fieldParentPtr("writer", w));
-        var n: usize = 0;
-        for (data[0 .. data.len - 1]) |chunk| {
-            try self.write(chunk);
-            n += chunk.len;
-        }
-        const last = data[data.len - 1];
-        for (0..splat) |_| try self.write(last);
-        return n + last.len * splat;
-    }
-};
-
-const RemoteArchiveReader = struct {
+const RemoteReader = struct {
     ctx: *lib.Context,
     fh: *lib.Fh,
     size: u64,
     offset: u64 = 0,
     buf: []u8,
-    progress: *Progress,
-    cancel: *const std.atomic.Value(bool),
+    progress: ?*Progress = null,
+    cancel: ?*const std.atomic.Value(bool) = null,
     reader: std.Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
 
     fn stream(r: *std.Io.Reader, writer: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-        const self: *RemoteArchiveReader = @alignCast(@fieldParentPtr("reader", r));
-        if (self.cancel.load(.acquire)) return error.ReadFailed;
+        const self: *RemoteReader = @alignCast(@fieldParentPtr("reader", r));
+        if (self.cancel) |cancel| if (cancel.load(.acquire)) return error.ReadFailed;
         if (self.offset >= self.size) return error.EndOfStream;
         const want = limit.minInt(@intCast(@min(self.size - self.offset, self.buf.len)));
         const n = lib.preadBounded(self.ctx, self.fh, self.buf[0..want], self.offset) catch return error.ReadFailed;
         if (n == 0) return error.EndOfStream;
         try writer.writeAll(self.buf[0..n]);
         self.offset += n;
-        _ = self.progress.bytes_done.fetchAdd(n, .monotonic);
+        if (self.progress) |progress| _ = progress.bytes_done.fetchAdd(n, .monotonic);
         return n;
     }
 };
@@ -900,7 +855,8 @@ pub fn captureDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     defer if (!attempted) {
         stage.ready = false;
     };
-    var sink: ArchiveSink = .{ .io = io, .file = stage.payload };
+    var file_writer = stage.payload.writerStreaming(io, &.{});
+    var sink = file_writer.interface.hashed(std.crypto.hash.sha2.Sha256.init(.{}), &.{});
     var tar: std.tar.Writer = .{ .underlying_writer = &sink.writer };
     const buf = try arena.alloc(u8, lib.MAX_WRITE_CHUNK);
     for (tree.nodes.items[1..]) |node| {
@@ -909,7 +865,7 @@ pub fn captureDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
         if (node.is_dir) {
             tar.writeDir(relative, .{ .mode = 0o700, .mtime = node.stat.smb2_mtime }) catch return error.Unavailable;
         } else {
-            var reader: RemoteArchiveReader = .{ .ctx = ctx.?, .fh = node.fh.?, .size = node.stat.smb2_size, .buf = buf, .progress = progress, .cancel = cancel };
+            var reader: RemoteReader = .{ .ctx = ctx.?, .fh = node.fh.?, .size = node.stat.smb2_size, .buf = buf, .progress = progress, .cancel = cancel };
             tar.writeFileStream(relative, node.stat.smb2_size, &reader.reader, .{ .mode = 0o600, .mtime = node.stat.smb2_mtime }) catch return error.Unavailable;
             _ = progress.files_done.fetchAdd(1, .monotonic);
         }
@@ -918,7 +874,7 @@ pub fn captureDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     var meta = metadata;
     meta.original_path = try toSlashPath(arena, cp);
     meta.is_dir = true;
-    stage.commit(io, arena, sink.size, sink.hash.finalResult(), meta) catch return error.Unavailable;
+    stage.commit(io, arena, file_writer.logicalPos(), sink.hasher.finalResult(), meta) catch return error.Unavailable;
     for (tree.nodes.items) |node| {
         try checkCancel(cancel);
         try verifyLocked(&ctx, node);
@@ -989,21 +945,35 @@ fn createRestoredNode(ctx: *?*lib.Context, arena: std.mem.Allocator, nodes: *std
     return node;
 }
 
-fn verifyRestoredFile(ctx: *lib.Context, fh: *lib.Fh, node: RestoredNode, buf: []u8) Error!void {
+fn verifyRemote(ctx: *lib.Context, fh: *lib.Fh, size: u64, inode: u64, is_dir: bool, digest: [32]u8, buf: []u8) Error!void {
     var st: lib.Stat64 = undefined;
-    if (lib.smb2_fstat(ctx, fh, &st) < 0 or st.smb2_reparse_tag != 0 or st.smb2_ino != node.inode or st.smb2_type != @as(u32, @intFromBool(node.is_dir))) return error.Unavailable;
-    if (node.is_dir) return;
-    if (st.smb2_size != node.size) return error.Unavailable;
+    if (lib.smb2_fstat(ctx, fh, &st) < 0 or st.smb2_reparse_tag != 0 or st.smb2_ino != inode or st.smb2_type != @as(u32, @intFromBool(is_dir))) return error.Unavailable;
+    if (is_dir) return;
+    if (st.smb2_size != size) return error.Unavailable;
+    var reader: RemoteReader = .{ .ctx = ctx, .fh = fh, .size = size, .buf = buf };
+    var sink = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).init(&.{});
+    reader.reader.streamExact64(&sink.writer, size) catch return error.Unavailable;
+    if (!std.mem.eql(u8, &sink.hasher.finalResult(), &digest)) return error.Unavailable;
+}
+
+fn verifyRestoredFile(ctx: *lib.Context, fh: *lib.Fh, node: RestoredNode, buf: []u8) Error!void {
+    return verifyRemote(ctx, fh, node.size, node.inode, node.is_dir, node.digest, buf);
+}
+
+fn uploadContents(ctx: *lib.Context, fh: *lib.Fh, reader: *std.Io.Reader, size: u64, buf: []u8, progress: ?*Progress, cancel: ?*const std.atomic.Value(bool)) Error![32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    var offset: u64 = 0;
-    while (offset < node.size) {
-        const want: usize = @intCast(@min(node.size - offset, buf.len));
-        const n = try lib.preadBounded(ctx, fh, buf[0..want], offset);
-        if (n != want) return error.Unavailable;
-        hash.update(buf[0..n]);
-        offset += n;
+    var written: u64 = 0;
+    const chunk = lib.writeChunkSize(ctx);
+    while (written < size) {
+        if (cancel) |flag| try checkCancel(flag);
+        const want: usize = @intCast(@min(size - written, buf.len));
+        reader.readSliceAll(buf[0..want]) catch return error.Unavailable;
+        hash.update(buf[0..want]);
+        written = try lib.pwriteAll(ctx, fh, buf[0..want], written, chunk);
+        if (progress) |p| _ = p.bytes_done.fetchAdd(want, .monotonic);
     }
-    if (!std.mem.eql(u8, &hash.finalResult(), &node.digest)) return error.Unavailable;
+    if (lib.smb2_fsync(ctx, fh) < 0) return error.Unavailable;
+    return hash.finalResult();
 }
 
 pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []const u8, root_path: []const u8, id: []const u8, progress: *Progress, cancel: *const std.atomic.Value(bool), legacy_trusted: bool) Error!void {
@@ -1028,19 +998,10 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     if (cp.len == 0) return error.InvalidPath;
     const buf = try arena.alloc(u8, lib.MAX_WRITE_CHUNK);
     // Validate the entire local archive before creating anything remotely.
-    const local_stat = entry.payload.stat(io) catch return error.Unavailable;
-    if (local_stat.size != entry.metadata.size or entry.metadata.size > std.math.maxInt(i64)) return error.Unavailable;
-    var archive_hash = std.crypto.hash.sha2.Sha256.init(.{});
-    var offset: u64 = 0;
-    while (offset < entry.metadata.size) {
-        try checkCancel(cancel);
-        const want: usize = @intCast(@min(entry.metadata.size - offset, buf.len));
-        const n = entry.payload.readPositionalAll(io, buf[0..want], offset) catch return error.Unavailable;
-        if (n != want) return error.Unavailable;
-        archive_hash.update(buf[0..n]);
-        offset += n;
-    }
-    if (!std.mem.eql(u8, &std.fmt.bytesToHex(archive_hash.finalResult(), .lower), &entry.metadata.sha256)) return error.Unavailable;
+    if (entry.metadata.size > std.math.maxInt(i64)) return error.Unavailable;
+    var expected: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&expected, &entry.metadata.sha256) catch return error.Unavailable;
+    trash_store.verifyPayload(entry.payload, io, entry.metadata.size, expected, cancel) catch |err| return if (err == error.Cancelled) error.Cancelled else error.Unavailable;
     var ancestors: LockedTree = .{ .arena = arena, .ctx = &ctx, .max_file_bytes = 0, .cancel = cancel };
     defer ancestors.deinit();
     try ancestors.lockAncestors(cp, legacy_trusted);
@@ -1052,8 +1013,7 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     if (err != error.NotFound) return err;
     var nonce: [16]u8 = undefined;
     io.randomSecure(&nonce) catch return error.Unavailable;
-    var counter: u64 = 0;
-    const stage = try makeTempPath(arena, parentDir(cp), nonce, &counter);
+    const stage = try copyStagingPath(arena, cp, nonce);
     var nodes: std.ArrayList(RestoredNode) = .empty;
     var publication_attempted = false;
     defer {
@@ -1077,7 +1037,6 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     var link_names: [MAX_PATH_LEN + 1]u8 = undefined;
     var iterator = std.tar.Iterator.init(&reader.interface, .{ .file_name_buffer = &file_names, .link_name_buffer = &link_names });
     progress.bytes_total.store(@intCast(entry.metadata.size), .monotonic);
-    const chunk = lib.writeChunkSize(ctx.?);
     while (iterator.next() catch return error.Unavailable) |file| {
         try checkCancel(cancel);
         if (nodes.items.len >= MAX_TRASH_NODES or file.kind == .sym_link or file.link_name.len != 0) return error.InvalidPath;
@@ -1088,20 +1047,9 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
         if (path.len > MAX_PATH_LEN) return error.InvalidPath;
         const node = try createRestoredNode(&ctx, arena, &nodes, path, relative, directory);
         if (directory) continue;
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        var written: u64 = 0;
-        while (written < file.size) {
-            try checkCancel(cancel);
-            const want: usize = @intCast(@min(file.size - written, buf.len));
-            iterator.reader.readSliceAll(buf[0..want]) catch return error.Unavailable;
-            hash.update(buf[0..want]);
-            written = try lib.pwriteAll(ctx.?, node.fh.?, buf[0..want], written, chunk);
-            _ = progress.bytes_done.fetchAdd(want, .monotonic);
-        }
+        node.size = file.size;
+        node.digest = try uploadContents(ctx.?, node.fh.?, iterator.reader, file.size, buf, progress, cancel);
         iterator.unread_file_bytes = 0;
-        node.size = written;
-        node.digest = hash.finalResult();
-        if (lib.smb2_fsync(ctx.?, node.fh.?) < 0) return error.Unavailable;
         try verifyRestoredFile(ctx.?, node.fh.?, node.*, buf);
         _ = progress.files_done.fetchAdd(1, .monotonic);
     }
