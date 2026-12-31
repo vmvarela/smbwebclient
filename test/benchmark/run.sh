@@ -48,13 +48,7 @@ else
   echo 'v3.0.0 source rebuild; runtime and Composer versions recorded, no historical lock file' | tee "$WORK/out/v3-build.txt"
 fi
 # A failed legacy image is reported separately; don't prevent v3-v4 results.
-if docker build -t smbbench-v2 "$WORK/v2"; then
-  echo 'v2.9.1 source on PHP 5.6 Apache with distro smbclient' > "$WORK/out/v2-build.txt"
-  V2=1
-else
-  echo 'v2 image build failed; see runner log' > "$WORK/out/v2-build.txt"
-  V2=0
-fi
+V2=0 # historical PHP excluded from concurrency study
 docker build -t smbbench-samba -f test/Dockerfile.samba test/
 cat > "$WORK/smb.conf" <<'CONF'
 [global]
@@ -71,7 +65,7 @@ disable spoolss = yes
 [bench]
 path = /shares/bench
 read only = no
-valid users = alice
+valid users = alice bob carol
 follow symlinks = no
 CONF
 cat > "$WORK/benchmark.ini" <<'INI'
@@ -124,4 +118,4 @@ docker run -d --name smbbench-4 --user "$(id -u):$(id -g)" --network container:s
   if [ "$V2" = 1 ]; then docker inspect --format '{{.Name}} {{.Image}}' smbbench-2; fi
 } > "$WORK/out/environment.txt" 2>&1 || true
 cat "$WORK/out/environment.txt"
-sudo nsenter --net --target "$(docker inspect -f '{{.State.Pid}}' smbbench-smb)" python3 "$ROOT/test/benchmark/study.py" "$WORK" "$V2"
+sudo nsenter --net --target "$(docker inspect -f '{{.State.Pid}}' smbbench-smb)" python3 "$ROOT/test/benchmark/concurrency.py" "$WORK" "$V2"

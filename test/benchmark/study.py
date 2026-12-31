@@ -65,11 +65,12 @@ def fixtures():
 
 
 class Client:
-    def __init__(self, version):
+    def __init__(self, version, slot="", user=USER, password=PASSWORD):
         self.version = version
+        self.user, self.password = user, password
         self.base = f"http://127.0.0.1:{PORTS[version]}"
-        self.body = OUT / f"http-{version}.body"
-        self.cookie = WORK / f"cookie-{version}"
+        self.body = OUT / f"http-{version}{slot}.body"
+        self.cookie = WORK / f"cookie-{version}{slot}"
         self.token = None
         self.csrf = None
 
@@ -80,7 +81,7 @@ class Client:
                "-b", str(self.cookie), "-c", str(self.cookie),
                "-o", str(self.body), "-w", "%{http_code} %{time_total} %{time_starttransfer} %{size_download}"]
         if self.version == "2.9.1":
-            cmd += ["-u", USER + ":" + PASSWORD]
+            cmd += ["-u", self.user + ":" + self.password]
         if self.token:
             cmd += ["-H", "Authorization: Bearer " + self.token]
         p = subprocess.run(cmd + list(args) + [self.base + path], text=True, capture_output=True)
@@ -104,7 +105,7 @@ class Client:
 
     def login(self):
         if self.version == "4.0.0-dev":
-            self.json_call("/api/login", {"server": "127.0.0.1", "domain": "", "user": USER, "password": PASSWORD})
+            self.json_call("/api/login", {"server": "127.0.0.1", "domain": "", "user": self.user, "password": self.password})
             obj = json.loads(self.body.read_bytes())
             assert any(s["name"] == "bench" for s in obj["shares"]), "bench share absent"
             self.token = obj["token"]
@@ -113,8 +114,8 @@ class Client:
             match = CSRF.search(self.body.read_bytes())
             if not match:
                 raise RuntimeError("v3 login CSRF token absent")
-            self.request(self.route("list100"), ["--data-urlencode", "swcUser=" + USER,
-                         "--data-urlencode", "swcPw=" + PASSWORD, "--data-urlencode",
+            self.request(self.route("list100"), ["--data-urlencode", "swcUser=" + self.user,
+                         "--data-urlencode", "swcPw=" + self.password, "--data-urlencode",
                          "csrf_token=" + match.group(1).decode(),
                          "--data-urlencode", "swcSubmit=Login", "--data-urlencode", "swcLang=en",
                          "--data-urlencode", "swcTheme=windows"], status=(302, 303))
