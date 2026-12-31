@@ -27,6 +27,12 @@ fn addCaptureAdapter(b: *std.Build, module: *std.Build.Module, dep: *std.Build.D
     module.addIncludePath(dep.path("include/smb2"));
     module.addIncludePath(dep.path("lib"));
     module.addCSourceFile(.{ .file = b.path("src/smb_capture.c"), .flags = flags });
+    addTrashPermissions(b, module);
+}
+
+fn addTrashPermissions(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{ .file = b.path("src/trash_permissions.c"), .flags = &.{} });
+    if (module.resolved_target.?.result.os.tag == .windows) module.linkSystemLibrary("advapi32", .{});
 }
 
 pub fn build(b: *std.Build) void {
@@ -204,13 +210,14 @@ pub fn build(b: *std.Build) void {
         });
         test_step.dependOn(&b.addRunArtifact(cli_tests).step);
 
-        const trash_tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/trash_store.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
+        const trash_tests_mod = b.createModule(.{
+            .root_source_file = b.path("src/trash_store.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
         });
+        addTrashPermissions(b, trash_tests_mod);
+        const trash_tests = b.addTest(.{ .root_module = trash_tests_mod });
         test_step.dependOn(&b.addRunArtifact(trash_tests).step);
 
         const discover_tests = b.addTest(.{

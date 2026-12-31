@@ -1159,7 +1159,7 @@ pub fn captureFile(
     share: []const u8,
     path: []const u8,
     stage: *trash_store.Stage,
-    metadata: []const u8,
+    metadata: trash_store.Metadata,
     max_bytes: u64,
     progress: *Progress,
     cancel: *const std.atomic.Value(bool),
@@ -1203,7 +1203,7 @@ pub fn captureFile(
         offset += n;
         _ = progress.bytes_done.fetchAdd(n, .monotonic);
     }
-    stage.commit(io, offset, hash.finalResult(), metadata) catch return error.Unavailable;
+    stage.commit(io, allocator, offset, hash.finalResult(), metadata) catch return error.Unavailable;
     var after: Stat64 = undefined;
     const after_rc = smb2_fstat(ctx.?, fh.?, &after);
     if (after_rc < 0) return mapStatus(after_rc, ctx.?);
@@ -1223,7 +1223,7 @@ test "capture refuses the share root before contacting SMB" {
     var stage: trash_store.Stage = undefined;
     var progress: Progress = .{};
     const cancel: std.atomic.Value(bool) = .init(false);
-    try std.testing.expectError(error.InvalidPath, captureFile(std.testing.allocator, std.testing.io, .{ .server = "", .domain = "", .user = "", .password = "" }, "test", "", &stage, "{}", 10, &progress, &cancel));
+    try std.testing.expectError(error.InvalidPath, captureFile(std.testing.allocator, std.testing.io, .{ .server = "", .domain = "", .user = "", .password = "" }, "test", "", &stage, .{ .original_path = "", .deleted_at = "", .deleted_by = "" }, 10, &progress, &cancel));
 }
 
 fn parentDir(cp: []const u8) []const u8 {
