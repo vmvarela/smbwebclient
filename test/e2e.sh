@@ -611,6 +611,17 @@ s3_cancel_dir() {
     fi
     n=$((n + 1))
   done
+  # A second user may add unrelated content to the staging directory.
+  # Cancellation may remove only the objects created by this copy.
+  container_sh 'mkdir /shares/dst/s3-important && printf keep > /shares/dst/s3-important/keep && for n in $(seq 1 500); do touch "/shares/src/s3-src/extra-$n"; done' || { fail S3 "adversarial fixture failed"; return; }
+  local injector
+  container_sh 'for n in $(seq 1 300); do stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit); if [ -n "$stage" ]; then printf foreign > "$stage/foreign.txt"; ln -s ../s3-important "$stage/foreign-link"; exit; fi; sleep 0.02; done; exit 1' &
+  injector=$!
+  start_copy src s3-src dst s3-adversarial
+  [ "$COPY_CODE" = "202" ] && [ -n "$COPY_ID" ] && wait "$injector" || { fail S3 "adversarial copy or fixture failed"; return; }
+  call POST /api/jobs/cancel "$TOKEN" "{\"id\":\"$COPY_ID\"}"
+  [ "$HTTP_CODE" = "200" ] && wait_job "$TOKEN" "$COPY_ID" 60 && [ "$JOB_STATE" = "cancelled" ] || { fail S3 "adversarial cancellation failed"; return; }
+  container_sh 'stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit); test ! -e /shares/dst/s3-adversarial && test "$(cat /shares/dst/s3-important/keep)" = keep && test "$(cat "$stage/foreign.txt")" = foreign && test -L "$stage/foreign-link" && rm "$stage/foreign.txt" "$stage/foreign-link" && rmdir "$stage"' || { fail S3 "cancellation lost foreign content or retained owned files"; return; }
   pass S3
 }
 
