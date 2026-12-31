@@ -235,7 +235,8 @@ cat >"$smb_conf" <<'EOF'
    workgroup = WORKGROUP
    server role = standalone server
    security = user
-   map to guest = never
+   map to guest = Bad User
+   server signing = auto
    smb ports = 445
    server min protocol = SMB2_10
    log file = /var/log/samba/log.%m
@@ -263,13 +264,26 @@ cat >"$smb_conf" <<'EOF'
    create mask = 0666
    directory mask = 0777
    vfs objects = streams_xattr
+
+[sealed]
+   path = /shares/sealed
+   read only = no
+   guest ok = no
+   valid users = alice, bob, carol
+   smb encrypt = required
+   create mask = 0666
+
+[guest]
+   path = /shares/guest
+   read only = yes
+   guest ok = yes
 EOF
 
 VOL="smbwebclient-e2e-vol-$$-$RANDOM"
 CNAME="smbwebclient-e2e-$$-$RANDOM"
 docker volume create "$VOL" >/dev/null || fatal "docker volume create fallo"
 docker run --rm -v "$VOL:/shares" --entrypoint sh "$SMB_IMAGE" \
-  -c 'mkdir -p /shares/src /shares/dst && chmod 0777 /shares/src /shares/dst' \
+  -c 'mkdir -p /shares/src /shares/dst /shares/sealed /shares/guest && chmod 0777 /shares/src /shares/dst /shares/sealed && printf guest > /shares/guest/guest-proof.txt' \
   >/dev/null || fatal "no se pudieron preparar los shares"
 
 alice_pw="alice-testpass"
@@ -944,6 +958,22 @@ s7_legacy_trash_preserved() {
   pass S7
 }
 
+s9_transport() {
+  local f="$TMP/s9-file.txt" out="$TMP/s9-download.txt"
+  # Prove Samba really accepts a guest mapping with unsigned client protection.
+  docker exec "$CID" smbclient //127.0.0.1/guest -U unknown-s9%wrong --option='client signing=disabled' -c ls >"$TMP/s9-guest.log" 2>&1 &&
+    grep -q 'guest-proof.txt' "$TMP/s9-guest.log" || { fail S9 "guest control failed"; return; }
+  call POST /api/login "" "{\"server\":\"$SMB_SERVER\",\"user\":\"unknown-s9\",\"password\":\"wrong\"}"
+  [ "$HTTP_CODE" = "403" ] && printf '%s' "$HTTP_BODY" | grep -q 'SMB signing required' || { fail S9 "guest login not rejected with signing error ($HTTP_CODE)"; return; }
+  do_login || { fail S9 "authenticated login failed"; return; }
+  printf 'encrypted share payload\n' >"$f"
+  upload sealed "" s9-file.txt "$f"
+  [ "$HTTP_CODE" = "200" ] || { fail S9 "encrypted upload HTTP $HTTP_CODE"; return; }
+  download sealed s9-file.txt "$out"
+  [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$out" || { fail S9 "encrypted download failed"; return; }
+  pass S9 "unsigned guest rejected; encrypted share verified"
+}
+
 s8_slow_idle() {
   if [ "${SMBWEBCLIENT_E2E_SLOW:-0}" != "1" ]; then
     skip S8 "definir SMBWEBCLIENT_E2E_SLOW=1 para ejecutar"
@@ -988,6 +1018,7 @@ s5_directory_capture
 s6_trash_isolation
 s7_legacy_trash_preserved
 s8_slow_idle
+s9_transport
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 if [ "$FAIL_COUNT" != "0" ]; then
