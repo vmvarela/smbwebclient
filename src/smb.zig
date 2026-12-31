@@ -549,7 +549,7 @@ pub fn restore(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []
         defer entry.close(io);
         if (entry.metadata.is_dir) return error.Unavailable;
         const cp = try validatePublicPath(allocator, entry.metadata.original_path);
-        if (cp.len == 0) return error.InvalidPath;
+        if (cp.len == 0 or std.mem.indexOfScalar(u8, cp, ':') != null) return error.InvalidPath;
         var nonce: [8]u8 = undefined;
         io.randomSecure(&nonce) catch return error.Unavailable;
         const temp_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ temp_prefix, &std.fmt.bytesToHex(nonce, .lower) });
@@ -896,7 +896,7 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     defer if (entry_open) entry.close(io);
     if (!entry.metadata.is_dir) return error.InvalidPath;
     const cp = try validatePublicPath(arena, entry.metadata.original_path);
-    if (cp.len == 0) return error.InvalidPath;
+    if (cp.len == 0 or std.mem.indexOfScalar(u8, cp, ':') != null) return error.InvalidPath;
     const buf = try arena.alloc(u8, lib.MAX_WRITE_CHUNK);
     // Validate the entire local archive before creating anything remotely.
     if (entry.metadata.size > std.math.maxInt(i64)) return error.Unavailable;
