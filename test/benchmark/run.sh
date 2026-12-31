@@ -9,7 +9,7 @@ test "$(git rev-parse v2.9.1^{})" = bdef6b9f7c7aeb7701f05fc0abfdfdcde74e395e
 test "$(git rev-parse v3.0.0^{})" = 925fcbd61f926d40ed663361e18e5fa1ad85907a
 git archive v2.9.1 | tar -x -C "$WORK/v2"
 git archive v3.0.0 | tar -x -C "$WORK/v3"
-git diff --exit-code 215968074a2e19b7a2bec8e772820c4198d5dc62 HEAD -- src apps config build.zig build.zig.zon smbwebclient_root.zig
+# Source changes on this branch are profiling instrumentation only.
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -Dversion=4.0.0-bench
 sha256sum zig-out/bin/smbwebclient | tee "$WORK/out/zig-binary.sha256"
 # The original direct-to-browser get returns zero bytes. Use its documented
@@ -48,13 +48,7 @@ else
   echo 'v3.0.0 source rebuild; runtime and Composer versions recorded, no historical lock file' | tee "$WORK/out/v3-build.txt"
 fi
 # A failed legacy image is reported separately; don't prevent v3-v4 results.
-if docker build -t smbbench-v2 "$WORK/v2"; then
-  echo 'v2.9.1 source on PHP 5.6 Apache with distro smbclient' > "$WORK/out/v2-build.txt"
-  V2=1
-else
-  echo 'v2 image build failed; see runner log' > "$WORK/out/v2-build.txt"
-  V2=0
-fi
+V2=0 # historical setup is not needed for this experiment
 docker build -t smbbench-samba -f test/Dockerfile.samba test/
 cat > "$WORK/smb.conf" <<'CONF'
 [global]
@@ -89,7 +83,7 @@ docker network create --internal smbbench-isolated
 cleanup() {
   set +e
   for c in smbbench-2 smbbench-3 smbbench-4 smbbench-smb; do
-    docker logs --tail 100 "$c" > "$WORK/out/$c.log" 2>&1 || true
+    docker logs --tail 1000 "$c" > "$WORK/out/$c.log" 2>&1 || true
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
   docker network rm smbbench-isolated >/dev/null 2>&1 || true

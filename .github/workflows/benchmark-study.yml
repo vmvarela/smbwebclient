@@ -1,8 +1,8 @@
-name: Three-generation benchmark (standalone)
+name: Upload phase profile (standalone)
 
 on:
   push:
-    branches: [bench/three-generations]
+    branches: [bench/upload-profile]
     paths:
       - test/benchmark/**
       - .github/workflows/benchmark-study.yml

@@ -255,10 +255,7 @@ def record_failure(version, operation, error, sample=None):
 
 def measure(clients, hashes):
     # Per workload, one warm-up and interleaved repetitions in reproducible random order.
-    workloads = [("list100", 100, 30), ("list1000", 1000, 30),
-                 ("download1MiB", 1, 5), ("download64MiB", 64, 5),
-                 ("upload1MiB", 1, 5), ("upload64MiB", 64, 5),
-                 ("delete1MiB", 1, 5), ("delete64MiB", 64, 5)]
+    workloads = [("upload1MiB", 1, 15), ("upload64MiB", 64, 15)]
     for operation, size, repetitions in workloads:
         usable = set(clients)
         for i in range(-1, repetitions):
@@ -312,8 +309,7 @@ def summary():
 def main():
     hashes = fixtures()
     clients = {}
-    if sys.argv[2] != "1":
-        record_failure("2.9.1", "setup", "legacy image build failed; see runner log")
+    # Legacy excluded intentionally.
     # Wait for the shared Samba and each server, including successful behavioural preflight.
     for version in VERSIONS:
         if version == "2.9.1" and sys.argv[2] != "1":
@@ -343,7 +339,7 @@ def main():
     finally:
         memory.stop.set()
         memory.thread.join()
-    results = {"method": "same isolated loopback Samba, serial randomized order, 1 warmup per group, validate hashes and paths outside timed curl request; PHP page HTML vs Zig JSON, no browser rendering; delete v4 is recoverable, PHP permanent; timings represent operation acknowledgement before redirect; v2.9.1 downloads use documented cold local cache mode because default streaming returned zero bytes in run 53008939348", "hashes": hashes,
+    results = {"method": "upload-only profile, same Samba and random serial order; data validated by SHA-256; server phase timings in log", "hashes": hashes,
                "results": summary(), "memory": memory.report(idle), "failures": FAILURES, "raw": RECORDS}
     (OUT / "results.json").write_text(json.dumps(results, indent=2))
     print("BENCHMARK_SUMMARY_START")

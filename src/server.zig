@@ -1239,6 +1239,7 @@ fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     const temp_name = std.fmt.allocPrint(alloc, ".smbwebclient-tmp-{s}", .{suffix[0..]}) catch
         return respondError(req, alloc, .bad_gateway, "request failed");
 
+    const open_start = nowMs(io);
     var upload = smb.openUpload(alloc, toSmb(&creds), share, path, name, temp_name) catch |err| {
         if (err == error.Conflict) {
             // Do not drain the body: the connection closes right after this
@@ -1249,6 +1250,7 @@ fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
         return respondSmbError(req, alloc, err);
     };
     defer upload.abort();
+    const open_ms = nowMs(io) - open_start;
 
     const chunk = alloc.alloc(u8, upload.chunkSize()) catch {
         upload.abort();
@@ -1261,10 +1263,14 @@ fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     };
 
     var total: u64 = 0;
+    var read_ms: i64 = 0;
+    var write_ms: i64 = 0;
+    var writes: usize = 0;
     var early_eof = false;
     while (total < cl) {
         const remaining = cl - total;
         const want: usize = if (remaining < chunk.len) @intCast(remaining) else chunk.len;
+        const read_start = nowMs(io);
         const n = reader.readSliceShort(chunk[0..want]) catch {
             early_eof = true;
             break;
@@ -1273,10 +1279,14 @@ fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
             early_eof = true;
             break;
         }
+        const write_start = nowMs(io);
+        read_ms += write_start - read_start;
         upload.write(chunk[0..n]) catch |err| {
             upload.abort();
             return respondSmbError(req, alloc, err);
         };
+        write_ms += nowMs(io) - write_start;
+        writes += 1;
         total += @intCast(n);
     }
     if (early_eof) {
@@ -1285,7 +1295,9 @@ fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
         return;
     }
 
-    upload.finish(cl) catch |err| return respondSmbError(req, alloc, err);
+    const finish_start = nowMs(io);
+    upload.finish(cl, io) catch |err| return respondSmbError(req, alloc, err);
+    std.debug.print("UPLOAD_PROFILE size={d} chunk={d} writes={d} open_ms={d} read_ms={d} write_ms={d} finish_ms={d}\n", .{ cl, chunk.len, writes, open_ms, read_ms, write_ms, nowMs(io) - finish_start });
 
     const Resp = struct { ok: bool, name: []const u8, size: u64 };
     return respondJson(req, alloc, .ok, Resp{ .ok = true, .name = name, .size = cl });

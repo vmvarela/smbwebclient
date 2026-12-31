@@ -388,23 +388,28 @@ pub const UploadFile = struct {
         self.cleanup(true);
     }
 
-    pub fn finish(self: *UploadFile, expected_size: u64) Error!void {
-        return self.finishVerified(expected_size, null);
+    pub fn finish(self: *UploadFile, expected_size: u64, io: std.Io) Error!void {
+        return self.finishVerified(expected_size, null, io);
     }
 
-    fn finishVerified(self: *UploadFile, expected_size: u64, expected_digest: ?[]const u8) Error!void {
+    fn finishVerified(self: *UploadFile, expected_size: u64, expected_digest: ?[]const u8, io: std.Io) Error!void {
         if (self.done) return error.Unavailable;
         var publication_attempted = false;
         defer self.cleanup(!publication_attempted);
         const ctx = self.ctx orelse return error.Unavailable;
         const fh = self.fh orelse return error.Unavailable;
         var st: lib.Stat64 = undefined;
-        if (self.offset != expected_size or lib.smb2_fsync(ctx, fh) < 0 or
-            lib.smb2_fstat(ctx, fh, &st) < 0 or st.smb2_type == lib.SMB2_TYPE_DIRECTORY or
+        if (self.offset != expected_size) return error.Unavailable;
+        const a = std.Io.Clock.real.now(io).toMilliseconds();
+        if (lib.smb2_fsync(ctx, fh) < 0) return error.Unavailable;
+        const b = std.Io.Clock.real.now(io).toMilliseconds();
+        if (lib.smb2_fstat(ctx, fh, &st) < 0 or st.smb2_type == lib.SMB2_TYPE_DIRECTORY or
             st.smb2_size != expected_size) return error.Unavailable;
+        const c = std.Io.Clock.real.now(io).toMilliseconds();
         publication_attempted = true;
         const rc = lib.smbwebclient_restore_rename(&self.ctx, fh, self.dest_z.ptr);
         if (rc < 0) return if (self.ctx) |c| lib.mapStatus(rc, c) else error.Unavailable;
+        const d = std.Io.Clock.real.now(io).toMilliseconds();
         if (expected_digest) |digest| {
             var expected: [32]u8 = undefined;
             _ = std.fmt.hexToBytes(&expected, digest) catch return error.Unavailable;
@@ -414,6 +419,7 @@ pub const UploadFile = struct {
         const crc = lib.smb2_close(self.ctx.?, fh);
         self.fh = null;
         if (crc < 0) return lib.mapStatus(crc, self.ctx.?);
+        if (expected_digest == null) std.debug.print("UPLOAD_FINISH size={d} flush_ms={d} stat_ms={d} rename_ms={d} close_ms={d}\n", .{ expected_size, b - a, c - b, d - c, std.Io.Clock.real.now(io).toMilliseconds() - d });
     }
 };
 
@@ -563,7 +569,7 @@ pub fn restore(allocator: std.mem.Allocator, io: std.Io, creds: Creds, share: []
         const digest = try uploadContents(upload.ctx.?, upload.fh.?, &reader.interface, entry.metadata.size, &buf, null, null);
         if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), &entry.metadata.sha256)) return error.Unavailable;
         upload.offset = entry.metadata.size;
-        try upload.finishVerified(upload.offset, &entry.metadata.sha256);
+        try upload.finishVerified(upload.offset, &entry.metadata.sha256, io);
     }
     trash_store.purgeEntry(scope, io, id) catch return error.Unavailable;
 }
