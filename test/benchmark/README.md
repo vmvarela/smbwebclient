@@ -2,7 +2,7 @@
 
 Three source revisions, on one disposable Linux runner:
 
-- v2.9.1: bdef6b9f7c7aeb7701f05fc0abfdfdcde74e395e, original standalone PHP script with external smbclient, served by PHP 7.4 + Apache (legacy runtime isolated from external network).
+- v2.9.1: bdef6b9f7c7aeb7701f05fc0abfdfdcde74e395e, original standalone PHP script with external smbclient, served by PHP 5.6 + Apache (legacy runtime isolated from external network; PHP 7.4 returned an empty listing because of legacy variable syntax).
 - v3.0.0: 925fcbd61f926d40ed663361e18e5fa1ad85907a, original FrankenPHP/Icewind SMB native extension. Use exact tagged-image revision if present; otherwise rebuild exact source and record resolved dependency/runtime versions.
 - v4 development: 215968074a2e19b7a2bec8e772820c4198d5dc62, RC2 plus safe cleanup changes, Linux musl ReleaseSafe build using Zig 0.17.1. Not a stable release.
 

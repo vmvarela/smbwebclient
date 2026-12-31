@@ -13,10 +13,11 @@ git diff --exit-code 215968074a2e19b7a2bec8e772820c4198d5dc62 HEAD -- src apps c
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -Dversion=4.0.0-bench
 sha256sum zig-out/bin/smbwebclient | tee "$WORK/out/zig-binary.sha256"
 cat > "$WORK/v2/Dockerfile" <<'DOCKER'
-FROM php:7.4-apache@sha256:c9d7e608f73832673479770d66aacc8100011ec751d1905ff63fae3fe2e0ca6d
-# Bullseye is archived; keep APT signature verification enabled.
+# PHP 5 is required by the legacy script's pre-PHP-7 variable semantics.
+FROM php:5.6-apache
+# Stretch is archived; keep APT signature verification enabled.
 RUN rm -f /etc/apt/sources.list.d/* \
- && printf '%s\n' 'deb [check-valid-until=no] https://archive.debian.org/debian bullseye main' 'deb [check-valid-until=no] https://archive.debian.org/debian-security bullseye-security main' > /etc/apt/sources.list \
+ && printf '%s\n' 'deb [check-valid-until=no] http://archive.debian.org/debian stretch main' 'deb [check-valid-until=no] http://archive.debian.org/debian-security stretch/updates main' > /etc/apt/sources.list \
  && apt-get update && apt-get install -y --no-install-recommends smbclient && rm -rf /var/lib/apt/lists/*
 RUN sed -i 's/Listen 80/Listen 18079/' /etc/apache2/ports.conf && sed -i 's/:80>/:18079>/' /etc/apache2/sites-available/000-default.conf
 COPY smbwebclient.php /var/www/html/smbwebclient.php
@@ -31,7 +32,7 @@ else
 fi
 # A failed legacy image is reported separately; don't prevent v3-v4 results.
 if docker build -t smbbench-v2 "$WORK/v2"; then
-  echo 'v2.9.1 source on PHP 7.4 Apache with distro smbclient' > "$WORK/out/v2-build.txt"
+  echo 'v2.9.1 source on PHP 5.6 Apache with distro smbclient' > "$WORK/out/v2-build.txt"
   V2=1
 else
   echo 'v2 image build failed; see runner log' > "$WORK/out/v2-build.txt"
