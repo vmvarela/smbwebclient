@@ -72,8 +72,11 @@ pub extern "c" fn smb2_unlink(ctx: *Context, path: [*:0]const u8) c_int;
 pub extern "c" fn smb2_rename(ctx: *Context, oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
 pub extern "c" fn smb2_get_max_write_size(ctx: *Context) u32;
 pub extern "c" fn smb2_set_sign(ctx: *Context, required: c_int) void;
-pub extern "c" fn smbwebclient_capture_open(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh) c_int;
-pub extern "c" fn smbwebclient_capture_check_streams(ctx: *?*Context, fh: *Fh) c_int;
+pub extern "c" fn smbwebclient_capture_open(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh, directory: c_int, want_delete: c_int) c_int;
+pub const CaptureDirent = extern struct { inode: u64, attributes: u32, name: [4097]u8 };
+pub extern "c" fn smbwebclient_capture_next(ctx: *?*Context, dir: *Fh, entry: *CaptureDirent, restart: c_int) c_int;
+pub extern "c" fn smbwebclient_supports_reparse(ctx: *?*Context, fh: *Fh) c_int;
+pub extern "c" fn smbwebclient_capture_check_streams(ctx: *?*Context, fh: *Fh, directory: c_int) c_int;
 pub extern "c" fn smbwebclient_capture_delete(ctx: *?*Context, fh: *Fh, rejected: *c_int) c_int;
 
 const SMB2_NEGOTIATE_SIGNING_ENABLED: u16 = 0x0001;

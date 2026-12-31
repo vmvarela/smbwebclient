@@ -1245,9 +1245,10 @@
     setBusy(true);
     setStatus(t('loading'));
     try {
-      await postJson(url, body);
+      const result = await postJson(url, body);
       if (gen !== sessionGen) return false;
       setBusy(false);
+      if (result && result.job_id) openJobsPanel();
       return true;
     } catch (err) {
       if (gen !== sessionGen || (err && err.stale)) return false;
@@ -1385,7 +1386,7 @@
       const gen = sessionGen;
       let error = '';
       for (const item of entries) {
-        if (!await runPost('/api/delete', { share, path: joinPath(path, item.name) })) {
+        if (!await runPost('/api/delete', { share, path: joinPath(path, item.name), is_dir: item.is_dir })) {
           if (gen !== sessionGen) return;
           error ||= statusEl.textContent;
         }
@@ -1395,7 +1396,7 @@
       return;
     }
     if (!window.confirm(t('deleteConfirm', { name: entry.name }))) return;
-    if (await runPost('/api/delete', { share, path: joinPath(path, entry.name) })) {
+    if (await runPost('/api/delete', { share, path: joinPath(path, entry.name), is_dir: entry.is_dir })) {
       await loadList();
     }
   }
@@ -1863,7 +1864,7 @@
       title.textContent =
         String(job.from_share || '') + '/' + String(job.from_path || '') +
         ' → ' +
-        String(job.to_share || '') + '/' + String(job.to_path || '');
+        (job.kind === 'trash_dir' ? t('trash') : String(job.to_share || '') + '/' + String(job.to_path || ''));
       top.appendChild(title);
       const statePill = document.createElement('span');
       statePill.className =
@@ -1938,12 +1939,17 @@
     try {
       const data = await fetchJson('/api/jobs');
       if (gen !== sessionGen) return;
+      const previous = new Map(jobs.map((job) => [job.id, job.state]));
       jobs =
         data && Array.isArray(data.jobs)
           ? data.jobs.filter((j) => j && typeof j.id === 'string' && typeof j.state === 'string')
           : [];
       renderJobs();
       updateJobsBadge();
+      if (jobs.some((job) => job.kind === 'trash_dir' && !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) {
+        if (viewMode === 'trash') await loadTrash();
+        else if (viewMode === 'files') await loadList();
+      }
     } catch (err) {
       if (gen !== sessionGen || (err && err.stale)) return;
       // Polling stays silent except for session expiry.

@@ -115,7 +115,7 @@ fn runServe(init: std.process.Init, open_browser: bool) !void {
         const base = if (builtin.os.tag == .windows) "smbwebclient" else if (builtin.os.tag == .macos) "Library/Application Support/smbwebclient" else ".local/state/smbwebclient";
         break :blk try std.Io.Dir.path.join(std.heap.page_allocator, &.{ home, base, "trash" });
     };
-    try server.serve(port, root);
+    try server.serve(port, root, env.get("SMBWEBCLIENT_LEGACY_SAFE_SHARES") orelse "");
 }
 
 fn openBrowserThread(io: std.Io, port: u16) void {

@@ -257,6 +257,7 @@ cat >"$smb_conf" <<'EOF'
    browseable = yes
    read only = no
    delete readonly = no
+   follow symlinks = no
    guest ok = no
    valid users = alice, bob, carol
    create mask = 0666
@@ -321,7 +322,7 @@ if [ -z "$PORT" ]; then
 fi
 [ -n "$PORT" ] || fatal "no hay puerto libre para el servidor"
 BASE="http://127.0.0.1:$PORT"
-SMBWEBCLIENT_PORT="$PORT" SMBWEBCLIENT_TRASH_DIR="$TMP/trash" "$SERVER_BIN" serve >"$TMP/server.log" 2>&1 &
+SMBWEBCLIENT_PORT="$PORT" SMBWEBCLIENT_TRASH_DIR="$TMP/trash" SMBWEBCLIENT_LEGACY_SAFE_SHARES="$SMB_SERVER/dst" "$SERVER_BIN" serve >"$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 server_ok=0
 deadline=$(( $(date +%s) + 10 ))
@@ -722,18 +723,40 @@ s4_logout_in_progress() {
   esac
 }
 
-s5_directory_safe_until_phase_two() {
-  local f="$TMP/s5-keep.txt"
+s5_directory_capture() {
+  local f="$TMP/s5-keep.txt" job archive
   do_login || { fail S5 "login failed"; return; }
   printf 's5 keep payload\n' >"$f"
+  api_mkdir src s5-unsupported
+  [ "$HTTP_CODE" = "200" ] || { fail S5 "mkdir unsupported failed"; return; }
+  upload src s5-unsupported keep.txt "$f"
+  [ "$HTTP_CODE" = "200" ] || { fail S5 "upload unsupported failed"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"src","path":"s5-unsupported","is_dir":true}'
+  job=$(json_string job_id "$HTTP_BODY")
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "error" ] || { fail S5 "untrusted legacy directory not rejected"; return; }
+  download src s5-unsupported%2Fkeep.txt "$TMP/s5-out"
+  [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s5-out" || { fail S5 "untrusted directory content lost"; return; }
   api_mkdir dst s5-tree
   [ "$HTTP_CODE" = "200" ] || { fail S5 "mkdir failed"; return; }
+  api_mkdir dst s5-tree/empty
+  [ "$HTTP_CODE" = "200" ] || { fail S5 "mkdir empty failed"; return; }
   upload dst s5-tree keep.txt "$f"
   [ "$HTTP_CODE" = "200" ] || { fail S5 "upload failed"; return; }
-  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-tree"}'
-  [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "000" ] || { fail S5 "directory deletion must fail safely pending phase two"; return; }
-  download dst s5-tree%2Fkeep.txt "$TMP/s5-out"
-  [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s5-out" || { fail S5 "directory content lost"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-tree","is_dir":true}'
+  job=$(json_string job_id "$HTTP_BODY")
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "done" ] || { fail S5 "directory capture failed: ${JOB_BODY:-$HTTP_BODY}"; return; }
+  container_sh 'test ! -e /shares/dst/s5-tree' || { fail S5 "directory remains"; return; }
+  archive=$(find "$TMP/trash" -type f -name 'x-s5-tree.tar' -print -quit)
+  [ -n "$archive" ] && tar -xOf "$archive" keep.txt >"$TMP/s5-out" && cmp -s "$f" "$TMP/s5-out" || { fail S5 "archive content lost"; return; }
+  tar -tf "$archive" | grep -q '^empty/$' || { fail S5 "empty directory lost"; return; }
+  call GET '/api/trash?share=dst' "$TOKEN"
+  [ "$HTTP_CODE" = "200" ] && printf '%s' "$HTTP_BODY" | grep -q '"original_path":"s5-tree","is_dir":true' || { fail S5 "directory not listed in trash"; return; }
+  # A server-side symlink may be hidden by follow symlinks=no; the target must survive.
+  container_sh 'mkdir /shares/dst/s5-links /shares/dst/s5-important && chmod 0777 /shares/dst/s5-links /shares/dst/s5-important && printf keep > /shares/dst/s5-important/keep && ln -s ../s5-important /shares/dst/s5-links/link' || { fail S5 "directory symlink fixture failed"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-links","is_dir":true}'
+  job=$(json_string job_id "$HTTP_BODY")
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" || { fail S5 "directory symlink job did not finish"; return; }
+  container_sh 'test "$(cat /shares/dst/s5-important/keep)" = keep' || { fail S5 "directory symlink target lost"; return; }
   container_sh 'truncate -s 513M /shares/dst/s5-oversize.bin' || { fail S5 "oversize fixture failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-oversize.bin"}'
   [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "000" ] || { fail S5 "oversize deletion must fail"; return; }
@@ -885,7 +908,7 @@ s1_copy_file
 s2_copy_dir
 s3_cancel_dir
 s4_logout_in_progress
-s5_directory_safe_until_phase_two
+s5_directory_capture
 s6_trash_isolation
 s7_legacy_trash_preserved
 s8_slow_idle

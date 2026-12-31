@@ -2,6 +2,7 @@
 #include "config.h"
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 #include <errno.h>
 #include <time.h>
 #ifndef _WIN32
@@ -12,8 +13,15 @@
 #include "libsmb2.h"
 #include "libsmb2-raw.h"
 
+struct capture_dirent {
+    uint64_t inode;
+    uint32_t attributes;
+    char name[4097];
+};
+
 struct reply {
-    int done, status, extra_streams;
+    int done, status, extra_streams, directory, supports_reparse;
+    struct capture_dirent *dirent;
     smb2_file_id id;
     uint32_t attributes;
 };
@@ -43,12 +51,48 @@ static void streams_checked(struct smb2_context *ctx, int status, void *data, vo
     if (!status && data) {
         struct smb2_query_info_reply *rep = data;
         struct smb2_file_stream_info *stream = rep->output_buffer;
-        if (!stream || (stream->stream_name_length && !stream->stream_name))
+        if (!stream && r->directory && !rep->output_buffer_length) {
+            /* An ordinary directory has no default data stream. */
+        } else if (!stream || (stream->stream_name_length && !stream->stream_name))
             status = SMB2_STATUS_UNSUCCESSFUL;
         else if (stream->next_entry_offset ||
                  (stream->stream_name_length && strcmp(stream->stream_name, "::$DATA")))
             r->extra_streams = 1;
         if (stream) smb2_free_data(ctx, stream);
+    } else if (!status) {
+        status = SMB2_STATUS_UNSUCCESSFUL;
+    }
+    complete(ctx, status, data, opaque);
+}
+
+static void fs_attributes(struct smb2_context *ctx, int status, void *data, void *opaque) {
+    struct reply *r = opaque;
+    if (!status && data) {
+        struct smb2_query_info_reply *rep = data;
+        struct smb2_file_fs_attribute_info *info = rep->output_buffer;
+        if (info) {
+            r->supports_reparse = !!(info->filesystem_attributes & 0x80); /* FILE_SUPPORTS_REPARSE_POINTS */
+            smb2_free_data(ctx, info);
+        }
+    }
+    complete(ctx, status, data, opaque);
+}
+
+static void directory_entry(struct smb2_context *ctx, int status, void *data, void *opaque) {
+    struct reply *r = opaque;
+    if (!status && data) {
+        struct smb2_query_directory_reply *rep = data;
+        struct smb2_iovec vec = { .buf = rep->output_buffer, .len = rep->output_buffer_length };
+        struct smb2_fileidfulldirectoryinformation info = {0};
+        if (!vec.buf || vec.len < 80 || smb2_decode_fileidfulldirectoryinformation(ctx, &info, &vec) ||
+            info.next_entry_offset || !info.name || strlen(info.name) >= sizeof(r->dirent->name)) {
+            status = SMB2_STATUS_UNSUCCESSFUL;
+        } else {
+            r->dirent->inode = info.file_id;
+            r->dirent->attributes = info.file_attributes;
+            strcpy(r->dirent->name, info.name);
+        }
+        free((void *)info.name);
     } else if (!status) {
         status = SMB2_STATUS_UNSUCCESSFUL;
     }
@@ -89,18 +133,18 @@ static int exchange(struct smb2_context **ctx, struct smb2_pdu *pdu, struct repl
     return r->status ? -nterror_to_errno((uint32_t)r->status) : 0;
 }
 
-int smbwebclient_capture_open(struct smb2_context **ctx, const char *path, struct smb2fh **file) {
+int smbwebclient_capture_open(struct smb2_context **ctx, const char *path, struct smb2fh **file, int directory, int want_delete) {
     struct reply r = {0};
     struct smb2_create_request req = {0};
     req.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
-    req.desired_access = SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES | SMB2_DELETE;
+    req.desired_access = SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES | (want_delete ? SMB2_DELETE : 0);
     req.share_access = SMB2_FILE_SHARE_READ;
     req.create_disposition = SMB2_FILE_OPEN;
-    req.create_options = SMB2_FILE_NON_DIRECTORY_FILE | SMB2_FILE_OPEN_REPARSE_POINT;
+    req.create_options = (directory ? SMB2_FILE_DIRECTORY_FILE : SMB2_FILE_NON_DIRECTORY_FILE) | SMB2_FILE_OPEN_REPARSE_POINT;
     req.name = path;
     int rc = exchange(ctx, smb2_cmd_create_async(*ctx, &req, opened, &r), &r);
     if (rc) return rc;
-    if (r.attributes & (SMB2_FILE_ATTRIBUTE_DIRECTORY | SMB2_FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if ((r.attributes & SMB2_FILE_ATTRIBUTE_REPARSE_POINT) || !!(r.attributes & SMB2_FILE_ATTRIBUTE_DIRECTORY) != !!directory) {
         smb2_destroy_context(*ctx);
         *ctx = NULL;
         return -EACCES;
@@ -114,8 +158,31 @@ int smbwebclient_capture_open(struct smb2_context **ctx, const char *path, struc
     return 0;
 }
 
-int smbwebclient_capture_check_streams(struct smb2_context **ctx, struct smb2fh *file) {
+int smbwebclient_supports_reparse(struct smb2_context **ctx, struct smb2fh *file) {
     struct reply r = {0};
+    struct smb2_query_info_request req = {0};
+    req.info_type = SMB2_0_INFO_FILESYSTEM;
+    req.file_info_class = SMB2_FILE_FS_ATTRIBUTE_INFORMATION;
+    req.output_buffer_length = 65536;
+    memcpy(req.file_id, *smb2_get_file_id(file), sizeof(req.file_id));
+    int rc = exchange(ctx, smb2_cmd_query_info_async(*ctx, &req, fs_attributes, &r), &r);
+    return rc ? rc : r.supports_reparse;
+}
+
+int smbwebclient_capture_next(struct smb2_context **ctx, struct smb2fh *dir, struct capture_dirent *entry, int restart) {
+    struct reply r = { .dirent = entry };
+    struct smb2_query_directory_request req = {0};
+    req.file_information_class = SMB2_FILE_ID_FULL_DIRECTORY_INFORMATION;
+    req.flags = SMB2_RETURN_SINGLE_ENTRY | (restart ? SMB2_RESTART_SCANS : 0);
+    memcpy(req.file_id, *smb2_get_file_id(dir), sizeof(req.file_id));
+    req.output_buffer_length = 65536;
+    req.name = "*";
+    int rc = exchange(ctx, smb2_cmd_query_directory_async(*ctx, &req, directory_entry, &r), &r);
+    return (uint32_t)r.status == SMB2_STATUS_NO_MORE_FILES ? 1 : rc;
+}
+
+int smbwebclient_capture_check_streams(struct smb2_context **ctx, struct smb2fh *file, int directory) {
+    struct reply r = { .directory = directory };
     struct smb2_query_info_request req = {0};
     req.info_type = SMB2_0_INFO_FILE;
     req.file_info_class = SMB2_FILE_STREAM_INFORMATION;

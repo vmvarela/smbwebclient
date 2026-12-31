@@ -176,6 +176,7 @@ const SessionStore = struct {
 var sessions: SessionStore = .{};
 // Single mutex serializing delete/restore/purge handlers (frozen pass 2).
 var trash_root_path: []const u8 = "";
+var legacy_safe_shares: []const u8 = "";
 var trash_mu: std.Io.Mutex = .init;
 
 const login_max_failures: u32 = 5;
@@ -253,6 +254,8 @@ fn jobIsActive(s: JobState) bool {
     return s == .queued or s == .running or s == .cancelling;
 }
 
+const JobKind = enum { file, dir, trash_dir };
+
 const Job = struct {
     id: [16]u8,
     owner: [32]u8,
@@ -261,7 +264,7 @@ const Job = struct {
     from_path: []u8, // canonical (backslash)
     to_share: []u8,
     to_path: []u8, // canonical (backslash)
-    kind: smb.CopyKind,
+    kind: JobKind,
     progress: smb.Progress = .{},
     cancel: std.atomic.Value(bool) = .init(false),
     state: JobState = .queued,
@@ -311,7 +314,7 @@ fn allocJob(
     from_path: []const u8,
     to_share: []const u8,
     to_path: []const u8,
-    kind: smb.CopyKind,
+    kind: JobKind,
     created_ms: i64,
 ) !*Job {
     var creds = try dupCreds(std.heap.page_allocator, creds_src);
@@ -494,9 +497,43 @@ fn jobErrString(err: smb.Error) []const u8 {
         error.Conflict => "conflict",
         error.UnsupportedStreams => "alternate data streams cannot be safely preserved",
         error.StreamCheckFailed => "could not verify SMB data streams",
+        error.UnsafeDirectoryServer => "server cannot safely identify links; see legacy share configuration",
         error.Unavailable, error.OutOfMemory => "bad gateway",
         error.Cancelled => "bad gateway",
     };
+}
+
+fn legacyShareAllowed(config: []const u8, server: []const u8, share: []const u8) bool {
+    var entries = std.mem.tokenizeScalar(u8, config, ',');
+    while (entries.next()) |raw| {
+        const entry = std.mem.trim(u8, raw, " \t");
+        const sep = std.mem.indexOfScalar(u8, entry, '/') orelse continue;
+        if (std.ascii.eqlIgnoreCase(entry[0..sep], server) and std.mem.eql(u8, entry[sep + 1 ..], share)) return true;
+    }
+    return false;
+}
+
+test "legacy directory compatibility is explicit for each server and share" {
+    const config = "nas:445/docs, OTHER/home";
+    try std.testing.expect(legacyShareAllowed(config, "NAS:445", "docs"));
+    try std.testing.expect(!legacyShareAllowed(config, "nas:445", "private"));
+    try std.testing.expect(!legacyShareAllowed(config, "nas", "docs"));
+    try std.testing.expect(!legacyShareAllowed("nas/*", "nas", "docs"));
+}
+
+fn runTrashDirectory(io: std.Io, job: *Job) smb.Error!void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const deleted_at = formatIsoUtc(alloc, std.Io.Clock.real.now(io).toSeconds()) catch return error.Unavailable;
+    const deleted_by = deletedByField(alloc, &job.creds) catch return error.Unavailable;
+    trash_mu.lockUncancelable(io);
+    defer trash_mu.unlock(io);
+    _ = try smb.captureDirectory(alloc, io, toSmb(&job.creds), job.from_share, job.from_path, trash_root_path, job.id, .{
+        .original_path = "",
+        .deleted_at = deleted_at,
+        .deleted_by = deleted_by,
+    }, max_upload_bytes, &job.progress, &job.cancel, legacyShareAllowed(legacy_safe_shares, job.creds.server, job.from_share));
 }
 
 fn workerMain(io: std.Io) void {
@@ -530,7 +567,7 @@ fn workerMain(io: std.Io) void {
         }
         const j = job_opt.?;
         const nonce = j.id;
-        const result = smb.copyJob(
+        const result = if (j.kind == .trash_dir) runTrashDirectory(io, j) else smb.copyJob(
             std.heap.page_allocator,
             toSmb(&j.creds),
             j.from_share,
@@ -657,8 +694,9 @@ fn nowMs(io: std.Io) i64 {
     return std.Io.Clock.real.now(io).toMilliseconds();
 }
 
-pub fn serve(port: u16, trash_root: []const u8) !void {
+pub fn serve(port: u16, trash_root: []const u8, legacy_shares: []const u8) !void {
     trash_root_path = trash_root;
+    legacy_safe_shares = legacy_shares;
     const io = std.Io.Threaded.global_single_threaded.io();
     var addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
     var server = try addr.listen(io, .{ .kernel_backlog = 16 });
@@ -809,6 +847,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.Conflict => return respondError(req, alloc, .conflict, "conflict"),
         error.UnsupportedStreams => return respondError(req, alloc, .conflict, "alternate data streams cannot be safely preserved"),
         error.StreamCheckFailed => return respondError(req, alloc, .bad_gateway, "could not verify SMB data streams"),
+        error.UnsafeDirectoryServer => return respondError(req, alloc, .conflict, "server cannot safely identify links; see legacy share configuration"),
         error.OutOfMemory, error.Unavailable, error.Cancelled => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }
@@ -1286,24 +1325,32 @@ fn handleRename(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
 fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
-    const creds = switch (authRequest(req, io, alloc)) {
-        .ok => |a| a.creds,
+    const auth = switch (authRequest(req, io, alloc)) {
+        .ok => |a| a,
         .unauthorized => return respondError(req, alloc, .unauthorized, "unauthorized"),
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
+    const creds = auth.creds;
     defer if (creds.password.len > 0) zeroize(creds.password);
     const body = switch (readBodyChecked(req, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
     };
-    const Req = struct { share: []const u8, path: []const u8 };
+    const Req = struct { share: []const u8, path: []const u8, is_dir: ?bool = null };
     var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
         return respondError(req, alloc, .bad_request, "bad request");
     defer parsed.deinit();
 
     var id_bytes: [16]u8 = undefined;
     io.randomSecure(&id_bytes) catch return respondError(req, alloc, .bad_gateway, "request failed");
+    const is_dir = parsed.value.is_dir orelse (smb.statPath(alloc, toSmb(&creds), parsed.value.share, parsed.value.path) catch |err| return respondSmbError(req, alloc, err)).is_dir;
+    if (is_dir) {
+        const cp = smb.validatePublicPath(alloc, parsed.value.path) catch return respondError(req, alloc, .bad_request, "bad request");
+        if (cp.len == 0) return respondError(req, alloc, .bad_request, "bad request");
+        const job = allocJob(id_bytes, auth.token, creds, parsed.value.share, cp, "", "", .trash_dir, nowMs(io)) catch return respondError(req, alloc, .bad_gateway, "request failed");
+        return enqueueJob(req, io, alloc, job);
+    }
     const deleted_at = formatIsoUtc(alloc, std.Io.Clock.real.now(io).toSeconds()) catch
         return respondError(req, alloc, .bad_gateway, "request failed");
     const deleted_by = deletedByField(alloc, &creds) catch
@@ -1483,10 +1530,16 @@ fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
     var id_bytes: [16]u8 = undefined;
     io.randomSecure(&id_bytes) catch return respondError(req, alloc, .bad_gateway, "request failed");
     const created_ms = nowMs(io);
-    const kind: smb.CopyKind = if (from_info.is_dir) .dir else .file;
+    const kind: JobKind = if (from_info.is_dir) .dir else .file;
     const job = allocJob(id_bytes, owner, creds, r.from_share, from_cp, r.to_share, to_cp, kind, created_ms) catch
         return respondError(req, alloc, .bad_gateway, "request failed");
 
+    return enqueueJob(req, io, alloc, job);
+}
+
+fn enqueueJob(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, job: *Job) !void {
+    const id_bytes = job.id;
+    const owner = job.owner;
     const InsertResult = enum { ok, saturated, oom, unauthorized, no_workers };
     var insert_result: InsertResult = .ok;
     var free_job = true;

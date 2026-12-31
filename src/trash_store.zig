@@ -138,6 +138,7 @@ pub const Metadata = struct {
     deleted_at: []const u8,
     deleted_by: []const u8,
     size: u64 = 0,
+    is_dir: bool = false,
     sha256: [64]u8 = @splat(0),
 };
 

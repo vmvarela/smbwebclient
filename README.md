@@ -91,7 +91,13 @@ source is not deleted. Files with additional or unverifiable data streams are
 rejected. Some SMB servers (including older Samba) expose symbolic links as
 ordinary files. Such links cannot be reliably identified by SMB attributes or
 file IDs; the local copy may contain the linked file rather than the link.
-Recursive directory deletion is not enabled.
+Directory deletion uses a verified local archive and runs as a background job.
+Servers must report reparse-point support. For older Samba with link traversal
+disabled, the administrator can explicitly list trusted shares in
+`SMBWEBCLIENT_LEGACY_SAFE_SHARES` (comma-separated `server[:port]/share`, exact
+share names, no wildcards). Configure `follow symlinks = no` on each listed
+share or inherit it from global Samba settings, verify its effective value,
+and reconnect after changes. Never list a share that follows links.
 Restores never overwrite existing files and use the
 permissions of the destination; original ACLs may not be retained. Old remote
 `.smbwebclient-trash` directories are not migrated or purged automatically.
