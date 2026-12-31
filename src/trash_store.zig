@@ -33,19 +33,58 @@ pub fn openPrivateRoot(io: Io, path: []const u8) !Io.Dir {
     if (!Io.Dir.path.isAbsolute(path)) return error.InvalidPath;
     const cwd = Io.Dir.cwd();
     const created = (try cwd.createDirPathStatus(io, path, dirPermissions())) == .created;
-    return checkedDir(cwd, io, path, created);
+    const dir = try checkedDir(cwd, io, path, created);
+    errdefer dir.close(io);
+    if (created) {
+        var parent = Io.Dir.path.dirname(path);
+        while (parent) |name| : (parent = Io.Dir.path.dirname(name)) {
+            const opened = try cwd.openDir(io, name, .{ .iterate = true });
+            defer opened.close(io);
+            try syncDir(opened, io);
+        }
+    }
+    return dir;
 }
 
-pub fn openScope(root: Io.Dir, io: Io, key: [64]u8) !Io.Dir {
-    // The key must be generated from the authenticated identity, not user input.
+fn privateChild(root: Io.Dir, io: Io, key: []const u8) !Io.Dir {
     const created = blk: {
-        root.createDir(io, &key, dirPermissions()) catch |err| {
+        root.createDir(io, key, dirPermissions()) catch |err| {
             if (err == error.PathAlreadyExists) break :blk false;
             return err;
         };
         break :blk true;
     };
-    return checkedDir(root, io, &key, created);
+    const dir = try checkedDir(root, io, key, created);
+    errdefer dir.close(io);
+    if (created) try syncDir(root, io);
+    return dir;
+}
+
+// ASCII labels keep the host filesystem independent of SMB name rules.
+fn label(allocator: std.mem.Allocator, name: []const u8, suffix: []const u8) ![]u8 {
+    var slug: [32]u8 = undefined;
+    const n = @min(name.len, slug.len);
+    for (name[0..n], 0..) |ch, i| {
+        slug[i] = if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.') ch else '_';
+    }
+    return std.fmt.allocPrint(allocator, "x-{s}-{s}", .{ slug[0..n], suffix });
+}
+
+pub fn openScope(root: Io.Dir, io: Io, allocator: std.mem.Allocator, server: []const u8, guid: []const u8, share: []const u8, domain: []const u8, user: []const u8) !Io.Dir {
+    var current = root;
+    var owned = false;
+    defer if (owned) current.close(io);
+    for ([_][]const u8{ server, share, domain, user }, 0..) |part, i| {
+        const hash = if (i == 0) scopeKey(server, guid, "") else scopeKey(part, "", "");
+        const name = try label(allocator, part, hash[0..32]);
+        defer allocator.free(name);
+        const next = try privateChild(current, io, name);
+        if (owned) current.close(io);
+        current = next;
+        owned = true;
+    }
+    owned = false;
+    return current;
 }
 
 fn checkedDir(parent: Io.Dir, io: Io, name: []const u8, created: bool) !Io.Dir {
@@ -73,8 +112,9 @@ pub const Metadata = struct {
 };
 
 pub fn validId(id: []const u8) bool {
-    if (id.len != 32) return false;
-    for (id) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    if (id.len < 35 or id.len > 67 or !std.mem.startsWith(u8, id, "x-") or id[id.len - 33] != '-') return false;
+    for (id[2 .. id.len - 33]) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return false;
+    for (id[id.len - 32 ..]) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
     return true;
 }
 
@@ -95,7 +135,7 @@ pub fn openEntry(scope: Io.Dir, io: Io, allocator: std.mem.Allocator, id: []cons
     errdefer dir.close(io);
     const ready_file = try dir.openFile(io, "ready", .{ .follow_symlinks = false, .allow_directory = false });
     ready_file.close(io);
-    const meta_file = try dir.openFile(io, "metadata", .{ .follow_symlinks = false, .allow_directory = false });
+    const meta_file = try dir.openFile(io, "metadata.json", .{ .follow_symlinks = false, .allow_directory = false });
     defer meta_file.close(io);
     const size = (try meta_file.stat(io)).size;
     if (size > 32 * 1024) return error.InvalidMetadata;
@@ -115,7 +155,7 @@ pub fn purgeEntry(scope: Io.Dir, io: Io, id: []const u8) !void {
     {
         const dir = try checkedDir(scope, io, id, false);
         defer dir.close(io);
-        for ([_][]const u8{ "payload", "metadata", "ready" }) |name| {
+        for ([_][]const u8{ "payload", "metadata.json", "ready" }) |name| {
             dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
         }
     }
@@ -128,28 +168,32 @@ pub fn purgeEntry(scope: Io.Dir, io: Io, id: []const u8) !void {
 pub const Stage = struct {
     parent: Io.Dir,
     dir: Io.Dir,
-    name: [32]u8,
+    name: []u8,
+    allocator: std.mem.Allocator,
     payload: Io.File,
     ready: bool = false,
 
-    pub fn begin(parent: Io.Dir, io: Io, id: [16]u8) !Stage {
-        const name = std.fmt.bytesToHex(id, .lower);
-        try parent.createDir(io, &name, dirPermissions());
-        errdefer parent.deleteDir(io, &name) catch {};
-        const dir = try checkedDir(parent, io, &name, true);
+    pub fn begin(parent: Io.Dir, io: Io, allocator: std.mem.Allocator, id: [16]u8, basename: []const u8) !Stage {
+        const hex = std.fmt.bytesToHex(id, .lower);
+        const name = try label(allocator, basename, &hex);
+        errdefer allocator.free(name);
+        try parent.createDir(io, name, dirPermissions());
+        errdefer parent.deleteDir(io, name) catch {};
+        const dir = try checkedDir(parent, io, name, true);
         errdefer dir.close(io);
         const payload = try dir.createFile(io, "payload", .{ .read = true, .exclusive = true, .permissions = filePermissions() });
-        return .{ .parent = parent, .dir = dir, .name = name, .payload = payload };
+        return .{ .parent = parent, .dir = dir, .name = name, .allocator = allocator, .payload = payload };
     }
 
     pub fn deinit(self: *Stage, io: Io) void {
         self.payload.close(io);
         if (!self.ready) {
             self.dir.deleteFile(io, "payload") catch {};
-            self.dir.deleteFile(io, "metadata") catch {};
+            self.dir.deleteFile(io, "metadata.json") catch {};
         }
         self.dir.close(io);
-        if (!self.ready) self.parent.deleteDir(io, &self.name) catch {};
+        if (!self.ready) self.parent.deleteDir(io, self.name) catch {};
+        self.allocator.free(self.name);
     }
 
     pub fn commit(self: *Stage, io: Io, allocator: std.mem.Allocator, expected_size: u64, expected_digest: [32]u8, meta: Metadata) !void {
@@ -173,7 +217,7 @@ pub const Stage = struct {
         const encoded = try std.json.Stringify.valueAlloc(allocator, metadata, .{});
         defer allocator.free(encoded);
         {
-            const file = try self.dir.createFile(io, "metadata", .{ .exclusive = true, .permissions = filePermissions() });
+            const file = try self.dir.createFile(io, "metadata.json", .{ .exclusive = true, .permissions = filePermissions() });
             defer file.close(io);
             try file.writeStreamingAll(io, encoded);
             try file.sync(io);
@@ -203,29 +247,31 @@ test "only a verified local capture can become ready" {
     var hash: [32]u8 = undefined;
     Sha256.hash("hello", &hash, .{});
     {
-        var stage = try Stage.begin(tmp.dir, io, @splat(1));
+        var stage = try Stage.begin(tmp.dir, io, std.testing.allocator, @splat(1), "sample");
         defer stage.deinit(io);
         try stage.payload.writeStreamingAll(io, "wrong");
         try std.testing.expectError(error.IncompleteCopy, stage.commit(io, std.testing.allocator, 5, hash, .{ .original_path = "sample", .deleted_at = "now", .deleted_by = "alice" }));
         try std.testing.expect(!stage.ready);
     }
-    const rejected = std.fmt.bytesToHex(@as([16]u8, @splat(1)), .lower);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, &rejected, .{}));
-    const accepted = std.fmt.bytesToHex(@as([16]u8, @splat(2)), .lower);
+    const rejected = try label(std.testing.allocator, "sample", &std.fmt.bytesToHex(@as([16]u8, @splat(1)), .lower));
+    defer std.testing.allocator.free(rejected);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, rejected, .{}));
+    const accepted = try label(std.testing.allocator, "sample", &std.fmt.bytesToHex(@as([16]u8, @splat(2)), .lower));
+    defer std.testing.allocator.free(accepted);
     {
-        var stage = try Stage.begin(tmp.dir, io, @splat(2));
+        var stage = try Stage.begin(tmp.dir, io, std.testing.allocator, @splat(2), "sample");
         defer stage.deinit(io);
         try stage.payload.writeStreamingAll(io, "hello");
         try stage.commit(io, std.testing.allocator, 5, hash, .{ .original_path = "sample", .deleted_at = "now", .deleted_by = "alice" });
         try std.testing.expect(stage.ready);
     }
-    const entry = try tmp.dir.openDir(io, &accepted, .{ .follow_symlinks = false });
+    const entry = try tmp.dir.openDir(io, accepted, .{ .follow_symlinks = false });
     defer entry.close(io);
     try std.testing.expectEqual(@as(u64, 5), (try entry.statFile(io, "payload", .{})).size);
     _ = try entry.statFile(io, "ready", .{});
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const recovered = try openEntry(tmp.dir, io, arena.allocator(), &accepted);
+    const recovered = try openEntry(tmp.dir, io, arena.allocator(), accepted);
     defer recovered.close(io);
     try std.testing.expectEqualStrings("sample", recovered.metadata.original_path);
     try std.testing.expectEqual(@as(u64, 5), recovered.metadata.size);
@@ -241,9 +287,9 @@ test "private directory rejects broad Unix permissions and isolates namespaces" 
     defer shared.close(io);
     try shared.setPermissions(io, .fromMode(0o755));
     try std.testing.expectError(error.UnsafePermissions, checkedDir(tmp.dir, io, "shared", false));
-    const a = try openScope(tmp.dir, io, scopeKey("server", "alice", "share"));
+    const a = try openScope(tmp.dir, io, std.testing.allocator, "server", "guid", "share", "domain", "alice");
     defer a.close(io);
-    const b = try openScope(tmp.dir, io, scopeKey("server", "bob", "share"));
+    const b = try openScope(tmp.dir, io, std.testing.allocator, "server", "guid", "share", "domain", "bob");
     defer b.close(io);
     const file = try a.createFile(io, "sentinel", .{ .exclusive = true, .permissions = filePermissions() });
     file.close(io);

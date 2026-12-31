@@ -70,6 +70,28 @@ directly to the network. For HTTPS, terminate TLS in an external reverse proxy
 (including its real-origin caveat). Samba server compatibility notes are in
 [docs/compat-matrix.md](docs/compat-matrix.md).
 
+### Recoverable trash (file phase)
+
+Deleted files are captured and verified locally before removal from the SMB
+share. The local trash uses a private directory on the machine running the
+client. Set `SMBWEBCLIENT_TRASH_DIR` to an absolute path on a local filesystem;
+by default it uses `$HOME/.local/state/smbwebclient/trash` (Linux and FreeBSD),
+`$HOME/Library/Application Support/smbwebclient/trash` (macOS), or
+`%LOCALAPPDATA%/smbwebclient/trash` (Windows). The directory is created with
+restrictive permissions; the process account and host administrators are trusted.
+
+The trash is scoped to the signed SMB connection's server, share, account and
+domain, independently of password changes. A reassigned or remapped account
+identifier can inherit its former trash: administrators must clear or segregate
+that data before reusing identifiers. The layout uses bounded readable names and
+unique IDs, with a `metadata.json` storing the original path and digest. Keep
+an eye on available disk space; files over 512 MiB are not captured in this file
+phase. If the private storage or complete verified capture is unavailable, the
+source is not deleted. Restores never overwrite existing files and use the
+permissions of the destination; original ACLs may not be retained. Old remote
+`.smbwebclient-trash` directories are not migrated or purged automatically.
+Recoverable directory deletion remains part of the unfinished second phase.
+
 ## Build from source
 
 Requires Zig 0.17.1.

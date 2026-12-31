@@ -77,6 +77,7 @@
       restoreNamed: 'Restaurar {name}',
       purge: 'Eliminar definitivo',
       purgeNamed: 'Eliminar definitivamente {name}',
+      restoreConfirm: '¿Restaurar «{name}»? El archivo heredará los permisos del directorio de destino; los originales podrían no conservarse.',
       purgeConfirm: '¿Eliminar definitivamente «{name}»? Esta acción no se puede deshacer.',
       forward: 'Adelante',
       up: 'Subir un nivel',
@@ -214,6 +215,7 @@
       restoreNamed: 'Restore {name}',
       purge: 'Delete forever',
       purgeNamed: 'Delete {name} forever',
+      restoreConfirm: 'Restore \"{name}\"? The file will inherit the destination permissions; its original permissions may not be retained.',
       purgeConfirm: 'Delete "{name}" forever? This cannot be undone.',
       forward: 'Forward',
       up: 'Up one level',
@@ -1631,6 +1633,7 @@
 
   async function restoreEntry(entry, share) {
     if (busy || entry.incomplete) return;
+    if (!window.confirm(t('restoreConfirm', { name: entry.original_path }))) return;
     if (await runPost('/api/trash/restore', { share, id: entry.id })) {
       await loadList();
       await loadTrash();

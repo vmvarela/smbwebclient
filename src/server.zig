@@ -175,6 +175,7 @@ const SessionStore = struct {
 
 var sessions: SessionStore = .{};
 // Single mutex serializing delete/restore/purge handlers (frozen pass 2).
+var trash_root_path: []const u8 = "";
 var trash_mu: std.Io.Mutex = .init;
 
 const login_max_failures: u32 = 5;
@@ -654,7 +655,8 @@ fn nowMs(io: std.Io) i64 {
     return std.Io.Clock.real.now(io).toMilliseconds();
 }
 
-pub fn serve(port: u16) !void {
+pub fn serve(port: u16, trash_root: []const u8) !void {
+    trash_root_path = trash_root;
     const io = std.Io.Threaded.global_single_threaded.io();
     var addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
     var server = try addr.listen(io, .{ .kernel_backlog = 16 });
@@ -1298,24 +1300,22 @@ fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
 
     var id_bytes: [16]u8 = undefined;
     io.randomSecure(&id_bytes) catch return respondError(req, alloc, .bad_gateway, "request failed");
-    const id = std.fmt.bytesToHex(id_bytes, .lower);
     const deleted_at = formatIsoUtc(alloc, std.Io.Clock.real.now(io).toSeconds()) catch
         return respondError(req, alloc, .bad_gateway, "request failed");
     const deleted_by = deletedByField(alloc, &creds) catch
         return respondError(req, alloc, .bad_gateway, "request failed");
 
-    var op_err: ?smb.Error = null;
-    {
-        trash_mu.lockUncancelable(io);
-        defer trash_mu.unlock(io);
-        smb.delete(alloc, toSmb(&creds), parsed.value.share, parsed.value.path, id[0..], deleted_at, deleted_by) catch |err| {
-            op_err = err;
-        };
-    }
-    if (op_err) |err| return respondSmbError(req, alloc, err);
-
+    var progress: smb.Progress = .{};
+    const cancel: std.atomic.Value(bool) = .init(false);
+    trash_mu.lockUncancelable(io);
+    defer trash_mu.unlock(io);
+    const id = smb.captureFile(alloc, io, toSmb(&creds), parsed.value.share, parsed.value.path, trash_root_path, id_bytes, .{
+        .original_path = "",
+        .deleted_at = deleted_at,
+        .deleted_by = deleted_by,
+    }, max_upload_bytes, &progress, &cancel) catch |err| return respondSmbError(req, alloc, err);
     const Resp = struct { ok: bool, id: []const u8 };
-    return respondJson(req, alloc, .ok, Resp{ .ok = true, .id = id[0..] });
+    return respondJson(req, alloc, .ok, Resp{ .ok = true, .id = id });
 }
 
 fn handleTrashList(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
@@ -1328,7 +1328,7 @@ fn handleTrashList(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.All
     defer if (creds.password.len > 0) zeroize(creds.password);
     const share = (queryParam(alloc, query, "share") catch return respondError(req, alloc, .bad_request, "bad request")) orelse
         return respondError(req, alloc, .bad_request, "bad request");
-    const entries = smb.trashList(alloc, toSmb(&creds), share) catch |err|
+    const entries = smb.trashList(alloc, io, toSmb(&creds), share, trash_root_path) catch |err|
         return respondSmbError(req, alloc, err);
     const Resp = struct { entries: []const smb.TrashEntry };
     return respondJson(req, alloc, .ok, Resp{ .entries = entries });
@@ -1358,7 +1358,7 @@ fn handleTrashRestore(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.
     {
         trash_mu.lockUncancelable(io);
         defer trash_mu.unlock(io);
-        smb.restore(alloc, toSmb(&creds), parsed.value.share, parsed.value.id) catch |err| {
+        smb.restore(alloc, io, toSmb(&creds), parsed.value.share, trash_root_path, parsed.value.id) catch |err| {
             op_err = err;
         };
     }
@@ -1391,7 +1391,7 @@ fn handleTrashPurge(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
     {
         trash_mu.lockUncancelable(io);
         defer trash_mu.unlock(io);
-        smb.purge(alloc, toSmb(&creds), parsed.value.share, parsed.value.id) catch |err| {
+        smb.purge(alloc, io, toSmb(&creds), parsed.value.share, trash_root_path, parsed.value.id) catch |err| {
             op_err = err;
         };
     }

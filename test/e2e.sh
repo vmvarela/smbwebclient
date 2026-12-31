@@ -320,7 +320,7 @@ if [ -z "$PORT" ]; then
 fi
 [ -n "$PORT" ] || fatal "no hay puerto libre para el servidor"
 BASE="http://127.0.0.1:$PORT"
-SMBWEBCLIENT_PORT="$PORT" "$SERVER_BIN" serve >"$TMP/server.log" 2>&1 &
+SMBWEBCLIENT_PORT="$PORT" SMBWEBCLIENT_TRASH_DIR="$TMP/trash" "$SERVER_BIN" serve >"$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 server_ok=0
 deadline=$(( $(date +%s) + 10 ))
@@ -721,161 +721,67 @@ s4_logout_in_progress() {
   esac
 }
 
-s5_partial_purge() {
-  local f="$TMP/s5-keep.txt" id purge_code entry halive
-  if ! do_login; then
-    fail S5 "login HTTP $HTTP_CODE"
-    return
-  fi
+s5_directory_safe_until_phase_two() {
+  local f="$TMP/s5-keep.txt"
+  do_login || { fail S5 "login failed"; return; }
   printf 's5 keep payload\n' >"$f"
   api_mkdir dst s5-tree
-  if [ "$HTTP_CODE" != "200" ]; then fail S5 "mkdir s5-tree HTTP $HTTP_CODE"; return; fi
-  api_mkdir dst s5-tree/s5-sub
-  if [ "$HTTP_CODE" != "200" ]; then fail S5 "mkdir s5-sub HTTP $HTTP_CODE"; return; fi
-  upload dst s5-tree/s5-sub keep.txt "$f"
-  if [ "$HTTP_CODE" != "200" ]; then fail S5 "upload keep.txt HTTP $HTTP_CODE"; return; fi
-
+  [ "$HTTP_CODE" = "200" ] || { fail S5 "mkdir failed"; return; }
+  upload dst s5-tree keep.txt "$f"
+  [ "$HTTP_CODE" = "200" ] || { fail S5 "upload failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-tree"}'
-  if [ "$HTTP_CODE" != "200" ]; then
-    fail S5 "delete s5-tree HTTP $HTTP_CODE"
-    return
-  fi
-  id=$(json_string id "$HTTP_BODY")
-  [ -n "$id" ] || { fail S5 "delete sin id"; return; }
-
-  if ! container_sh "chmod 0555 '/shares/dst/.smbwebclient-trash/$id/s5-sub'"; then
-    fail S5 "no se pudo aplicar chmod 0555 al payload"
-    return
-  fi
-  call POST /api/trash/purge "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\"}"
-  purge_code=$HTTP_CODE
-  if [ "$purge_code" = "200" ]; then
-    # Fixture ignores chmod (e.g. force user root): explicit skip, no false PASS.
-    skip S5 "chmod 0555 no muerde en el fixture (purge devolvió 200); config Samba/FS efectiva como root"
-    return
-  fi
-  if [ "$purge_code" = "000" ]; then
-    fail S5 "purge sin respuesta HTTP"
-    return
-  fi
-
-  call GET "/api/trash?share=dst" "$TOKEN"
-  entry=$(trash_entry "$HTTP_BODY" "$id")
-  if [ "$HTTP_CODE" != "200" ] || [ -z "$entry" ]; then
-    fail S5 "entrada ausente en trashList tras purga parcial"
-    return
-  fi
-  if ! printf '%s' "$entry" | grep -Fq '"incomplete":true'; then
-    fail S5 "trashList no marca incomplete:true tras purga parcial"
-    return
-  fi
-
-  call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\"}"
-  if [ "$HTTP_CODE" != "502" ]; then
-    fail S5 "restore de entrada incompleta HTTP $HTTP_CODE (esperado 502)"
-    return
-  fi
-  call GET "/api/list?share=dst&path=" "$TOKEN"
-  if [ "$HTTP_CODE" = "200" ] && api_list_has_name "$HTTP_BODY" "s5-tree"; then
-    fail S5 "restore incompleto dejó s5-tree visible"
-    return
-  fi
-
-  if ! container_sh "chmod 0755 '/shares/dst/.smbwebclient-trash/$id/s5-sub'"; then
-    fail S5 "no se pudo restaurar chmod del payload"
-    return
-  fi
-  call POST /api/trash/purge "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\"}"
-  if [ "$HTTP_CODE" != "200" ]; then
-    fail S5 "purge tras restaurar permisos HTTP $HTTP_CODE"
-    return
-  fi
-  call GET "/api/trash?share=dst" "$TOKEN"
-  halive=$(trash_entry "$HTTP_BODY" "$id")
-  if [ "$HTTP_CODE" != "200" ] || [ -n "$halive" ]; then
-    fail S5 "entrada sigue en papelera tras purge final"
-    return
-  fi
+  [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "000" ] || { fail S5 "directory deletion must fail safely pending phase two"; return; }
+  download dst s5-tree%2Fkeep.txt "$TMP/s5-out"
+  [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s5-out" || { fail S5 "directory content lost"; return; }
   pass S5
 }
 
-s6_trashlist_honest() {
-  local f="$TMP/s6-file.txt" id sidecar
-  if ! do_login; then
-    fail S6 "login HTTP $HTTP_CODE"
-    return
-  fi
-  printf 's6 sidecar fixture\n' >"$f"
+s6_trash_isolation() {
+  local f="$TMP/s6-file.txt" id owner other other_pw
+  do_login || { fail S6 "login failed"; return; }
+  owner=$TOKEN
+  printf 's6 private content\n' >"$f"
   upload dst "" s6-file.txt "$f"
-  if [ "$HTTP_CODE" != "200" ]; then fail S6 "upload HTTP $HTTP_CODE"; return; fi
-  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s6-file.txt"}'
-  if [ "$HTTP_CODE" != "200" ]; then fail S6 "delete HTTP $HTTP_CODE"; return; fi
+  [ "$HTTP_CODE" = "200" ] || { fail S6 "upload failed"; return; }
+  call POST /api/delete "$owner" '{"share":"dst","path":"s6-file.txt"}'
+  [ "$HTTP_CODE" = "200" ] || { fail S6 "delete HTTP $HTTP_CODE"; return; }
   id=$(json_string id "$HTTP_BODY")
-  sidecar="/shares/dst/.smbwebclient-trash/$id.json"
-  if ! container_sh "chmod 0000 '$sidecar'"; then
-    fail S6 "chmod 0000 sidecar fallo"
-    return
-  fi
-  call GET "/api/trash?share=dst" "$TOKEN"
-  if [ "$HTTP_CODE" = "200" ]; then
-    fail S6 "trashList con sidecar ilegible HTTP $HTTP_CODE (esperado error, no 200 vacío)"
-    return
-  fi
-  if ! container_sh "chmod 0644 '$sidecar'"; then
-    fail S6 "restaurar permisos sidecar fallo"
-    return
-  fi
-  call GET "/api/trash?share=dst" "$TOKEN"
-  if [ "$HTTP_CODE" != "200" ] || [ -z "$(trash_entry "$HTTP_BODY" "$id")" ]; then
-    fail S6 "trashList tras restaurar permisos no devuelve la entrada"
-    return
-  fi
-  call POST /api/trash/purge "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\"}"
-  if [ "$HTTP_CODE" != "200" ]; then
-    fail S6 "purge de limpieza HTTP $HTTP_CODE"
-    return
-  fi
+  other=bob; other_pw=$bob_pw
+  if [ "$E2E_USER" = bob ]; then other=alice; other_pw=$alice_pw; fi
+  call POST /api/login "" "{\"server\":\"$SMB_SERVER\",\"domain\":\"\",\"user\":\"$other\",\"password\":\"$(json_escape "$other_pw")\"}"
+  [ "$HTTP_CODE" = "200" ] || { fail S6 "other account login failed"; return; }
+  TOKEN=$(json_string token "$HTTP_BODY")
+  call GET '/api/trash?share=dst' "$TOKEN"
+  [ "$HTTP_CODE" = "200" ] && [ -z "$(trash_entry "$HTTP_BODY" "$id")" ] || { fail S6 "other account sees private trash"; return; }
+  for op in restore purge; do
+    call POST "/api/trash/$op" "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\"}"
+    [ "$HTTP_CODE" = "404" ] || { fail S6 "other account $op HTTP $HTTP_CODE"; return; }
+  done
+  TOKEN=$owner
+  call GET '/api/trash?share=src' "$TOKEN"
+  [ "$HTTP_CODE" = "200" ] && [ -z "$(trash_entry "$HTTP_BODY" "$id")" ] || { fail S6 "cross-share access"; return; }
+  local original_pw=$E2E_PASS rotated=rotation-test-password
+  printf '%s\n%s\n' "$rotated" "$rotated" | docker exec -i "$CID" smbpasswd -s "$E2E_USER" >/dev/null || { fail S6 "password rotation failed"; return; }
+  E2E_PASS=$rotated
+  do_login || { fail S6 "login after rotation failed"; return; }
+  owner=$TOKEN
+  call GET '/api/trash?share=dst' "$owner"
+  [ "$HTTP_CODE" = "200" ] && [ -n "$(trash_entry "$HTTP_BODY" "$id")" ] || { fail S6 "trash lost after password rotation"; return; }
+  call POST /api/trash/restore "$owner" "{\"share\":\"dst\",\"id\":\"$id\"}"
+  [ "$HTTP_CODE" = "200" ] || { fail S6 "owner restore HTTP $HTTP_CODE"; return; }
+  download dst s6-file.txt "$TMP/s6-out"
+  [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s6-out" || { fail S6 "restored content mismatch"; return; }
+  printf '%s\n%s\n' "$original_pw" "$original_pw" | docker exec -i "$CID" smbpasswd -s "$E2E_USER" >/dev/null || { fail S6 "password reset failed"; return; }
+  E2E_PASS=$original_pw
   pass S6
 }
 
-s7_sidecar_v1_compat() {
-  local f="$TMP/s7-file.txt" id sidecar_json entry
-  if ! do_login; then
-    fail S7 "login HTTP $HTTP_CODE"
-    return
-  fi
-  printf 's7 v1 sidecar without marker\n' >"$f"
-  upload dst "" s7-file.txt "$f"
-  if [ "$HTTP_CODE" != "200" ]; then fail S7 "upload HTTP $HTTP_CODE"; return; fi
-  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s7-file.txt"}'
-  if [ "$HTTP_CODE" != "200" ]; then fail S7 "delete HTTP $HTTP_CODE"; return; fi
-  id=$(json_string id "$HTTP_BODY")
-  if ! container_sh "test -f '/shares/dst/.smbwebclient-trash/$id.json' && test ! -e '/shares/dst/.smbwebclient-trash/$id.incomplete'"; then
-    fail S7 "sidecar v1 sin marcador no presente o marcador inesperado"
-    return
-  fi
-  sidecar_json=$(docker exec "$CID" cat "/shares/dst/.smbwebclient-trash/$id.json" 2>/dev/null || true)
-  if ! printf '%s' "$sidecar_json" | grep -Fq '"version":1'; then
-    fail S7 "sidecar v1 ausente o version distinta"
-    return
-  fi
-  call GET "/api/trash?share=dst" "$TOKEN"
-  entry=$(trash_entry "$HTTP_BODY" "$id")
-  if [ "$HTTP_CODE" != "200" ] || [ -z "$entry" ] ||
-     ! printf '%s' "$entry" | grep -Fq '"incomplete":false'; then
-    fail S7 "trashList no devuelve incomplete:false para sidecar v1 sin marcador"
-    return
-  fi
-  call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\"}"
-  if [ "$HTTP_CODE" != "200" ]; then
-    fail S7 "restore de sidecar v1 HTTP $HTTP_CODE"
-    return
-  fi
-  call GET "/api/list?share=dst&path=" "$TOKEN"
-  if [ "$HTTP_CODE" != "200" ] || ! api_list_has_name "$HTTP_BODY" "s7-file.txt"; then
-    fail S7 "s7-file.txt no reaparece tras restore"
-    return
-  fi
+s7_legacy_trash_preserved() {
+  do_login || { fail S7 "login failed"; return; }
+  container_sh 'mkdir -p /shares/dst/.smbwebclient-trash && printf legacy > /shares/dst/.smbwebclient-trash/keep' || { fail S7 "legacy fixture failed"; return; }
+  call GET '/api/trash?share=dst' "$TOKEN"
+  [ "$HTTP_CODE" = "200" ] && ! printf '%s' "$HTTP_BODY" | grep -q 'keep' || { fail S7 "legacy contents exposed"; return; }
+  container_sh 'test "$(cat /shares/dst/.smbwebclient-trash/keep)" = legacy' || { fail S7 "legacy contents modified"; return; }
   pass S7
 }
 
@@ -919,9 +825,9 @@ s1_copy_file
 s2_copy_dir
 s3_cancel_dir
 s4_logout_in_progress
-s5_partial_purge
-s6_trashlist_honest
-s7_sidecar_v1_compat
+s5_directory_safe_until_phase_two
+s6_trash_isolation
+s7_legacy_trash_preserved
 s8_slow_idle
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
