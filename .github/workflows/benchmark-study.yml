@@ -5,6 +5,7 @@ on:
     branches: [bench/upload-profile]
     paths:
       - test/benchmark/**
+      - src/**
       - .github/workflows/benchmark-study.yml
 
 permissions:

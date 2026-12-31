@@ -405,7 +405,7 @@ pub const UploadFile = struct {
         const b = std.Io.Clock.real.now(io).toMilliseconds();
         if (lib.smb2_fstat(ctx, fh, &st) < 0 or st.smb2_type == lib.SMB2_TYPE_DIRECTORY or
             st.smb2_size != expected_size) return error.Unavailable;
-        const c = std.Io.Clock.real.now(io).toMilliseconds();
+        const after_stat = std.Io.Clock.real.now(io).toMilliseconds();
         publication_attempted = true;
         const rc = lib.smbwebclient_restore_rename(&self.ctx, fh, self.dest_z.ptr);
         if (rc < 0) return if (self.ctx) |c| lib.mapStatus(rc, c) else error.Unavailable;
@@ -419,7 +419,7 @@ pub const UploadFile = struct {
         const crc = lib.smb2_close(self.ctx.?, fh);
         self.fh = null;
         if (crc < 0) return lib.mapStatus(crc, self.ctx.?);
-        if (expected_digest == null) std.debug.print("UPLOAD_FINISH size={d} flush_ms={d} stat_ms={d} rename_ms={d} close_ms={d}\n", .{ expected_size, b - a, c - b, d - c, std.Io.Clock.real.now(io).toMilliseconds() - d });
+        if (expected_digest == null) std.debug.print("UPLOAD_FINISH size={d} flush_ms={d} stat_ms={d} rename_ms={d} close_ms={d}\n", .{ expected_size, b - a, after_stat - b, d - after_stat, std.Io.Clock.real.now(io).toMilliseconds() - d });
     }
 };
 
