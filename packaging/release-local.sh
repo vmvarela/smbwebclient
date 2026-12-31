@@ -93,7 +93,7 @@ for entry in "${TARGETS[@]}"; do
   if is_optional_target "$triple"; then
     target_log="$TMP_DIST/.target.log"
     if ! { zig build -Dtarget="$triple" -Doptimize=ReleaseSafe -Dversion="$VERSION" &&
-           zig build objects -Dtarget="$triple" -Doptimize=ReleaseSafe; } >"$target_log" 2>&1; then
+           zig build objects -Dtarget="$triple" -Doptimize=ReleaseSafe -Dversion="$VERSION"; } >"$target_log" 2>&1; then
       echo "==> cutting $triple (ReleaseSafe build failed)" >&2
       sed 's/^/    /' "$target_log" >&2
       rm -f -- "$target_log"
@@ -102,11 +102,13 @@ for entry in "${TARGETS[@]}"; do
     rm -f -- "$target_log"
   else
     zig build -Dtarget="$triple" -Doptimize=ReleaseSafe -Dversion="$VERSION"
-    zig build objects -Dtarget="$triple" -Doptimize=ReleaseSafe
+    zig build objects -Dtarget="$triple" -Doptimize=ReleaseSafe -Dversion="$VERSION"
   fi
   bin_name="smbwebclient-$arch-$os$ext"
   cp "zig-out/bin/smbwebclient$ext" "$STAGE/$bin_name"
-  cp zig-out/lib/smbwebclient.o "$STAGE/smbwebclient-$arch-$os.o"
+  relink_ext=o
+  if [ "$os" = windows ]; then relink_ext=a; fi
+  cp "zig-out/lib/smbwebclient.$relink_ext" "$STAGE/smbwebclient-$arch-$os.$relink_ext"
   cp zig-out/lib/libsmb2.a "$STAGE/libsmb2-$arch-$os.a"
   STAGED_BINS+=("$bin_name")
 done
