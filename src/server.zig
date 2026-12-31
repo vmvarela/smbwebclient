@@ -493,6 +493,7 @@ fn jobErrString(err: smb.Error) []const u8 {
         error.NotFound => "not found",
         error.Conflict => "conflict",
         error.UnsupportedStreams => "alternate data streams cannot be safely preserved",
+        error.StreamCheckFailed => "could not verify SMB data streams",
         error.Unavailable, error.OutOfMemory => "bad gateway",
         error.Cancelled => "bad gateway",
     };
@@ -807,6 +808,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.NotFound => return respondError(req, alloc, .not_found, "not found"),
         error.Conflict => return respondError(req, alloc, .conflict, "conflict"),
         error.UnsupportedStreams => return respondError(req, alloc, .conflict, "alternate data streams cannot be safely preserved"),
+        error.StreamCheckFailed => return respondError(req, alloc, .bad_gateway, "could not verify SMB data streams"),
         error.OutOfMemory, error.Unavailable, error.Cancelled => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }

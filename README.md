@@ -91,7 +91,10 @@ source is not deleted. Files with additional or unverifiable data streams are re
 Restores never overwrite existing files and use the
 permissions of the destination; original ACLs may not be retained. Old remote
 `.smbwebclient-trash` directories are not migrated or purged automatically.
-Recoverable directory deletion remains part of the unfinished second phase.
+Interrupted captures can leave uncommitted entry directories without a `ready` marker.
+Administrators can remove those while SMB Web Client is stopped; they are not
+eligible for restoration. Recoverable directory deletion remains part of the
+unfinished second phase.
 
 ## Build from source
 

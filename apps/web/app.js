@@ -51,6 +51,7 @@
       openFolder: 'Abrir carpeta {name}',
       downloadNamed: 'Descargar {name}',
       unsupportedStreams: 'No se puede mover este archivo a la papelera sin perder flujos de datos adicionales.',
+      streamCheckFailed: 'No se pudieron comprobar los flujos de datos del archivo. No se ha borrado.',
       conflict: 'Ya existe algo con ese nombre.',
       upload: 'Subir',
       uploading: 'Subiendo {name}…',
@@ -190,6 +191,7 @@
       openFolder: 'Open folder {name}',
       downloadNamed: 'Download {name}',
       unsupportedStreams: 'This file cannot be moved to trash without safely preserving additional data streams.',
+      streamCheckFailed: 'The file data streams could not be verified. The file was not deleted.',
       conflict: 'Something with that name already exists.',
       upload: 'Upload',
       uploading: 'Uploading {name}…',
@@ -630,6 +632,7 @@
       };
       const msg =
         (data?.error === 'alternate data streams cannot be safely preserved' ? t('unsupportedStreams') : null) ||
+        (data?.error === 'could not verify SMB data streams' ? t('streamCheckFailed') : null) ||
         statusCopy[res.status] ||
         (data && typeof data.error === 'string' && data.error.trim()
           ? data.error

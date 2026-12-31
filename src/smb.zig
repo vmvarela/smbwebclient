@@ -118,6 +118,7 @@ pub const Error = error{
     OutOfMemory,
     Cancelled,
     UnsupportedStreams,
+    StreamCheckFailed,
 };
 
 pub const Creds = struct {
@@ -817,6 +818,12 @@ fn checkCancel(cancel: *const std.atomic.Value(bool)) Error!void {
     if (cancel.load(.acquire)) return error.Cancelled;
 }
 
+fn checkCaptureStreams(ctx: *?*Context, fh: *Fh) Error!void {
+    const rc = smbwebclient_capture_check_streams(ctx, fh);
+    if (rc < 0) return error.StreamCheckFailed;
+    if (rc > 0) return error.UnsupportedStreams;
+}
+
 /// Capture a regular file through a dedicated, signed SMB connection. The
 /// source handle denies concurrent SMB write/delete opens and is the same
 /// handle used for deletion. Local staging must already belong to the caller.
@@ -852,7 +859,7 @@ pub fn captureFile(
     defer if (ctx) |c| if (fh) |f| {
         _ = smb2_close(c, f);
     };
-    if (smbwebclient_capture_check_streams(&ctx, fh.?) < 0) return error.UnsupportedStreams;
+    try checkCaptureStreams(&ctx, fh.?);
     var before: Stat64 = undefined;
     const stat_rc = smb2_fstat(ctx.?, fh.?, &before);
     if (stat_rc < 0) return mapStatus(stat_rc, ctx.?);
@@ -891,7 +898,7 @@ pub fn captureFile(
         after.smb2_ctime != before.smb2_ctime or after.smb2_ctime_nsec != before.smb2_ctime_nsec)
         return error.Unavailable;
     try checkCancel(cancel);
-    if (smbwebclient_capture_check_streams(&ctx, fh.?) < 0) return error.UnsupportedStreams;
+    try checkCaptureStreams(&ctx, fh.?);
     deletion_attempted = true;
     var rejected: c_int = 0;
     if (smbwebclient_capture_delete(&ctx, fh.?, &rejected) < 0) {

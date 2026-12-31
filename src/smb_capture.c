@@ -13,7 +13,7 @@
 #include "libsmb2-raw.h"
 
 struct reply {
-    int done, status;
+    int done, status, extra_streams;
     smb2_file_id id;
     uint32_t attributes;
 };
@@ -39,12 +39,15 @@ static void opened(struct smb2_context *ctx, int status, void *data, void *opaqu
 }
 
 static void streams_checked(struct smb2_context *ctx, int status, void *data, void *opaque) {
+    struct reply *r = opaque;
     if (!status && data) {
         struct smb2_query_info_reply *rep = data;
         struct smb2_file_stream_info *stream = rep->output_buffer;
-        if (!stream || stream->next_entry_offset ||
-            (stream->stream_name_length && (!stream->stream_name || strcmp(stream->stream_name, "::$DATA"))))
-            status = SMB2_STATUS_NOT_SUPPORTED;
+        if (!stream || (stream->stream_name_length && !stream->stream_name))
+            status = SMB2_STATUS_UNSUCCESSFUL;
+        else if (stream->next_entry_offset ||
+                 (stream->stream_name_length && strcmp(stream->stream_name, "::$DATA")))
+            r->extra_streams = 1;
         if (stream) smb2_free_data(ctx, stream);
     } else if (!status) {
         status = SMB2_STATUS_UNSUCCESSFUL;
@@ -118,7 +121,8 @@ int smbwebclient_capture_check_streams(struct smb2_context **ctx, struct smb2fh 
     req.file_info_class = SMB2_FILE_STREAM_INFORMATION;
     req.output_buffer_length = 65536;
     memcpy(req.file_id, *smb2_get_file_id(file), sizeof(req.file_id));
-    return exchange(ctx, smb2_cmd_query_info_async(*ctx, &req, streams_checked, &r), &r);
+    int rc = exchange(ctx, smb2_cmd_query_info_async(*ctx, &req, streams_checked, &r), &r);
+    return rc ? rc : r.extra_streams;
 }
 
 int smbwebclient_capture_delete(struct smb2_context **ctx, struct smb2fh *file, int *rejected) {
