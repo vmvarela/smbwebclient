@@ -741,6 +741,7 @@ s5_directory_capture() {
   api_mkdir dst s5-tree/empty
   [ "$HTTP_CODE" = "200" ] || { fail S5 "mkdir empty failed"; return; }
   container_sh 'mkdir /shares/dst/s5-tree/bulk && chmod 0777 /shares/dst/s5-tree/bulk && for n in $(seq 1 1000); do touch "/shares/dst/s5-tree/bulk/$n"; done && chmod 0666 /shares/dst/s5-tree/bulk/*' || { fail S5 "bulk directory fixture failed"; return; }
+  container_sh 'printf unicode > /shares/dst/s5-tree/ñ-文件.txt && chmod 0666 /shares/dst/s5-tree/ñ-文件.txt' || { fail S5 "Unicode fixture failed"; return; }
   upload dst s5-tree keep.txt "$f"
   [ "$HTTP_CODE" = "200" ] || { fail S5 "upload failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-tree","is_dir":true}'
@@ -751,6 +752,7 @@ s5_directory_capture() {
   [ -n "$archive" ] && tar -xOf "$archive" keep.txt >"$TMP/s5-out" && cmp -s "$f" "$TMP/s5-out" || { fail S5 "archive content lost"; return; }
   tar -tvf "$archive" >"$TMP/s5-tar-list" && grep -Eq '^d.* empty/?$' "$TMP/s5-tar-list" || { fail S5 "empty directory lost"; return; }
   [ "$(tar -tf "$archive" | grep -Ec '^bulk/[0-9]+$')" = 1000 ] || { fail S5 "bulk archive entries lost"; return; }
+  [ "$(tar -xOf "$archive" ñ-文件.txt)" = unicode ] || { fail S5 "Unicode name not preserved"; return; }
   call GET '/api/trash?share=dst' "$TOKEN"
   [ "$HTTP_CODE" = "200" ] && printf '%s' "$HTTP_BODY" | grep -q '"original_path":"s5-tree","is_dir":true' || { fail S5 "directory not listed in trash"; return; }
   local id
@@ -767,7 +769,7 @@ s5_directory_capture() {
   [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" 120 && [ "$JOB_STATE" = "done" ] || { fail S5 "restore failed: ${JOB_BODY:-$HTTP_BODY}"; return; }
   download dst s5-tree%2Fkeep.txt "$TMP/s5-restore"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s5-restore" || { fail S5 "restored file differs"; return; }
-  container_sh 'test -d /shares/dst/s5-tree/empty && test "$(find /shares/dst/s5-tree/bulk -type f | wc -l)" = 1000' && [ ! -e "$archive" ] || { fail S5 "restore lost empty folder or retained archive"; return; }
+  container_sh 'test -d /shares/dst/s5-tree/empty && test "$(find /shares/dst/s5-tree/bulk -type f | wc -l)" = 1000 && test "$(cat /shares/dst/s5-tree/ñ-文件.txt)" = unicode' && [ ! -e "$archive" ] || { fail S5 "restore lost empty folder or retained archive"; return; }
   # A server-side symlink may be hidden by follow symlinks=no; the target must survive.
   container_sh 'mkdir /shares/dst/s5-links /shares/dst/s5-important && chmod 0777 /shares/dst/s5-links /shares/dst/s5-important && printf keep > /shares/dst/s5-important/keep && ln -s ../s5-important /shares/dst/s5-links/link' || { fail S5 "directory symlink fixture failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-links","is_dir":true}'
@@ -871,16 +873,16 @@ s7_legacy_trash_preserved() {
   download dst s7-readonly.txt "$TMP/s7-readonly-out"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s7-readonly-out" || { fail S7 "read-only source lost"; return; }
   # Samba may expose POSIX symlinks as ordinary files. The target must survive.
-  upload dst "" s7-link-target.txt "$f"
+  upload src "" s7-link-target.txt "$f"
   [ "$HTTP_CODE" = "200" ] || { fail S7 "symlink target upload failed"; return; }
-  container_sh 'ln -s s7-link-target.txt /shares/dst/s7-link.txt' || { fail S7 "symlink fixture failed"; return; }
-  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s7-link.txt"}'
+  container_sh 'ln -s s7-link-target.txt /shares/src/s7-link.txt' || { fail S7 "symlink fixture failed"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"src","path":"s7-link.txt"}'
   local link_delete_code=$HTTP_CODE
-  download dst s7-link-target.txt "$TMP/s7-link-out"
+  download src s7-link-target.txt "$TMP/s7-link-out"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s7-link-out" || { fail S7 "symlink target lost (delete HTTP $link_delete_code)"; return; }
   [ "$link_delete_code" != "000" ] || { fail S7 "symlink request disconnected"; return; }
   if [ "$link_delete_code" = "200" ]; then
-    container_sh 'test ! -L /shares/dst/s7-link.txt' || { fail S7 "reported deleted symlink still exists"; return; }
+    container_sh 'test ! -L /shares/src/s7-link.txt' || { fail S7 "reported deleted symlink still exists"; return; }
   fi
   pass S7
 }

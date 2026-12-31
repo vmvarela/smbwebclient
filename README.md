@@ -85,9 +85,9 @@ domain, independently of password changes and server restarts. A reassigned serv
 or account can inherit its former trash: administrators must clear or segregate that data
 before reusing identifiers. Keep the same account spelling for case-sensitive servers. The layout uses bounded readable names and
 unique IDs, with a `metadata.json` storing the original path and digest. Keep
-an eye on available disk space; files over 512 MiB are not captured in this file
-phase. If the private storage or complete verified capture is unavailable, the
-source is not deleted. Files with additional or unverifiable data streams are
+an eye on available disk space. Each file is limited to 512 MiB; a directory
+operation is limited to 10,000 entries (including directories) and 64 levels.
+If private storage or verified capture fails, the source is not deleted. Files with additional or unverifiable data streams are
 rejected. Some SMB servers (including older Samba) expose symbolic links as
 ordinary files. Such links cannot be reliably identified by SMB attributes or
 file IDs; the local copy may contain the linked file rather than the link.
@@ -100,7 +100,8 @@ Servers must report reparse-point support. For older Samba with link traversal
 disabled, the administrator can explicitly list trusted shares in
 `SMBWEBCLIENT_LEGACY_SAFE_SHARES` (comma-separated `server[:port]/share`, exact
 share names, no wildcards). Configure `follow symlinks = no` on each listed
-share or inherit it from global Samba settings, verify its effective value,
+share or inherit it from global Samba settings. Verify the effective value on
+the Samba host with `testparm -s --section-name=SHARE --parameter-name="follow symlinks"`
 and reconnect after changes. Never list a share that follows links. If a server
 hides inaccessible children, deletion may be partial: only verified archived
 items are removed, the untouched children remain, and the archive is retained.
@@ -109,9 +110,8 @@ Restores never overwrite existing files and use the
 permissions of the destination; original ACLs may not be retained. Old remote
 `.smbwebclient-trash` directories are not migrated or purged automatically.
 Interrupted captures can leave uncommitted entry directories without a `ready` marker.
-Administrators can remove those while SMB Web Client is stopped; they are not
-eligible for restoration. Recoverable directory deletion remains part of the
-unfinished second phase.
+Administrators can remove those while smbwebclient is stopped; they are not
+eligible for restoration.
 
 ## Build from source
 
