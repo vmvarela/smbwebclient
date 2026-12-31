@@ -76,6 +76,7 @@ extern "c" fn smb2_rename(ctx: *Context, oldpath: [*:0]const u8, newpath: [*:0]c
 extern "c" fn smb2_get_max_write_size(ctx: *Context) u32;
 extern "c" fn smb2_set_sign(ctx: *Context, required: c_int) void;
 extern "c" fn smbwebclient_capture_open(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh) c_int;
+extern "c" fn smbwebclient_capture_check_name(ctx: *?*Context, fh: *Fh, path: [*:0]const u8) c_int;
 extern "c" fn smbwebclient_capture_check_streams(ctx: *?*Context, fh: *Fh) c_int;
 extern "c" fn smbwebclient_capture_delete(ctx: *?*Context, fh: *Fh, rejected: *c_int) c_int;
 
@@ -859,6 +860,7 @@ pub fn captureFile(
     defer if (ctx) |c| if (fh) |f| {
         _ = smb2_close(c, f);
     };
+    if (smbwebclient_capture_check_name(&ctx, fh.?, path_z.ptr) < 0) return error.InvalidPath;
     try checkCaptureStreams(&ctx, fh.?);
     var before: Stat64 = undefined;
     const stat_rc = smb2_fstat(ctx.?, fh.?, &before);

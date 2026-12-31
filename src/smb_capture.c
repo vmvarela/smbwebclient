@@ -14,6 +14,7 @@
 
 struct reply {
     int done, status, extra_streams;
+    const char *path;
     smb2_file_id id;
     uint32_t attributes;
 };
@@ -49,6 +50,25 @@ static void streams_checked(struct smb2_context *ctx, int status, void *data, vo
                  (stream->stream_name_length && strcmp(stream->stream_name, "::$DATA")))
             r->extra_streams = 1;
         if (stream) smb2_free_data(ctx, stream);
+    } else if (!status) {
+        status = SMB2_STATUS_UNSUCCESSFUL;
+    }
+    complete(ctx, status, data, opaque);
+}
+
+static void canonical_name_checked(struct smb2_context *ctx, int status, void *data, void *opaque) {
+    struct reply *r = opaque;
+    if (!status && data) {
+        struct smb2_query_info_reply *rep = data;
+        struct smb2_file_name_info *info = rep->output_buffer;
+        if (!info || !info->name) {
+            status = SMB2_STATUS_UNSUCCESSFUL;
+        } else {
+            const char *name = (const char *)info->name;
+            if (*name == '\\') name++;
+            if (strcmp(name, r->path)) status = SMB2_STATUS_ACCESS_DENIED;
+        }
+        if (info) smb2_free_data(ctx, info);
     } else if (!status) {
         status = SMB2_STATUS_UNSUCCESSFUL;
     }
@@ -112,6 +132,16 @@ int smbwebclient_capture_open(struct smb2_context **ctx, const char *path, struc
         return -ENOMEM;
     }
     return 0;
+}
+
+int smbwebclient_capture_check_name(struct smb2_context **ctx, struct smb2fh *file, const char *path) {
+    struct reply r = { .path = path };
+    struct smb2_query_info_request req = {0};
+    req.info_type = SMB2_0_INFO_FILE;
+    req.file_info_class = SMB2_FILE_NORMALIZED_NAME_INFORMATION;
+    req.output_buffer_length = 65536;
+    memcpy(req.file_id, *smb2_get_file_id(file), sizeof(req.file_id));
+    return exchange(ctx, smb2_cmd_query_info_async(*ctx, &req, canonical_name_checked, &r), &r);
 }
 
 int smbwebclient_capture_check_streams(struct smb2_context **ctx, struct smb2fh *file) {
