@@ -79,7 +79,7 @@
       restoreNamed: 'Restaurar {name}',
       purge: 'Eliminar definitivo',
       purgeNamed: 'Eliminar definitivamente {name}',
-      restoreConfirm: '¿Restaurar «{name}»? El archivo heredará los permisos del directorio de destino; los originales podrían no conservarse.',
+      restoreConfirm: '¿Restaurar «{name}»? El elemento heredará los permisos del directorio de destino; los originales podrían no conservarse.',
       purgeConfirm: '¿Eliminar definitivamente «{name}»? Esta acción no se puede deshacer.',
       forward: 'Adelante',
       up: 'Subir un nivel',
@@ -219,7 +219,7 @@
       restoreNamed: 'Restore {name}',
       purge: 'Delete forever',
       purgeNamed: 'Delete {name} forever',
-      restoreConfirm: 'Restore \"{name}\"? The file will inherit the destination permissions; its original permissions may not be retained.',
+      restoreConfirm: 'Restore \"{name}\"? The item will inherit the destination permissions; its original permissions may not be retained.',
       purgeConfirm: 'Delete "{name}" forever? This cannot be undone.',
       forward: 'Forward',
       up: 'Up one level',
@@ -1641,7 +1641,7 @@
   async function restoreEntry(entry, share) {
     if (busy || entry.incomplete) return;
     if (!window.confirm(t('restoreConfirm', { name: entry.original_path }))) return;
-    if (await runPost('/api/trash/restore', { share, id: entry.id })) {
+    if (await runPost('/api/trash/restore', { share, id: entry.id, is_dir: entry.is_dir, original_path: entry.original_path })) {
       await loadList();
       await loadTrash();
     }
@@ -1862,7 +1862,7 @@
       const title = document.createElement('span');
       title.className = 'job-title';
       title.textContent =
-        String(job.from_share || '') + '/' + String(job.from_path || '') +
+        (job.kind === 'restore_dir' ? t('trash') : String(job.from_share || '') + '/' + String(job.from_path || '')) +
         ' → ' +
         (job.kind === 'trash_dir' ? t('trash') : String(job.to_share || '') + '/' + String(job.to_path || ''));
       top.appendChild(title);
@@ -1946,7 +1946,7 @@
           : [];
       renderJobs();
       updateJobsBadge();
-      if (jobs.some((job) => job.kind === 'trash_dir' && !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) {
+      if (jobs.some((job) => ['trash_dir', 'restore_dir'].includes(job.kind) && !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) {
         if (viewMode === 'trash') await loadTrash();
         else if (viewMode === 'files') await loadList();
       }

@@ -748,9 +748,24 @@ s5_directory_capture() {
   container_sh 'test ! -e /shares/dst/s5-tree' || { fail S5 "directory remains"; return; }
   archive=$(find "$TMP/trash" -type f -name 'x-s5-tree.tar' -print -quit)
   [ -n "$archive" ] && tar -xOf "$archive" keep.txt >"$TMP/s5-out" && cmp -s "$f" "$TMP/s5-out" || { fail S5 "archive content lost"; return; }
-  tar -tf "$archive" | grep -q '^empty/$' || { fail S5 "empty directory lost"; return; }
+  tar -tvf "$archive" | grep -Eq '^d.* empty/?$' || { fail S5 "empty directory lost"; return; }
   call GET '/api/trash?share=dst' "$TOKEN"
   [ "$HTTP_CODE" = "200" ] && printf '%s' "$HTTP_BODY" | grep -q '"original_path":"s5-tree","is_dir":true' || { fail S5 "directory not listed in trash"; return; }
+  local id
+  id=$(basename "$(dirname "$archive")")
+  # Restore must not overwrite an existing destination, and must retain the archive.
+  api_mkdir dst s5-tree
+  [ "$HTTP_CODE" = "200" ] || { fail S5 "restore conflict fixture failed"; return; }
+  call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true}"
+  job=$(json_string job_id "$HTTP_BODY")
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "error" ] && [ -f "$archive" ] || { fail S5 "restore conflict consumed archive"; return; }
+  container_sh 'rmdir /shares/dst/s5-tree' || { fail S5 "remove conflict fixture failed"; return; }
+  call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true}"
+  job=$(json_string job_id "$HTTP_BODY")
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "done" ] || { fail S5 "restore failed: ${JOB_BODY:-$HTTP_BODY}"; return; }
+  download dst s5-tree%2Fkeep.txt "$TMP/s5-restore"
+  [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s5-restore" || { fail S5 "restored file differs"; return; }
+  container_sh 'test -d /shares/dst/s5-tree/empty' && [ ! -e "$archive" ] || { fail S5 "restore lost empty folder or retained archive"; return; }
   # A server-side symlink may be hidden by follow symlinks=no; the target must survive.
   container_sh 'mkdir /shares/dst/s5-links /shares/dst/s5-important && chmod 0777 /shares/dst/s5-links /shares/dst/s5-important && printf keep > /shares/dst/s5-important/keep && ln -s ../s5-important /shares/dst/s5-links/link' || { fail S5 "directory symlink fixture failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-links","is_dir":true}'

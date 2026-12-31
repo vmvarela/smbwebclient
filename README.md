@@ -91,7 +91,11 @@ source is not deleted. Files with additional or unverifiable data streams are
 rejected. Some SMB servers (including older Samba) expose symbolic links as
 ordinary files. Such links cannot be reliably identified by SMB attributes or
 file IDs; the local copy may contain the linked file rather than the link.
-Directory deletion uses a verified local archive and runs as a background job.
+Directory deletion uses a verified local TAR archive; deletion and restoration
+run as background jobs. Restoring a directory stages a new tree, never
+overwrites the original destination, and retains the archive until publication
+is verified. If a failed restore leaves a hidden `.smbwebclient-copy-*`
+staging directory, an administrator can inspect and remove it manually.
 Servers must report reparse-point support. For older Samba with link traversal
 disabled, the administrator can explicitly list trusted shares in
 `SMBWEBCLIENT_LEGACY_SAFE_SHARES` (comma-separated `server[:port]/share`, exact
