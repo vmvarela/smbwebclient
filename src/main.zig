@@ -109,7 +109,13 @@ fn runServe(init: std.process.Init, open_browser: bool) !void {
         } else |_| {}
     }
 
-    try server.serve(port);
+    const env = init.environ_map;
+    const root = env.get("SMBWEBCLIENT_TRASH_DIR") orelse blk: {
+        const home = env.get(if (builtin.os.tag == .windows) "LOCALAPPDATA" else "HOME") orelse break :blk "";
+        const base = if (builtin.os.tag == .windows) "smbwebclient" else if (builtin.os.tag == .macos) "Library/Application Support/smbwebclient" else ".local/state/smbwebclient";
+        break :blk try std.Io.Dir.path.join(std.heap.page_allocator, &.{ home, base, "trash" });
+    };
+    try server.serve(port, root);
 }
 
 fn openBrowserThread(io: std.Io, port: u16) void {

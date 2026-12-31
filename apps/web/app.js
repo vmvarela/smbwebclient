@@ -50,6 +50,8 @@
       fileList: 'Lista de ficheros',
       openFolder: 'Abrir carpeta {name}',
       downloadNamed: 'Descargar {name}',
+      unsupportedStreams: 'No se puede mover este archivo a la papelera sin perder flujos de datos adicionales.',
+      streamCheckFailed: 'No se pudieron comprobar los flujos de datos del archivo. No se ha borrado.',
       conflict: 'Ya existe algo con ese nombre.',
       upload: 'Subir',
       uploading: 'Subiendo {name}…',
@@ -69,7 +71,7 @@
       trashTitle: 'Papelera',
       backToFiles: 'Volver a los ficheros',
       trashEmpty: 'La papelera está vacía.',
-      trashIncomplete: 'Eliminación incompleta',
+      trashIncomplete: 'Entrada de papelera incompleta',
       originalPath: 'Ruta original',
       deletedAt: 'Eliminado el',
       deletedBy: 'Eliminado por',
@@ -77,6 +79,7 @@
       restoreNamed: 'Restaurar {name}',
       purge: 'Eliminar definitivo',
       purgeNamed: 'Eliminar definitivamente {name}',
+      restoreConfirm: '¿Restaurar «{name}»? El archivo heredará los permisos del directorio de destino; los originales podrían no conservarse.',
       purgeConfirm: '¿Eliminar definitivamente «{name}»? Esta acción no se puede deshacer.',
       forward: 'Adelante',
       up: 'Subir un nivel',
@@ -187,6 +190,8 @@
       fileList: 'File list',
       openFolder: 'Open folder {name}',
       downloadNamed: 'Download {name}',
+      unsupportedStreams: 'This file cannot be moved to trash without safely preserving additional data streams.',
+      streamCheckFailed: 'The file data streams could not be verified. The file was not deleted.',
       conflict: 'Something with that name already exists.',
       upload: 'Upload',
       uploading: 'Uploading {name}…',
@@ -206,7 +211,7 @@
       trashTitle: 'Trash',
       backToFiles: 'Back to files',
       trashEmpty: 'The trash is empty.',
-      trashIncomplete: 'Incomplete deletion',
+      trashIncomplete: 'Incomplete trash entry',
       originalPath: 'Original path',
       deletedAt: 'Deleted at',
       deletedBy: 'Deleted by',
@@ -214,6 +219,7 @@
       restoreNamed: 'Restore {name}',
       purge: 'Delete forever',
       purgeNamed: 'Delete {name} forever',
+      restoreConfirm: 'Restore \"{name}\"? The file will inherit the destination permissions; its original permissions may not be retained.',
       purgeConfirm: 'Delete "{name}" forever? This cannot be undone.',
       forward: 'Forward',
       up: 'Up one level',
@@ -625,6 +631,8 @@
         503: t('error503')
       };
       const msg =
+        (data?.error === 'alternate data streams cannot be safely preserved' ? t('unsupportedStreams') : null) ||
+        (data?.error === 'could not verify SMB data streams' ? t('streamCheckFailed') : null) ||
         statusCopy[res.status] ||
         (data && typeof data.error === 'string' && data.error.trim()
           ? data.error
@@ -1631,6 +1639,7 @@
 
   async function restoreEntry(entry, share) {
     if (busy || entry.incomplete) return;
+    if (!window.confirm(t('restoreConfirm', { name: entry.original_path }))) return;
     if (await runPost('/api/trash/restore', { share, id: entry.id })) {
       await loadList();
       await loadTrash();

@@ -175,6 +175,7 @@ const SessionStore = struct {
 
 var sessions: SessionStore = .{};
 // Single mutex serializing delete/restore/purge handlers (frozen pass 2).
+var trash_root_path: []const u8 = "";
 var trash_mu: std.Io.Mutex = .init;
 
 const login_max_failures: u32 = 5;
@@ -491,6 +492,8 @@ fn jobErrString(err: smb.Error) []const u8 {
         error.AccessDenied => "forbidden",
         error.NotFound => "not found",
         error.Conflict => "conflict",
+        error.UnsupportedStreams => "alternate data streams cannot be safely preserved",
+        error.StreamCheckFailed => "could not verify SMB data streams",
         error.Unavailable, error.OutOfMemory => "bad gateway",
         error.Cancelled => "bad gateway",
     };
@@ -654,7 +657,8 @@ fn nowMs(io: std.Io) i64 {
     return std.Io.Clock.real.now(io).toMilliseconds();
 }
 
-pub fn serve(port: u16) !void {
+pub fn serve(port: u16, trash_root: []const u8) !void {
+    trash_root_path = trash_root;
     const io = std.Io.Threaded.global_single_threaded.io();
     var addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
     var server = try addr.listen(io, .{ .kernel_backlog = 16 });
@@ -803,6 +807,8 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.AccessDenied => return respondError(req, alloc, .forbidden, "forbidden"),
         error.NotFound => return respondError(req, alloc, .not_found, "not found"),
         error.Conflict => return respondError(req, alloc, .conflict, "conflict"),
+        error.UnsupportedStreams => return respondError(req, alloc, .conflict, "alternate data streams cannot be safely preserved"),
+        error.StreamCheckFailed => return respondError(req, alloc, .bad_gateway, "could not verify SMB data streams"),
         error.OutOfMemory, error.Unavailable, error.Cancelled => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }
@@ -1298,24 +1304,25 @@ fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
 
     var id_bytes: [16]u8 = undefined;
     io.randomSecure(&id_bytes) catch return respondError(req, alloc, .bad_gateway, "request failed");
-    const id = std.fmt.bytesToHex(id_bytes, .lower);
     const deleted_at = formatIsoUtc(alloc, std.Io.Clock.real.now(io).toSeconds()) catch
         return respondError(req, alloc, .bad_gateway, "request failed");
     const deleted_by = deletedByField(alloc, &creds) catch
         return respondError(req, alloc, .bad_gateway, "request failed");
 
-    var op_err: ?smb.Error = null;
-    {
+    var progress: smb.Progress = .{};
+    const cancel: std.atomic.Value(bool) = .init(false);
+    const result = blk: {
         trash_mu.lockUncancelable(io);
         defer trash_mu.unlock(io);
-        smb.delete(alloc, toSmb(&creds), parsed.value.share, parsed.value.path, id[0..], deleted_at, deleted_by) catch |err| {
-            op_err = err;
-        };
-    }
-    if (op_err) |err| return respondSmbError(req, alloc, err);
-
+        break :blk smb.captureFile(alloc, io, toSmb(&creds), parsed.value.share, parsed.value.path, trash_root_path, id_bytes, .{
+            .original_path = "",
+            .deleted_at = deleted_at,
+            .deleted_by = deleted_by,
+        }, max_upload_bytes, &progress, &cancel);
+    };
+    const id = result catch |err| return respondSmbError(req, alloc, err);
     const Resp = struct { ok: bool, id: []const u8 };
-    return respondJson(req, alloc, .ok, Resp{ .ok = true, .id = id[0..] });
+    return respondJson(req, alloc, .ok, Resp{ .ok = true, .id = id });
 }
 
 fn handleTrashList(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
@@ -1328,7 +1335,7 @@ fn handleTrashList(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.All
     defer if (creds.password.len > 0) zeroize(creds.password);
     const share = (queryParam(alloc, query, "share") catch return respondError(req, alloc, .bad_request, "bad request")) orelse
         return respondError(req, alloc, .bad_request, "bad request");
-    const entries = smb.trashList(alloc, toSmb(&creds), share) catch |err|
+    const entries = smb.trashList(alloc, io, toSmb(&creds), share, trash_root_path) catch |err|
         return respondSmbError(req, alloc, err);
     const Resp = struct { entries: []const smb.TrashEntry };
     return respondJson(req, alloc, .ok, Resp{ .entries = entries });
@@ -1358,7 +1365,7 @@ fn handleTrashRestore(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.
     {
         trash_mu.lockUncancelable(io);
         defer trash_mu.unlock(io);
-        smb.restore(alloc, toSmb(&creds), parsed.value.share, parsed.value.id) catch |err| {
+        smb.restore(alloc, io, toSmb(&creds), parsed.value.share, trash_root_path, parsed.value.id) catch |err| {
             op_err = err;
         };
     }
@@ -1391,7 +1398,7 @@ fn handleTrashPurge(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
     {
         trash_mu.lockUncancelable(io);
         defer trash_mu.unlock(io);
-        smb.purge(alloc, toSmb(&creds), parsed.value.share, parsed.value.id) catch |err| {
+        smb.purge(alloc, io, toSmb(&creds), parsed.value.share, trash_root_path, parsed.value.id) catch |err| {
             op_err = err;
         };
     }
@@ -1526,6 +1533,17 @@ fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
     return respondJson(req, alloc, .accepted, Resp{ .job_id = id_hex[0..] });
 }
 
+fn validJobId(id: []const u8) bool {
+    if (id.len != 32) return false;
+    for (id) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    return true;
+}
+
+test "job IDs are independent of trash entry names" {
+    try std.testing.expect(validJobId("0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!validJobId("x-file-0123456789abcdef0123456789abcdef"));
+}
+
 fn handleJobs(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
     if (req.head.method != .GET) return respondError(req, alloc, .bad_request, "bad request");
     const auth = switch (authRequest(req, io, alloc)) {
@@ -1540,7 +1558,7 @@ fn handleJobs(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
     const id_param = queryParam(alloc, query, "id") catch
         return respondError(req, alloc, .bad_request, "bad request");
     if (id_param) |id| {
-        if (!smb.validTrashId(id)) return respondError(req, alloc, .bad_request, "bad request");
+        if (!validJobId(id)) return respondError(req, alloc, .bad_request, "bad request");
         var key: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&key, id) catch return respondError(req, alloc, .bad_request, "bad request");
         var resp_opt: ?JobResp = null;
@@ -1622,7 +1640,7 @@ fn handleJobsCancel(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
     var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
         return respondError(req, alloc, .bad_request, "bad request");
     defer parsed.deinit();
-    if (!smb.validTrashId(parsed.value.id)) return respondError(req, alloc, .bad_request, "bad request");
+    if (!validJobId(parsed.value.id)) return respondError(req, alloc, .bad_request, "bad request");
     var key: [16]u8 = undefined;
     _ = std.fmt.hexToBytes(&key, parsed.value.id) catch
         return respondError(req, alloc, .bad_request, "bad request");
