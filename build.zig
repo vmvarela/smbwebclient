@@ -5,20 +5,20 @@ const builtin = @import("builtin");
 // excluding krb5-wrapper.c: Kerberos is optional and this project uses
 // built-in NTLMSSP only. No config.h is generated: config/config.h applies.
 const smb2_sources = [_][]const u8{
-    "aes.c",                "aes_apple.c",            "aes_reference.c",     "aes128ccm.c",
-    "alloc.c",              "asn1-ber.c",             "compat.c",            "errors.c",
-    "hmac-md5.c",           "hmac.c",                 "init.c",              "libsmb2.c",
-    "md4c.c",               "md5.c",                  "ntlmssp.c",           "pdu.c",
-    "quic.c",               "sha1.c",                 "sha224-256.c",        "sha384-512.c",
-    "smb2-cmd-cancel.c",    "smb2-cmd-close.c",       "smb2-cmd-create.c",   "smb2-cmd-echo.c",
-    "smb2-cmd-error.c",     "smb2-cmd-flush.c",       "smb2-cmd-ioctl.c",    "smb2-cmd-lock.c",
-    "smb2-cmd-logoff.c",    "smb2-cmd-negotiate.c",   "smb2-cmd-notify-change.c", "smb2-cmd-oplock-break.c",
-    "smb2-cmd-query-directory.c", "smb2-cmd-query-info.c", "smb2-cmd-read.c", "smb2-cmd-session-setup.c",
-    "smb2-cmd-set-info.c",  "smb2-cmd-tree-connect.c", "smb2-cmd-tree-disconnect.c", "smb2-cmd-write.c",
-    "smb2-data-file-info.c", "smb2-data-filesystem-info.c", "smb2-data-reparse-point.c", "smb2-data-security-descriptor.c",
-    "smb2-share-enum.c",    "smb2-signing.c",         "smb3-seal.c",         "smbdirect.c",
-    "socket.c",             "spnego-wrapper.c",       "sync.c",              "timestamps.c",
-    "unicode.c",            "usha.c",
+    "aes.c",                      "aes_apple.c",                 "aes_reference.c",            "aes128ccm.c",
+    "alloc.c",                    "asn1-ber.c",                  "compat.c",                   "errors.c",
+    "hmac-md5.c",                 "hmac.c",                      "init.c",                     "libsmb2.c",
+    "md4c.c",                     "md5.c",                       "ntlmssp.c",                  "pdu.c",
+    "quic.c",                     "sha1.c",                      "sha224-256.c",               "sha384-512.c",
+    "smb2-cmd-cancel.c",          "smb2-cmd-close.c",            "smb2-cmd-create.c",          "smb2-cmd-echo.c",
+    "smb2-cmd-error.c",           "smb2-cmd-flush.c",            "smb2-cmd-ioctl.c",           "smb2-cmd-lock.c",
+    "smb2-cmd-logoff.c",          "smb2-cmd-negotiate.c",        "smb2-cmd-notify-change.c",   "smb2-cmd-oplock-break.c",
+    "smb2-cmd-query-directory.c", "smb2-cmd-query-info.c",       "smb2-cmd-read.c",            "smb2-cmd-session-setup.c",
+    "smb2-cmd-set-info.c",        "smb2-cmd-tree-connect.c",     "smb2-cmd-tree-disconnect.c", "smb2-cmd-write.c",
+    "smb2-data-file-info.c",      "smb2-data-filesystem-info.c", "smb2-data-reparse-point.c",  "smb2-data-security-descriptor.c",
+    "smb2-share-enum.c",          "smb2-signing.c",              "smb3-seal.c",                "smbdirect.c",
+    "socket.c",                   "spnego-wrapper.c",            "sync.c",                     "timestamps.c",
+    "unicode.c",                  "usha.c",
 };
 
 fn addCaptureAdapter(b: *std.Build, module: *std.Build.Module, dep: *std.Build.Dependency, flags: []const []const u8) void {
@@ -70,7 +70,7 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .windows) {
         lib_mod.linkSystemLibrary("ws2_32", .{});
         lib_mod.linkSystemLibrary("bcrypt", .{});
-        lib_mod.addCSourceFile(.{ .file = b.path("src/libsmb2/winshim.c"), .flags = &.{ "-std=gnu11" } });
+        lib_mod.addCSourceFile(.{ .file = b.path("src/libsmb2/winshim.c"), .flags = &.{"-std=gnu11"} });
     }
 
     // Browser-side WASM (src/wasm_api.zig), built for wasm32-freestanding and
@@ -121,7 +121,7 @@ pub fn build(b: *std.Build) void {
     // libsmb2 library, the application object (relinkable against a modified
     // libsmb2.a) and its licence alongside the binary. The default
     // `zig build` does not install these.
-    const objects_step = b.step("objects", "Install libsmb2.a, smbwebclient.o and LGPL licence into zig-out/lib");
+    const objects_step = b.step("objects", "Install libsmb2.a, relinkable application objects and LGPL licence into zig-out/lib");
     const install_lib = b.addInstallArtifact(lib, .{
         .dest_sub_path = "libsmb2.a",
         .pdb_dir = .disabled,
@@ -141,11 +141,18 @@ pub fn build(b: *std.Build) void {
     });
     obj_mod.addIncludePath(dep.path("include"));
     obj_mod.addIncludePath(dep.path("include/smb2"));
-    addCaptureAdapter(b, obj_mod, dep, cflags.items);
+    const windows = target.result.os.tag == .windows;
+    if (!windows) addCaptureAdapter(b, obj_mod, dep, cflags.items);
     obj_mod.addAnonymousImport("app_wasm", .{ .root_source_file = wasm_lp });
     obj_mod.addOptions("build_options", build_options);
     const app_obj = b.addObject(.{ .name = "smbwebclient", .root_module = obj_mod });
-    const install_obj = b.addInstallFileWithDir(app_obj.getEmittedBin(), .lib, "smbwebclient.o");
+    const install_obj = if (windows) blk: {
+        const archive_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        archive_mod.addObject(app_obj);
+        addCaptureAdapter(b, archive_mod, dep, cflags.items);
+        const archive = b.addLibrary(.{ .name = "smbwebclient", .linkage = .static, .root_module = archive_mod });
+        break :blk b.addInstallFileWithDir(archive.getEmittedBin(), .lib, "smbwebclient.a");
+    } else b.addInstallFileWithDir(app_obj.getEmittedBin(), .lib, "smbwebclient.o");
     objects_step.dependOn(&install_obj.step);
     const install_licence = b.addInstallFileWithDir(dep.path("LICENCE-LGPL-2.1.txt"), .lib, "LICENCE-LGPL-2.1.txt");
     objects_step.dependOn(&install_licence.step);
