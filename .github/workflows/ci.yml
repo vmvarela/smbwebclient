@@ -158,3 +158,13 @@ jobs:
             echo "Compiler reported an error or undefined-behavior warning"
             exit 1
           fi
+
+      - name: Verify Windows library relink
+        if: endsWith(matrix.target, '-windows-gnu')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          zig build objects -Dtarget="$TARGET" -Doptimize=ReleaseSafe
+          zig cc -target "$TARGET" zig-out/lib/smbwebclient.a zig-out/lib/libsmb2.a -lws2_32 -lbcrypt -ladvapi32 -o relinked.exe
+          test -s relinked.exe
+          file relinked.exe
