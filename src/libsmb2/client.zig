@@ -51,7 +51,6 @@ pub extern "c" fn smb2_set_timeout(ctx: *Context, seconds: c_int) void;
 pub extern "c" fn smb2_set_user(ctx: *Context, user: [*:0]const u8) void;
 pub extern "c" fn smb2_set_domain(ctx: *Context, domain: [*:0]const u8) void;
 pub extern "c" fn smb2_set_password(ctx: *Context, password: [*:0]const u8) void;
-pub extern "c" fn smb2_set_security_mode(ctx: *Context, mode: u16) void;
 pub extern "c" fn smb2_connect_share(ctx: *Context, server: [*:0]const u8, share: [*:0]const u8, user: ?[*:0]const u8) c_int;
 pub extern "c" fn smb2_disconnect_share(ctx: *Context) c_int;
 pub extern "c" fn smb2_share_enum_sync(ctx: *Context, level: c_int) ?*ShareEnumReply;
@@ -81,7 +80,6 @@ pub extern "c" fn smbwebclient_supports_reparse(ctx: *?*Context, fh: *Fh) c_int;
 pub extern "c" fn smbwebclient_capture_check_streams(ctx: *?*Context, fh: *Fh, directory: c_int) c_int;
 pub extern "c" fn smbwebclient_capture_delete(ctx: *?*Context, fh: *Fh, rejected: *c_int) c_int;
 
-const SMB2_NEGOTIATE_SIGNING_ENABLED: u16 = 0x0001;
 pub const SMB2_SHARE_INFO_1: c_int = 1;
 pub const SMB2_TYPE_DIRECTORY: u32 = 0x00000001;
 pub const SMB2_SHARE_TYPE_HIDDEN: u32 = 0x80000000;
@@ -107,6 +105,7 @@ pub const O_WRITE_CREATE_EXCL: c_int = O_WRONLY | O_CREAT | O_EXCL;
 pub const Error = error{
     InvalidPath,
     LogonFailed,
+    SigningRequired,
     AccessDenied,
     NotFound,
     Conflict,
@@ -150,6 +149,11 @@ pub fn mapStatus(status: c_int, ctx: *Context) Error {
     const err_text = std.mem.span(smb2_get_error(ctx));
     std.debug.print("smb: {s} (status {d})\n", .{ err_text, status });
 
+    if (std.mem.indexOf(u8, err_text, "Signing requested but server") != null or
+        std.mem.indexOf(u8, err_text, "Signing required by server") != null or
+        std.mem.indexOf(u8, err_text, "signing is required") != null or
+        std.mem.indexOf(u8, err_text, "Wrong signature") != null)
+        return error.SigningRequired;
     if (std.mem.indexOf(u8, err_text, "STATUS_LOGON_FAILURE") != null or
         std.mem.indexOf(u8, err_text, "STATUS_ACCOUNT_") != null or
         std.mem.indexOf(u8, err_text, "STATUS_PASSWORD_EXPIRED") != null or
@@ -188,6 +192,7 @@ pub fn mapStatus(status: c_int, ctx: *Context) Error {
 pub fn newContext(allocator: std.mem.Allocator, creds: Creds) Error!*Context {
     if (creds.server.len == 0 or creds.server.len > 1024 or hasControl(creds.server)) return error.InvalidPath;
     if (std.mem.indexOfScalar(u8, creds.user, 0) != null or std.mem.indexOfScalar(u8, creds.domain, 0) != null) return error.InvalidPath;
+    if (creds.user.len == 0 or creds.password.len == 0) return error.LogonFailed;
     const user = try dupZ(allocator, creds.user);
     const domain = try dupZ(allocator, creds.domain);
     const password = try dupZ(allocator, creds.password);
@@ -195,7 +200,7 @@ pub fn newContext(allocator: std.mem.Allocator, creds: Creds) Error!*Context {
     const ctx = smb2_init_context() orelse return error.OutOfMemory;
     errdefer smb2_destroy_context(ctx);
     smb2_set_timeout(ctx, SMB_TIMEOUT_SECONDS);
-    smb2_set_security_mode(ctx, SMB2_NEGOTIATE_SIGNING_ENABLED);
+    smb2_set_sign(ctx, 1);
     smb2_set_user(ctx, user.ptr);
     smb2_set_domain(ctx, domain.ptr);
     smb2_set_password(ctx, password.ptr);
@@ -223,15 +228,6 @@ pub fn openShare(allocator: std.mem.Allocator, creds: Creds, share: []const u8) 
     if (!validShareName(share)) return error.InvalidPath;
     const ctx = try newContext(allocator, creds);
     errdefer smb2_destroy_context(ctx);
-    try connectShare(ctx, allocator, creds, share);
-    return .{ .ctx = ctx, .connected = true };
-}
-
-pub fn openSignedShare(allocator: std.mem.Allocator, creds: Creds, share: []const u8) Error!Conn {
-    if (!validShareName(share) or creds.user.len == 0 or creds.password.len == 0) return error.AccessDenied;
-    const ctx = try newContext(allocator, creds);
-    errdefer smb2_destroy_context(ctx);
-    smb2_set_sign(ctx, 1);
     try connectShare(ctx, allocator, creds, share);
     return .{ .ctx = ctx, .connected = true };
 }
