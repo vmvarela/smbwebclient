@@ -68,6 +68,16 @@ int smbwebclient_private_dir(HANDLE dir, int created) {
     LocalFree(sd);
     return valid;
 }
+int smbwebclient_sync_dir(HANDLE dir) {
+    HANDLE write = ReOpenFile(dir, GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    if (write == INVALID_HANDLE_VALUE) return 0;
+    BOOL ok = FlushFileBuffers(write);
+    CloseHandle(write);
+    return ok != 0;
+}
+
 #else
 #include <sys/stat.h>
 #include <unistd.h>

@@ -28,10 +28,22 @@ fn filePermissions() Io.File.Permissions {
 }
 
 extern "c" fn smbwebclient_private_dir(dir: Io.Dir.Handle, created: c_int) c_int;
+extern "c" fn smbwebclient_sync_dir(dir: Io.Dir.Handle) c_int;
 
 pub fn openPrivateRoot(io: Io, path: []const u8) !Io.Dir {
     if (!Io.Dir.path.isAbsolute(path)) return error.InvalidPath;
     const cwd = Io.Dir.cwd();
+    // Only directories newly created by us need their parent namespace synced.
+    var existing_parent = Io.Dir.path.dirname(path);
+    while (existing_parent) |name| {
+        const opened = cwd.openDir(io, name, .{}) catch |err| {
+            if (err != error.FileNotFound) return err;
+            existing_parent = Io.Dir.path.dirname(name);
+            continue;
+        };
+        opened.close(io);
+        break;
+    }
     const created = (try cwd.createDirPathStatus(io, path, dirPermissions())) == .created;
     const dir = try checkedDir(cwd, io, path, created);
     errdefer dir.close(io);
@@ -41,6 +53,7 @@ pub fn openPrivateRoot(io: Io, path: []const u8) !Io.Dir {
             const opened = try cwd.openDir(io, name, .{ .iterate = true });
             defer opened.close(io);
             try syncDir(opened, io);
+            if (existing_parent) |existing| if (std.mem.eql(u8, name, existing)) break;
         }
     }
     return dir;
@@ -67,6 +80,7 @@ fn label(allocator: std.mem.Allocator, name: []const u8, suffix: []const u8) ![]
     for (name[0..n], 0..) |ch, i| {
         slug[i] = if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.') ch else '_';
     }
+    if (n > 0 and slug[n - 1] == '.') slug[n - 1] = '_';
     return std.fmt.allocPrint(allocator, "x-{s}-{s}", .{ slug[0..n], suffix });
 }
 
@@ -97,6 +111,10 @@ fn checkedDir(parent: Io.Dir, io: Io, name: []const u8, created: bool) !Io.Dir {
 fn syncDir(dir: Io.Dir, io: Io) !void {
     // A file sync by itself does not make its directory entries durable.
     // Any unsupported flush is an error, not permission to delete the source.
+    if (builtin.os.tag == .windows) {
+        if (smbwebclient_sync_dir(dir.handle) == 0) return error.SyncFailed;
+        return;
+    }
     const opened = try dir.openDir(io, ".", .{ .iterate = true, .follow_symlinks = false });
     defer opened.close(io);
     const file: Io.File = .{ .handle = opened.handle, .flags = .{ .nonblocking = false } };
@@ -114,8 +132,13 @@ pub const Metadata = struct {
 pub fn validId(id: []const u8) bool {
     if (id.len < 35 or id.len > 67 or !std.mem.startsWith(u8, id, "x-") or id[id.len - 33] != '-') return false;
     for (id[2 .. id.len - 33]) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return false;
+    if (id[id.len - 34] == '.') return false;
     for (id[id.len - 32 ..]) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
     return true;
+}
+
+fn payloadName(id: []const u8) []const u8 {
+    return id[0 .. id.len - 33];
 }
 
 pub const Entry = struct {
@@ -143,7 +166,7 @@ pub fn openEntry(scope: Io.Dir, io: Io, allocator: std.mem.Allocator, id: []cons
     defer allocator.free(bytes);
     if (try meta_file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidMetadata;
     const metadata = try std.json.parseFromSliceLeaky(Metadata, allocator, bytes, .{ .allocate = .alloc_always });
-    const payload = try dir.openFile(io, "payload", .{ .follow_symlinks = false, .allow_directory = false });
+    const payload = try dir.openFile(io, payloadName(id), .{ .follow_symlinks = false, .allow_directory = false });
     errdefer payload.close(io);
     const stat = try payload.stat(io);
     if (stat.kind != .file or stat.size != metadata.size) return error.IncompleteCopy;
@@ -155,7 +178,7 @@ pub fn purgeEntry(scope: Io.Dir, io: Io, id: []const u8) !void {
     {
         const dir = try checkedDir(scope, io, id, false);
         defer dir.close(io);
-        for ([_][]const u8{ "payload", "metadata.json", "ready" }) |name| {
+        for ([_][]const u8{ payloadName(id), "metadata.json", "ready" }) |name| {
             dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
         }
     }
@@ -181,14 +204,14 @@ pub const Stage = struct {
         errdefer parent.deleteDir(io, name) catch {};
         const dir = try checkedDir(parent, io, name, true);
         errdefer dir.close(io);
-        const payload = try dir.createFile(io, "payload", .{ .read = true, .exclusive = true, .permissions = filePermissions() });
+        const payload = try dir.createFile(io, payloadName(name), .{ .read = true, .exclusive = true, .permissions = filePermissions() });
         return .{ .parent = parent, .dir = dir, .name = name, .allocator = allocator, .payload = payload };
     }
 
     pub fn deinit(self: *Stage, io: Io) void {
         self.payload.close(io);
         if (!self.ready) {
-            self.dir.deleteFile(io, "payload") catch {};
+            self.dir.deleteFile(io, payloadName(self.name)) catch {};
             self.dir.deleteFile(io, "metadata.json") catch {};
         }
         self.dir.close(io);
@@ -240,7 +263,6 @@ test "scope keys distinguish principal, server and share without ambiguous frami
 }
 
 test "only a verified local capture can become ready" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest; // Requires native directory flush validation.
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -267,7 +289,7 @@ test "only a verified local capture can become ready" {
     }
     const entry = try tmp.dir.openDir(io, accepted, .{ .follow_symlinks = false });
     defer entry.close(io);
-    try std.testing.expectEqual(@as(u64, 5), (try entry.statFile(io, "payload", .{})).size);
+    try std.testing.expectEqual(@as(u64, 5), (try entry.statFile(io, payloadName(accepted), .{})).size);
     _ = try entry.statFile(io, "ready", .{});
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -294,4 +316,18 @@ test "private directory rejects broad Unix permissions and isolates namespaces" 
     const file = try a.createFile(io, "sentinel", .{ .exclusive = true, .permissions = filePermissions() });
     file.close(io);
     try std.testing.expectError(error.FileNotFound, b.statFile(io, "sentinel", .{}));
+}
+
+test "portable entry names preserve recognizable labels without traversal" {
+    const allocator = std.testing.allocator;
+    const hex = std.fmt.bytesToHex(@as([16]u8, @splat(1)), .lower);
+    const name = try label(allocator, "CON.txt", &hex);
+    defer allocator.free(name);
+    try std.testing.expect(validId(name));
+    try std.testing.expectEqualStrings("x-CON.txt", payloadName(name));
+    const unsafe = try label(allocator, "../a:b?c.", &hex);
+    defer allocator.free(unsafe);
+    try std.testing.expect(validId(unsafe));
+    try std.testing.expectEqualStrings("x-.._a_b_c_", payloadName(unsafe));
+    try std.testing.expect(!validId("x-a/../test-0123456789abcdef0123456789abcdef"));
 }

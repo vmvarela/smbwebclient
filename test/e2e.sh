@@ -733,6 +733,10 @@ s5_directory_safe_until_phase_two() {
   [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "000" ] || { fail S5 "directory deletion must fail safely pending phase two"; return; }
   download dst s5-tree%2Fkeep.txt "$TMP/s5-out"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s5-out" || { fail S5 "directory content lost"; return; }
+  container_sh 'truncate -s 513M /shares/dst/s5-oversize.bin' || { fail S5 "oversize fixture failed"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-oversize.bin"}'
+  [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "000" ] || { fail S5 "oversize deletion must fail"; return; }
+  container_sh 'test -f /shares/dst/s5-oversize.bin && test "$(stat -c %s /shares/dst/s5-oversize.bin)" = 537919488' || { fail S5 "oversize source lost"; return; }
   pass S5
 }
 
@@ -767,6 +771,14 @@ s6_trash_isolation() {
   owner=$TOKEN
   call GET '/api/trash?share=dst' "$owner"
   [ "$HTTP_CODE" = "200" ] && [ -n "$(trash_entry "$HTTP_BODY" "$id")" ] || { fail S6 "trash lost after password rotation"; return; }
+  printf 'replacement\n' >"$TMP/s6-replacement"
+  upload dst "" s6-file.txt "$TMP/s6-replacement"
+  [ "$HTTP_CODE" = "200" ] || { fail S6 "replacement upload failed"; return; }
+  call POST /api/trash/restore "$owner" "{\"share\":\"dst\",\"id\":\"$id\"}"
+  [ "$HTTP_CODE" = "409" ] || { fail S6 "restore conflict HTTP $HTTP_CODE"; return; }
+  download dst s6-file.txt "$TMP/s6-out"
+  [ "$HTTP_CODE" = "200" ] && cmp -s "$TMP/s6-replacement" "$TMP/s6-out" || { fail S6 "replacement overwritten"; return; }
+  container_sh 'rm /shares/dst/s6-file.txt' || { fail S6 "fixture cleanup failed"; return; }
   call POST /api/trash/restore "$owner" "{\"share\":\"dst\",\"id\":\"$id\"}"
   [ "$HTTP_CODE" = "200" ] || { fail S6 "owner restore HTTP $HTTP_CODE"; return; }
   download dst s6-file.txt "$TMP/s6-out"

@@ -1526,6 +1526,17 @@ fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
     return respondJson(req, alloc, .accepted, Resp{ .job_id = id_hex[0..] });
 }
 
+fn validJobId(id: []const u8) bool {
+    if (id.len != 32) return false;
+    for (id) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    return true;
+}
+
+test "job IDs are independent of trash entry names" {
+    try std.testing.expect(validJobId("0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!validJobId("x-file-0123456789abcdef0123456789abcdef"));
+}
+
 fn handleJobs(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
     if (req.head.method != .GET) return respondError(req, alloc, .bad_request, "bad request");
     const auth = switch (authRequest(req, io, alloc)) {
@@ -1540,7 +1551,7 @@ fn handleJobs(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
     const id_param = queryParam(alloc, query, "id") catch
         return respondError(req, alloc, .bad_request, "bad request");
     if (id_param) |id| {
-        if (!smb.validTrashId(id)) return respondError(req, alloc, .bad_request, "bad request");
+        if (!validJobId(id)) return respondError(req, alloc, .bad_request, "bad request");
         var key: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&key, id) catch return respondError(req, alloc, .bad_request, "bad request");
         var resp_opt: ?JobResp = null;
@@ -1622,7 +1633,7 @@ fn handleJobsCancel(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
     var parsed = std.json.parseFromSlice(Req, alloc, body, .{ .ignore_unknown_fields = true }) catch
         return respondError(req, alloc, .bad_request, "bad request");
     defer parsed.deinit();
-    if (!smb.validTrashId(parsed.value.id)) return respondError(req, alloc, .bad_request, "bad request");
+    if (!validJobId(parsed.value.id)) return respondError(req, alloc, .bad_request, "bad request");
     var key: [16]u8 = undefined;
     _ = std.fmt.hexToBytes(&key, parsed.value.id) catch
         return respondError(req, alloc, .bad_request, "bad request");
