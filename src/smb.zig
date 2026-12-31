@@ -996,6 +996,7 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
         _ = progress.files_done.fetchAdd(1, .monotonic);
     }
     try checkCancel(cancel);
+    try verifyTreeEntries(&ctx, nodes.items);
     // Some servers refuse directory rename with open descendants. Retain the
     // root handle, close verified children and never recursively delete by path.
     var i = nodes.items.len;
@@ -1030,6 +1031,27 @@ fn verifyPublishedTree(arena: std.mem.Allocator, ctx: *?*lib.Context, cp: []cons
         node.fh = fh;
         try verifyRestoredFile(ctx.*.?, fh.?, node.*, buf);
     }
+    try verifyTreeEntries(ctx, nodes);
+}
+
+fn verifyTreeEntries(ctx: *?*lib.Context, nodes: []const RestoredNode) Error!void {
+    var count: usize = 0;
+    for (nodes) |node| {
+        if (!node.is_dir) continue;
+        var restart = true;
+        while (true) {
+            var entry: lib.CaptureDirent = undefined;
+            const rc = lib.smbwebclient_capture_next(ctx, node.fh.?, &entry, @intFromBool(restart));
+            restart = false;
+            if (rc == 1) break;
+            if (rc < 0) return error.Unavailable;
+            const name = std.mem.sliceTo(&entry.name, 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            count += 1;
+            if (count >= nodes.len) return error.Conflict;
+        }
+    }
+    if (count + 1 != nodes.len) return error.Conflict;
 }
 
 fn parentDir(cp: []const u8) []const u8 {

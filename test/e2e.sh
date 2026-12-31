@@ -764,6 +764,15 @@ s5_directory_capture() {
   job=$(json_string job_id "$HTTP_BODY")
   [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "error" ] && [ -f "$archive" ] || { fail S5 "restore conflict consumed archive"; return; }
   container_sh 'rmdir /shares/dst/s5-tree' || { fail S5 "remove conflict fixture failed"; return; }
+  # Inject an unexpected child while the large tree is being restored.
+  local injector
+  container_sh 'for n in $(seq 1 300); do stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit); if [ -n "$stage" ]; then printf foreign > "$stage/foreign.txt"; exit; fi; sleep 0.02; done; exit 1' &
+  injector=$!
+  call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true}"
+  job=$(json_string job_id "$HTTP_BODY")
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" 120 && [ "$JOB_STATE" = "error" ] && [ -f "$archive" ] || { fail S5 "unexpected child accepted during restore"; return; }
+  wait "$injector" || { fail S5 "unexpected child fixture failed"; return; }
+  container_sh 'stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit); test ! -e /shares/dst/s5-tree && test "$(cat "$stage/foreign.txt")" = foreign && rm "$stage/foreign.txt" && rmdir "$stage"' || { fail S5 "unexpected child was published or lost"; return; }
   call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true}"
   job=$(json_string job_id "$HTTP_BODY")
   [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" 120 && [ "$JOB_STATE" = "done" ] || { fail S5 "restore failed: ${JOB_BODY:-$HTTP_BODY}"; return; }
