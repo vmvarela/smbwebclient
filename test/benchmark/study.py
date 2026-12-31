@@ -19,9 +19,9 @@ WORK = Path(sys.argv[1])
 OUT = WORK / "out"
 SHARE = WORK / "share"
 TRASH = WORK / "trash"
-VERSIONS = ["2.9.1", "3.0.0", "4.0.0-dev"]
-CONTAINERS = dict(zip(VERSIONS, ("smbbench-2", "smbbench-3", "smbbench-4")))
-PORTS = dict(zip(VERSIONS, (18079, 18080, 18081)))
+VERSIONS = ["3.0.0", "4.0-1MiB", "4.0-2MiB", "4.0-4MiB"]
+CONTAINERS = dict(zip(VERSIONS, ("smbbench-3", "smbbench-4-1", "smbbench-4-2", "smbbench-4-4")))
+PORTS = dict(zip(VERSIONS, (18080, 18081, 18082, 18083)))
 MIB = 1024 * 1024
 USER, PASSWORD = "alice", "alice-testpass"
 RNG = random.Random(20261231)
@@ -103,7 +103,7 @@ class Client:
         return self.request(path, ["-H", "Content-Type: application/json", "--data-binary", json.dumps(data)])
 
     def login(self):
-        if self.version == "4.0.0-dev":
+        if self.version.startswith("4.0-"):
             self.json_call("/api/login", {"server": "127.0.0.1", "domain": "", "user": USER, "password": PASSWORD})
             obj = json.loads(self.body.read_bytes())
             assert any(s["name"] == "bench" for s in obj["shares"]), "bench share absent"
@@ -128,7 +128,7 @@ class Client:
 
     def list_directory(self, count):
         name = f"list{count}"
-        if self.version == "4.0.0-dev":
+        if self.version.startswith("4.0-"):
             result = self.request("/api/list?" + urlencode({"share": "bench", "path": name}))
             actual = {e["name"] for e in json.loads(self.body.read_bytes())["entries"]}
         else:
@@ -141,7 +141,7 @@ class Client:
 
     def download(self, size, hashes):
         path = f"files/{size}m.bin"
-        if self.version == "4.0.0-dev":
+        if self.version.startswith("4.0-"):
             result = self.request("/api/download?" + urlencode({"share": "bench", "path": path}))
         elif self.version == "2.9.1":
             # Original direct streaming fails; measure documented disk cache with a cold file.
@@ -159,7 +159,7 @@ class Client:
         name = f"upload-{size}-{sample}.bin"
         path = SHARE / parent / name
         source = SHARE / "files" / f"{size}m.bin"
-        if self.version == "4.0.0-dev":
+        if self.version.startswith("4.0-"):
             result = self.request("/api/upload?" + urlencode({"share": "bench", "path": parent, "name": name}),
                                   ["--data-binary", "@" + str(source)])
         else:
@@ -179,7 +179,7 @@ class Client:
         path = SHARE / parent / name
         shutil.copyfile(SHARE / "files" / f"{size}m.bin", path)
         path.chmod(0o666)
-        if self.version == "4.0.0-dev":
+        if self.version.startswith("4.0-"):
             result = self.json_call("/api/delete", {"share": "bench", "path": parent + "/" + name, "is_dir": False})
             entry = json.loads(self.body.read_bytes())["id"]
         else:
@@ -191,7 +191,7 @@ class Client:
             result = self.request(self.route(parent), args, status=(302, 303))
         if path.exists():
             raise RuntimeError("delete left original on share")
-        if self.version == "4.0.0-dev":
+        if self.version.startswith("4.0-"):
             # Validate recoverability independently, after the measured delete.
             self.json_call("/api/trash/restore", {"share": "bench", "id": entry, "is_dir": False})
             if not path.is_file() or digest(path) != hashes[size]:
@@ -317,7 +317,7 @@ def main():
         client = Client(version)
         for i in range(25):
             try:
-                if version == "4.0.0-dev":
+                if version.startswith("4.0-"):
                     client.request("/")
                 else:
                     client.request(client.route("list100"), status=(200, 302, 401))
@@ -339,7 +339,7 @@ def main():
     finally:
         memory.stop.set()
         memory.thread.join()
-    results = {"method": "upload-only profile, same Samba and random serial order; data validated by SHA-256; server phase timings in log", "hashes": hashes,
+    results = {"method": "upload-only cap comparison 1/2/4 MiB, same Samba and random serial order; data validated by SHA-256; server phase timings in logs", "hashes": hashes,
                "results": summary(), "memory": memory.report(idle), "failures": FAILURES, "raw": RECORDS}
     (OUT / "results.json").write_text(json.dumps(results, indent=2))
     print("BENCHMARK_SUMMARY_START")
@@ -347,7 +347,7 @@ def main():
     print("BENCHMARK_SUMMARY_END")
     for client in clients.values():
         client.body.unlink(missing_ok=True)
-    if not {"3.0.0", "4.0.0-dev"} <= clients.keys() or not RECORDS:
+    if set(clients) != set(VERSIONS) or FAILURES or len(RECORDS) != len(VERSIONS) * 2 * 15:
         return 2
     return 0
 

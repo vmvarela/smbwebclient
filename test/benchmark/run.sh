@@ -10,8 +10,16 @@ test "$(git rev-parse v3.0.0^{})" = 925fcbd61f926d40ed663361e18e5fa1ad85907a
 git archive v2.9.1 | tar -x -C "$WORK/v2"
 git archive v3.0.0 | tar -x -C "$WORK/v3"
 # Source changes on this branch are profiling instrumentation only.
-zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -Dversion=4.0.0-bench
-sha256sum zig-out/bin/smbwebclient | tee "$WORK/out/zig-binary.sha256"
+# Same source and optimization, varying only the negotiated write chunk cap.
+cp src/libsmb2/client.zig "$WORK/client.original.zig"
+for size in 1 2 4; do
+  sed "s/MAX_WRITE_CHUNK: usize = 1024 \* 1024;/MAX_WRITE_CHUNK: usize = $size * 1024 * 1024;/" "$WORK/client.original.zig" > src/libsmb2/client.zig
+  grep -F "MAX_WRITE_CHUNK: usize = $size * 1024 * 1024;" src/libsmb2/client.zig
+  zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -Dversion=4.0.0-bench
+  cp zig-out/bin/smbwebclient "$WORK/smbwebclient-$size"
+done
+cp "$WORK/client.original.zig" src/libsmb2/client.zig
+sha256sum "$WORK"/smbwebclient-{1,2,4} | tee "$WORK/out/zig-binary.sha256"
 # The original direct-to-browser get returns zero bytes. Use its documented
 # subclass configuration for a separate, cold-cache download comparison only.
 cat > "$WORK/v2/benchmark-download.php" <<'PHP'
@@ -82,7 +90,7 @@ chmod 0700 "$WORK/trash"
 docker network create --internal smbbench-isolated
 cleanup() {
   set +e
-  for c in smbbench-2 smbbench-3 smbbench-4 smbbench-smb; do
+  for c in smbbench-2 smbbench-3 smbbench-4-1 smbbench-4-2 smbbench-4-4 smbbench-smb; do
     docker logs --tail 1000 "$c" > "$WORK/out/$c.log" 2>&1 || true
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
@@ -96,7 +104,11 @@ if [ "$V2" = 1 ]; then
   docker run -d --name smbbench-2 --network container:smbbench-smb -v "$WORK/benchmark.ini:/usr/local/etc/php/conf.d/zz-benchmark.ini:ro" -e LANG=C smbbench-v2
 fi
 docker run -d --name smbbench-3 --network container:smbbench-smb -v "$WORK/Caddyfile:/app/Caddyfile:ro" -v "$WORK/benchmark.ini:/usr/local/etc/php/conf.d/zz-benchmark.ini:ro" -e SERVER_NAME=:18080 -e SMB_DEFAULT_SERVER=127.0.0.1 -e SMB_SERVER_LIST=127.0.0.1 -e APP_DEFAULT_LANGUAGE=en smbbench-v3
-docker run -d --name smbbench-4 --user "$(id -u):$(id -g)" --network container:smbbench-smb -v "$ROOT/zig-out/bin/smbwebclient:/smbwebclient:ro" -v "$WORK/trash:/trash" -e SMBWEBCLIENT_PORT=18081 -e SMBWEBCLIENT_TRASH_DIR=/trash --entrypoint /smbwebclient debian:bookworm-slim serve
+for spec in 1:18081 2:18082 4:18083; do
+  size=${spec%:*}; port=${spec#*:}
+  mkdir -m 0700 "$WORK/trash-$size"
+  docker run -d --name "smbbench-4-$size" --user "$(id -u):$(id -g)" --network container:smbbench-smb -v "$WORK/smbwebclient-$size:/smbwebclient:ro" -v "$WORK/trash-$size:/trash" -e SMBWEBCLIENT_PORT="$port" -e SMBWEBCLIENT_TRASH_DIR=/trash --entrypoint /smbwebclient debian:bookworm-slim serve
+done
 {
   date -u
   uname -a
@@ -114,7 +126,7 @@ docker run -d --name smbbench-4 --user "$(id -u):$(id -g)" --network container:s
     docker exec smbbench-2 php -v
     docker exec smbbench-2 smbclient --version
   fi
-  docker inspect --format '{{.Name}} {{.Image}}' smbbench-smb smbbench-3 smbbench-4
+  docker inspect --format '{{.Name}} {{.Image}}' smbbench-smb smbbench-3 smbbench-4-1 smbbench-4-2 smbbench-4-4
   if [ "$V2" = 1 ]; then docker inspect --format '{{.Name}} {{.Image}}' smbbench-2; fi
 } > "$WORK/out/environment.txt" 2>&1 || true
 cat "$WORK/out/environment.txt"
