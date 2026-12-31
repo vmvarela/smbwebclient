@@ -1,6 +1,12 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h>
+#include <stdio.h>
+
+static int trash_error(const char *operation, DWORD error) {
+    fprintf(stderr, "local trash: %s failed (Windows error %lu)\n", operation, (unsigned long)error);
+    return 0;
+}
 
 static int trusted_sid(PSID sid, PSID user) {
     return EqualSid(sid, user) || IsWellKnownSid(sid, WinLocalSystemSid) ||
@@ -13,45 +19,48 @@ int smbwebclient_private_dir(HANDLE dir, int created) {
     union { TOKEN_USER alignment; BYTE bytes[512]; } token_data;
     HANDLE token;
     DWORD size;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return trash_error("open token", GetLastError());
     BOOL ok = GetTokenInformation(token, TokenUser, token_data.bytes, sizeof(token_data), &size);
+    DWORD token_error = ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(token);
-    if (!ok) return 0;
+    if (!ok) return trash_error("read user SID", token_error);
     PSID user = ((TOKEN_USER *)token_data.bytes)->User.Sid;
     BY_HANDLE_FILE_INFORMATION info;
-    if (!GetFileInformationByHandle(dir, &info) ||
-        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    if (!GetFileInformationByHandle(dir, &info)) return trash_error("read directory attributes", GetLastError());
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return trash_error("unsafe directory type", ERROR_ACCESS_DENIED);
     PSID owner = NULL;
     PACL acl = NULL;
     PSECURITY_DESCRIPTOR sd = NULL;
-    if (GetSecurityInfo(dir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                        &owner, NULL, &acl, NULL, &sd) != ERROR_SUCCESS) return 0;
+    DWORD rc = GetSecurityInfo(dir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                               &owner, NULL, &acl, NULL, &sd);
+    if (rc != ERROR_SUCCESS) return trash_error("read owner and ACL", rc);
     int valid = owner && trusted_sid(owner, user);
     LocalFree(sd);
-    if (!valid) return 0;
+    if (!valid) return trash_error("untrusted directory owner", ERROR_ACCESS_DENIED);
     if (created) {
         BYTE system[SECURITY_MAX_SID_SIZE], admins[SECURITY_MAX_SID_SIZE], acl_buf[512];
         DWORD ss = sizeof(system), as = sizeof(admins);
         if (!CreateWellKnownSid(WinLocalSystemSid, NULL, system, &ss) ||
-            !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &as)) return 0;
+            !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &as)) return trash_error("create built-in SIDs", GetLastError());
         acl = (PACL)acl_buf;
-        if (!InitializeAcl(acl, sizeof(acl_buf), ACL_REVISION)) return 0;
+        if (!InitializeAcl(acl, sizeof(acl_buf), ACL_REVISION)) return trash_error("initialize ACL", GetLastError());
         PSID allowed[] = { user, system, admins };
         for (int i = 0; i < 3; ++i)
             if (!AddAccessAllowedAceEx(acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
-                                       FILE_ALL_ACCESS, allowed[i])) return 0;
+                                       FILE_ALL_ACCESS, allowed[i])) return trash_error("add private ACE", GetLastError());
         HANDLE write = ReOpenFile(dir, WRITE_DAC | READ_CONTROL,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-        if (write == INVALID_HANDLE_VALUE) return 0;
-        DWORD rc = SetSecurityInfo(write, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        if (write == INVALID_HANDLE_VALUE) return trash_error("reopen directory for ACL", GetLastError());
+        rc = SetSecurityInfo(write, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                                    NULL, NULL, acl, NULL);
         CloseHandle(write);
-        if (rc != ERROR_SUCCESS) return 0;
+        if (rc != ERROR_SUCCESS) return trash_error("set private ACL", rc);
     }
     sd = NULL;
-    if (GetSecurityInfo(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &sd) != ERROR_SUCCESS) return 0;
+    rc = GetSecurityInfo(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &acl, NULL, &sd);
+    if (rc != ERROR_SUCCESS) return trash_error("read back ACL", rc);
     SECURITY_DESCRIPTOR_CONTROL control;
     DWORD revision;
     valid = acl != NULL && GetSecurityDescriptorControl(sd, &control, &revision) &&
@@ -66,16 +75,17 @@ int smbwebclient_private_dir(HANDLE dir, int created) {
         }
     }
     LocalFree(sd);
-    return valid;
+    return valid ? 1 : trash_error("verify protected ACL", ERROR_ACCESS_DENIED);
 }
 int smbwebclient_sync_dir(HANDLE dir) {
     HANDLE write = ReOpenFile(dir, GENERIC_WRITE,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    if (write == INVALID_HANDLE_VALUE) return 0;
+    if (write == INVALID_HANDLE_VALUE) return trash_error("reopen directory for flush", GetLastError());
     BOOL ok = FlushFileBuffers(write);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(write);
-    return ok != 0;
+    return ok ? 1 : trash_error("flush directory", error);
 }
 
 #else
