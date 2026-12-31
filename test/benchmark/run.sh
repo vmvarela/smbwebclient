@@ -14,8 +14,10 @@ zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -Dversion=4.0.0-benc
 sha256sum zig-out/bin/smbwebclient | tee "$WORK/out/zig-binary.sha256"
 cat > "$WORK/v2/Dockerfile" <<'DOCKER'
 # PHP 5 is required by the legacy script's pre-PHP-7 variable semantics.
-FROM php:5.6-apache
-# Stretch is archived; keep APT signature verification enabled.
+FROM php:5.6-apache@sha256:0a40fd273961b99d8afe69a61a68c73c04bc0caa9de384d3b2dd9e7986eec86d
+# Stretch archives are also signed by newer Debian keys absent from the old image.
+COPY --from=debian:bookworm-slim /usr/share/keyrings/debian-archive-keyring.gpg /etc/apt/trusted.gpg.d/benchmark-current.gpg
+# Keep APT signature verification enabled.
 RUN rm -f /etc/apt/sources.list.d/* \
  && printf '%s\n' 'deb [check-valid-until=no] http://archive.debian.org/debian stretch main' 'deb [check-valid-until=no] http://archive.debian.org/debian-security stretch/updates main' > /etc/apt/sources.list \
  && apt-get update && apt-get install -y --no-install-recommends smbclient && rm -rf /var/lib/apt/lists/*
