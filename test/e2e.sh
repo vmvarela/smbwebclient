@@ -880,6 +880,8 @@ s8_slow_idle
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 if [ "$FAIL_COUNT" != "0" ]; then
+  tail -n 40 "$TMP/server.log" >&2 || true
+  docker exec "$CID" sh -c 'tail -n 40 /var/log/samba/log.*' >&2 || true
   exit 1
 fi
 exit 0
