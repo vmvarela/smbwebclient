@@ -69,6 +69,9 @@ directly to the network. For HTTPS, terminate TLS in an external reverse proxy
 (Caddy) in front of it — see [docs/https-proxy.md](docs/https-proxy.md)
 (including its real-origin caveat). Samba server compatibility notes are in
 [docs/compat-matrix.md](docs/compat-matrix.md).
+Directory copies are limited to 10,000 entries (including directories) because
+creation handles remain open until publication. Larger trees must be split into
+smaller operations; servers may impose lower handle limits.
 
 ### Recoverable trash (file phase)
 

@@ -7,7 +7,7 @@ const builtin = @import("builtin");
 const trash_store = @import("trash_store.zig");
 const lib = @import("libsmb2/client.zig");
 
-pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete };
+pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete, DirectoryTooLarge };
 pub const Creds = lib.Creds;
 pub const validShareName = lib.validShareName;
 
@@ -575,7 +575,7 @@ const LockedNode = struct {
     is_dir: bool,
 };
 
-const MAX_TRASH_NODES = 10000;
+const MAX_DIRECTORY_NODES = 10000;
 const FILE_ATTRIBUTE_DIRECTORY = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
 
@@ -625,7 +625,7 @@ const LockedTree = struct {
 
     fn lock(tree: *LockedTree, cp: []const u8, relative: []const u8, is_dir: bool, expected_inode: ?u64, depth: u32) Error!void {
         try checkCancel(tree.cancel);
-        if (tree.nodes.items.len >= MAX_TRASH_NODES or depth > PURGE_MAX_DEPTH or cp.len > MAX_PATH_LEN) return error.Unavailable;
+        if (tree.nodes.items.len >= MAX_DIRECTORY_NODES or depth > PURGE_MAX_DEPTH or cp.len > MAX_PATH_LEN) return error.Unavailable;
         const path = try lib.dupZ(tree.arena, cp);
         var fh: ?*lib.Fh = null;
         if (lib.smbwebclient_capture_open(tree.ctx, path.ptr, &fh, @intFromBool(is_dir), 1) < 0 or fh == null) return error.Unavailable;
@@ -927,7 +927,7 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     progress.bytes_total.store(@intCast(entry.metadata.size), .monotonic);
     while (iterator.next() catch return error.Unavailable) |file| {
         try checkCancel(cancel);
-        if (nodes.items.len >= MAX_TRASH_NODES or file.kind == .sym_link or file.link_name.len != 0) return error.InvalidPath;
+        if (nodes.items.len >= MAX_DIRECTORY_NODES or file.kind == .sym_link or file.link_name.len != 0) return error.InvalidPath;
         const directory = file.kind == .directory;
         if (directory and file.size != 0) return error.InvalidPath;
         const relative = try archivePath(arena, file.name, directory);
@@ -986,6 +986,7 @@ fn verifyTreeEntries(ctx: *?*lib.Context, nodes: []const StagedNode) Error!void 
             if (rc < 0) return error.Unavailable;
             const name = std.mem.sliceTo(&entry.name, 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if ((entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.Conflict;
             count += 1;
             if (count >= nodes.len) return error.Conflict;
         }
@@ -1066,8 +1067,6 @@ const PlanNode = struct {
     dst: []const u8,
 };
 
-const MAX_PLAN_NODES: usize = 100000;
-
 const TreeWalk = struct {
     arena: std.mem.Allocator,
     src: *lib.Conn,
@@ -1093,7 +1092,7 @@ const TreeWalk = struct {
         } else |err| {
             if (err != error.NotFound) return err;
         }
-        if (self.plan.items.len >= MAX_PLAN_NODES) return error.Unavailable;
+        if (self.plan.items.len >= MAX_DIRECTORY_NODES) return error.DirectoryTooLarge;
 
         if (info.is_dir) {
             try self.plan.append(self.arena, .{ .kind = .dir, .src = src_cp, .dst = dst_cp });
@@ -1197,6 +1196,7 @@ pub fn copyJob(
                 try copyFileContent(arena, &src_conn, dst_ctx.?, staged.fh.?, node.src, buf, progress, cancel);
         }
         try checkCancel(cancel);
+        try verifyTreeEntries(&dst_ctx, nodes.items);
         try closeStagedChildren(dst_ctx.?, nodes.items);
     } else {
         if (top.size > std.math.maxInt(i64)) return error.Unavailable;
