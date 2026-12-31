@@ -178,7 +178,7 @@ jobs:
           sudo apt-get install -y scdoc
 
       - name: Download target artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: zig-target-*
           path: artifacts
@@ -326,7 +326,7 @@ jobs:
 
       - name: Download release artifacts
         if: steps.gate.outputs.stable == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: zig-release-dist
           path: dist
@@ -519,7 +519,7 @@ jobs:
 
       - name: Download release artifacts
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_HOMEBREW_TOKEN == 'true' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: zig-release-dist
           path: artifacts
@@ -639,7 +639,7 @@ jobs:
 
       - name: Download release artifacts
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_AUR_KEY == 'true' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: zig-release-dist
           path: artifacts
@@ -1047,7 +1047,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: pypi-wheels
           path: dist/
