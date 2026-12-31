@@ -959,7 +959,7 @@ s7_legacy_trash_preserved() {
 }
 
 s9_transport() {
-  local f="$TMP/s9-file.txt" out="$TMP/s9-download.txt"
+  local f="$TMP/s9-file.txt" out="$TMP/s9-download.txt" n
   # Prove Samba really accepts a guest mapping with unsigned client protection.
   docker exec "$CID" smbclient //127.0.0.1/guest -U unknown-s9%wrong --option='client signing=disabled' -c ls >"$TMP/s9-guest.log" 2>&1 &&
     grep -q 'guest-proof.txt' "$TMP/s9-guest.log" || { fail S9 "guest control failed"; return; }
@@ -971,7 +971,21 @@ s9_transport() {
   [ "$HTTP_CODE" = "200" ] || { fail S9 "encrypted upload HTTP $HTTP_CODE"; return; }
   download sealed s9-file.txt "$out"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$out" || { fail S9 "encrypted download failed"; return; }
-  pass S9 "unsigned guest rejected; encrypted share verified"
+  # Verify the same credentials can use SMB2 but not the encrypted share.
+  docker exec "$CID" smbclient //127.0.0.1/src -U "$E2E_USER%$E2E_PASS" -m SMB2_10 -c ls >"$TMP/s9-smb2.log" 2>&1 ||
+    { fail S9 "SMB2 control failed"; return; }
+  if docker exec "$CID" smbclient //127.0.0.1/sealed -U "$E2E_USER%$E2E_PASS" -m SMB2_10 -c ls >"$TMP/s9-sealed-smb2.log" 2>&1; then
+    fail S9 "encrypted share accepted SMB2 without encryption"; return
+  fi
+  # The first rejected guest login above also counts; successes do not reset it.
+  for n in 1 2 3 4; do
+    call POST /api/login "" "{\"server\":\"$SMB_SERVER\",\"user\":\"unknown-s9\",\"password\":\"wrong\"}"
+    [ "$HTTP_CODE" = "403" ] || { fail S9 "guest failure budget mismatch ($HTTP_CODE)"; return; }
+  done
+  if do_login || [ "$HTTP_CODE" != "429" ]; then
+    fail S9 "five guest failures did not trigger login lockout"; return
+  fi
+  pass S9 "unsigned guest rejected; encrypted share verified; lockout enforced"
 }
 
 s8_slow_idle() {
