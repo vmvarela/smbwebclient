@@ -502,6 +502,7 @@ fn jobErrString(err: smb.Error) []const u8 {
     return switch (err) {
         error.InvalidPath => "bad request",
         error.LogonFailed => "unauthorized",
+        error.SigningRequired => "SMB signing required or signature verification failed",
         error.AccessDenied => "forbidden",
         error.NotFound => "not found",
         error.Conflict => "conflict",
@@ -858,6 +859,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
     switch (err) {
         error.InvalidPath => return respondError(req, alloc, .bad_request, "bad request"),
         error.LogonFailed => return respondError(req, alloc, .unauthorized, "unauthorized"),
+        error.SigningRequired => return respondError(req, alloc, .forbidden, "SMB signing required or signature verification failed"),
         error.AccessDenied => return respondError(req, alloc, .forbidden, "forbidden"),
         error.NotFound => return respondError(req, alloc, .not_found, "not found"),
         error.Conflict => return respondError(req, alloc, .conflict, "conflict"),
@@ -1043,7 +1045,7 @@ fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
         .password = body_req.password,
     };
     const shares = smb.enumShares(alloc, smb_creds) catch |err| {
-        if (err == error.LogonFailed) loginRecordFailure(io);
+        if (err == error.LogonFailed or err == error.SigningRequired) loginRecordFailure(io);
         return respondSmbError(req, alloc, err);
     };
     loginRecordSuccess(io);
