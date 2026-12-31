@@ -779,6 +779,14 @@ s5_directory_capture() {
   [ "$HTTP_CODE" = "200" ] && printf '%s' "$HTTP_BODY" | grep -q '"original_path":"s5-tree","is_dir":true' || { fail S5 "directory not listed in trash"; return; }
   local id
   id=$(basename "$(dirname "$archive")")
+  local meta
+  meta="$(dirname "$archive")/metadata.json"
+  cp "$meta" "$TMP/s5-metadata.json" || { fail S5 "metadata backup failed"; return; }
+  sed 's|"original_path":"s5-tree"|"original_path":"s5-tree:extra"|' "$TMP/s5-metadata.json" >"$meta"
+  call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true}"
+  job=$(json_string job_id "$HTTP_BODY")
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "error" ] && [ -f "$archive" ] || { fail S5 "invalid directory metadata accepted"; return; }
+  cp "$TMP/s5-metadata.json" "$meta" || { fail S5 "metadata recovery failed"; return; }
   # Restore must not overwrite an existing destination, and must retain the archive.
   api_mkdir dst s5-tree
   [ "$HTTP_CODE" = "200" ] || { fail S5 "restore conflict fixture failed"; return; }
@@ -795,9 +803,10 @@ s5_directory_capture() {
   [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" 120 && [ "$JOB_STATE" = "error" ] && [ -f "$archive" ] || { fail S5 "unexpected child accepted during restore"; return; }
   wait "$injector" || { fail S5 "unexpected child fixture failed"; return; }
   container_sh 'stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit); test ! -e /shares/dst/s5-tree && test "$(cat "$stage/foreign.txt")" = foreign && rm "$stage/foreign.txt" && rmdir "$stage"' || { fail S5 "unexpected child was published or lost"; return; }
-  call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true}"
+  call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true,\"original_path\":\"s5-redirected\"}"
   job=$(json_string job_id "$HTTP_BODY")
   [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" 120 && [ "$JOB_STATE" = "done" ] || { fail S5 "restore failed: ${JOB_BODY:-$HTTP_BODY}"; return; }
+  container_sh 'test ! -e /shares/dst/s5-redirected' || { fail S5 "client redirected directory restore"; return; }
   download dst s5-tree%2Fkeep.txt "$TMP/s5-restore"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s5-restore" || { fail S5 "restored file differs"; return; }
   container_sh 'test -d /shares/dst/s5-tree/empty && test "$(find /shares/dst/s5-tree/bulk -type f | wc -l)" = 1000 && test "$(cat /shares/dst/s5-tree/ñ-文件.txt)" = unicode' && [ ! -e "$archive" ] || { fail S5 "restore lost empty folder or retained archive"; return; }
@@ -853,8 +862,10 @@ s6_trash_isolation() {
   download dst s6-file.txt "$TMP/s6-out"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$TMP/s6-replacement" "$TMP/s6-out" || { fail S6 "replacement overwritten"; return; }
   container_sh 'rm /shares/dst/s6-file.txt' || { fail S6 "fixture cleanup failed"; return; }
-  call POST /api/trash/restore "$owner" "{\"share\":\"dst\",\"id\":\"$id\"}"
+  # Client-supplied original_path is not authoritative.
+  call POST /api/trash/restore "$owner" "{\"share\":\"dst\",\"id\":\"$id\",\"original_path\":\"s6-redirected.txt\"}"
   [ "$HTTP_CODE" = "200" ] || { fail S6 "owner restore HTTP $HTTP_CODE"; return; }
+  container_sh 'test ! -e /shares/dst/s6-redirected.txt' || { fail S6 "client redirected restore"; return; }
   download dst s6-file.txt "$TMP/s6-out"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s6-out" || { fail S6 "restored content mismatch"; return; }
   printf '%s\n%s\n' "$original_pw" "$original_pw" | docker exec -i "$CID" smbpasswd -s "$E2E_USER" >/dev/null || { fail S6 "password reset failed"; return; }
@@ -878,6 +889,21 @@ s7_legacy_trash_preserved() {
   id=$(json_string id "$HTTP_BODY")
   entry_dir=$(find "$TMP/trash" -type d -name "$id" -print -quit)
   [ -n "$entry_dir" ] || { fail S7 "entry directory missing"; return; }
+  # A valid JSON document with an invalid destination must not be restored.
+  cp "$entry_dir/metadata.json" "$TMP/s7-metadata.json" || { fail S7 "metadata backup failed"; return; }
+  local bad_path digest
+  for bad_path in "../outside" ".smbwebclient-trash/keep" "s7-corrupt.txt:extra" ""; do
+    sed 's|"original_path":"s7-corrupt.txt"|"original_path":"'"$bad_path"'"|' "$TMP/s7-metadata.json" >"$entry_dir/metadata.json"
+    call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\"}"
+    [ "$HTTP_CODE" = "400" ] && [ -f "$entry_dir/ready" ] || { fail S7 "invalid restore path HTTP $HTTP_CODE"; return; }
+  done
+  # A syntactically valid but incorrect digest must not publish the payload.
+  digest=$(json_string sha256 "$(cat "$TMP/s7-metadata.json")")
+  [ -n "$digest" ] || { fail S7 "missing digest"; return; }
+  sed "s/$digest/$(printf '%064d' 0)/" "$TMP/s7-metadata.json" >"$entry_dir/metadata.json"
+  call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\"}"
+  [ "$HTTP_CODE" = "502" ] && [ -f "$entry_dir/ready" ] || { fail S7 "incorrect digest accepted"; return; }
+  container_sh 'test ! -e /shares/dst/s7-corrupt.txt && test ! -e /shares/outside && test "$(cat /shares/dst/.smbwebclient-trash/keep)" = legacy' || { fail S7 "invalid metadata modified remote data"; return; }
   printf '{broken' >"$entry_dir/metadata.json"
   call GET '/api/trash?share=dst' "$TOKEN"
   entry=$(trash_entry "$HTTP_BODY" "$id")
