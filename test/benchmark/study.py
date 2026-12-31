@@ -143,6 +143,11 @@ class Client:
         path = f"files/{size}m.bin"
         if self.version == "4.0.0-dev":
             result = self.request("/api/download?" + urlencode({"share": "bench", "path": path}))
+        elif self.version == "2.9.1":
+            # Original direct streaming fails; measure documented disk cache with a cold file.
+            subprocess.run(["docker", "exec", CONTAINERS[self.version], "rm", "-f",
+                            "/tmp/swc-benchmark-cache/WORKGROUP/127.0.0.1/bench/" + path], check=True)
+            result = self.request(self.route(path, download=True).replace("smbwebclient.php", "benchmark-download.php", 1))
         else:
             result = self.request(self.route(path, download=True))
         if self.body.stat().st_size != size * MIB or digest(self.body) != hashes[size]:
@@ -338,7 +343,7 @@ def main():
     finally:
         memory.stop.set()
         memory.thread.join()
-    results = {"method": "same isolated loopback Samba, serial randomized order, 1 warmup per group, validate hashes and paths outside timed curl request; PHP page HTML vs Zig JSON, no browser rendering; delete v4 is recoverable, PHP permanent; timings represent operation acknowledgement before redirect", "hashes": hashes,
+    results = {"method": "same isolated loopback Samba, serial randomized order, 1 warmup per group, validate hashes and paths outside timed curl request; PHP page HTML vs Zig JSON, no browser rendering; delete v4 is recoverable, PHP permanent; timings represent operation acknowledgement before redirect; v2.9.1 downloads use documented cold local cache mode because default streaming returned zero bytes in run 53008939348", "hashes": hashes,
                "results": summary(), "memory": memory.report(idle), "failures": FAILURES, "raw": RECORDS}
     (OUT / "results.json").write_text(json.dumps(results, indent=2))
     print("BENCHMARK_SUMMARY_START")

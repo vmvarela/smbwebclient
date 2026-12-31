@@ -12,6 +12,18 @@ git archive v3.0.0 | tar -x -C "$WORK/v3"
 git diff --exit-code 215968074a2e19b7a2bec8e772820c4198d5dc62 HEAD -- src apps config build.zig build.zig.zon smbwebclient_root.zig
 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -Dversion=4.0.0-bench
 sha256sum zig-out/bin/smbwebclient | tee "$WORK/out/zig-binary.sha256"
+# The original direct-to-browser get returns zero bytes. Use its documented
+# subclass configuration for a separate, cold-cache download comparison only.
+cat > "$WORK/v2/benchmark-download.php" <<'PHP'
+<?php
+$SMBWEBCLIENT_CLASS = 'benchmark_download';
+require __DIR__ . '/smbwebclient.php';
+class benchmark_download extends smbwebclient {
+    var $cfgCachePath = '/tmp/swc-benchmark-cache/';
+}
+$swc = new benchmark_download;
+$swc->Run();
+PHP
 cat > "$WORK/v2/Dockerfile" <<'DOCKER'
 # PHP 5 is required by the legacy script's pre-PHP-7 variable semantics.
 FROM php:5.6-apache@sha256:0a40fd273961b99d8afe69a61a68c73c04bc0caa9de384d3b2dd9e7986eec86d
@@ -24,7 +36,8 @@ RUN rm -f /etc/apt/sources.list.d/* \
  && apt-get update && apt-get install -y --no-install-recommends smbclient && rm -rf /var/lib/apt/lists/*
 RUN sed -i 's/Listen 80/Listen 18079/' /etc/apache2/ports.conf && sed -i 's/:80>/:18079>/' /etc/apache2/sites-available/000-default.conf
 RUN printf '[global]\nclient min protocol = SMB2\nclient max protocol = SMB3\n' > /etc/samba/smb.conf
-COPY smbwebclient.php /var/www/html/smbwebclient.php
+RUN mkdir -p /tmp/swc-benchmark-cache && chown www-data:www-data /tmp/swc-benchmark-cache
+COPY smbwebclient.php benchmark-download.php /var/www/html/
 DOCKER
 # Prefer the exact historical published image only if its revision is verified.
 if docker pull ghcr.io/vmvarela/smbwebclient:3.0.0 && [ "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' ghcr.io/vmvarela/smbwebclient:3.0.0)" = 925fcbd61f926d40ed663361e18e5fa1ad85907a ]; then
