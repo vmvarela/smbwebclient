@@ -115,6 +115,7 @@ done
 
 cp LICENSE "$STAGE/LICENSE"
 cp zig-out/lib/LICENCE-LGPL-2.1.txt "$STAGE/LICENCE-LGPL-2.1.txt"
+bash packaging/stage-lgpl.sh "$STAGE"
 
 # Man page (needs scdoc + gzip; fails loudly if either is missing).
 zig build man
