@@ -8,14 +8,13 @@
 #                arm64 → aarch64 binaries (deb: arm64,  rpm: aarch64)
 #                arm7  → armv7 binaries   (deb: armhf,  rpm: armv7hl)
 #                386   → x86 binaries     (deb: i386,   rpm: i686)
-#   BINPATH  — path to the staged binary, relative to the working directory
-#              (e.g. "smbwebclient"). The working directory must also contain
-#              ./LICENSE and ./LICENCE-LGPL-2.1.txt (staged from the repo).
+# The staging directory contains ./smbwebclient, ./LICENSE and
+# ./LICENCE-LGPL-2.1.txt.
 #
 # Invocation (from the staging directory):
-#   BINPATH=smbwebclient VERSION=4.0.0 GOARCH=amd64 nfpm package -p deb -f packaging/nfpm.yaml -t dist/
-#   BINPATH=smbwebclient VERSION=4.0.0 GOARCH=amd64 nfpm package -p rpm -f packaging/nfpm.yaml -t dist/
-#   BINPATH=smbwebclient VERSION=4.0.0 GOARCH=amd64 nfpm package -p apk -f packaging/nfpm.yaml -t dist/
+#   VERSION=4.0.0 GOARCH=amd64 nfpm package -p deb -f packaging/nfpm.yaml -t dist/
+#   VERSION=4.0.0 GOARCH=amd64 nfpm package -p rpm -f packaging/nfpm.yaml -t dist/
+#   VERSION=4.0.0 GOARCH=amd64 nfpm package -p apk -f packaging/nfpm.yaml -t dist/
 
 name: smbwebclient
 arch: "${GOARCH}"
@@ -26,7 +25,7 @@ homepage: https://github.com/vmvarela/smbwebclient
 license: MIT
 
 contents:
-  - src: "${BINPATH}"
+  - src: ./smbwebclient
     dst: /usr/bin/smbwebclient
     file_info:
       mode: 0755

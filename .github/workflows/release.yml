@@ -33,7 +33,7 @@ jobs:
       tag: ${{ steps.guard.outputs.tag }}
       prerelease: ${{ steps.guard.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check release tag
@@ -91,18 +91,18 @@ jobs:
             ext: ""
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
 
       - name: Cache Zig
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/zig
           key: zig-cache-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
@@ -127,7 +127,7 @@ jobs:
           cp zig-out/lib/libsmb2.a "stage/libsmb2-${ARCH}-${OS}.a"
 
       - name: Upload target artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zig-target-${{ matrix.arch }}-${{ matrix.os }}
           path: stage/
@@ -146,18 +146,18 @@ jobs:
       dist_count: ${{ steps.assets.outputs.count }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
 
       - name: Cache Zig
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/zig
           key: zig-cache-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
@@ -169,7 +169,7 @@ jobs:
           sudo apt-get install -y scdoc
 
       - name: Download target artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: zig-target-*
           path: artifacts
@@ -255,7 +255,7 @@ jobs:
         run: echo "count=$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zig-release-dist
           path: dist/
@@ -322,24 +322,20 @@ jobs:
 
       - name: Checkout
         if: steps.gate.outputs.stable == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download release artifacts
         if: steps.gate.outputs.stable == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zig-release-dist
           path: dist
 
       - name: Install nfpm
         if: steps.gate.outputs.stable == 'true'
-        run: |
-          NFPM_VERSION=2.45.1
-          curl -sfL -o /tmp/nfpm.tar.gz \
-            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
-          tar -xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
+        run: bash .github/scripts/install-nfpm.sh /usr/local/bin
 
       - name: Build Linux packages
         if: steps.gate.outputs.stable == 'true'
@@ -361,7 +357,7 @@ jobs:
             cp "dist/smbwebclient-${asset}" "$work/smbwebclient"
             chmod +x "$work/smbwebclient"
             cp dist/LICENSE dist/LICENCE-LGPL-2.1.txt dist/smbwebclient.1.gz "$work/"
-            (cd "$work" && BINPATH=smbwebclient VERSION="$VERSION" GOARCH="$goarch" \
+            (cd "$work" && VERSION="$VERSION" GOARCH="$goarch" \
               nfpm package -p "$format" \
                 -f "$GITHUB_WORKSPACE/packaging/nfpm.yaml" \
                 -t "$GITHUB_WORKSPACE/out")
@@ -523,7 +519,7 @@ jobs:
 
       - name: Download release artifacts
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_HOMEBREW_TOKEN == 'true' }}
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zig-release-dist
           path: artifacts
@@ -643,7 +639,7 @@ jobs:
 
       - name: Download release artifacts
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_AUR_KEY == 'true' }}
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zig-release-dist
           path: artifacts
@@ -700,7 +696,7 @@ jobs:
 
       - name: Publish to AUR
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_AUR_KEY == 'true' }}
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: smbwebclient
           pkgbuild: ./PKGBUILD
@@ -738,7 +734,7 @@ jobs:
 
       - name: Submit WinGet manifest
         if: ${{ steps.gate.outputs.run == 'true' && env.HAS_WINGET_TOKEN == 'true' }}
-        uses: vedantmgoyal9/winget-releaser@v2
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: vmvarela.smbwebclient
           installers-regex: 'smbwebclient-.*-windows\.exe$'
@@ -772,7 +768,7 @@ jobs:
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.gate.outputs.run == 'true'
         with:
           persist-credentials: false
@@ -1018,7 +1014,7 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.gate.outputs.run == 'true'
         with:
           persist-credentials: false
@@ -1033,7 +1029,7 @@ jobs:
           version: ${{ github.ref_name }}
           out: wheels
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.gate.outputs.run == 'true'
         with:
           name: pypi-wheels
@@ -1051,12 +1047,12 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pypi-wheels
           path: dist/
 
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   # ── OCI image on GHCR (stable tags, opt-in) ───────────────────────────
   # The image entrypoint is the binary itself with no arguments, which
@@ -1072,7 +1068,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
