@@ -1,7 +1,7 @@
 <p align="center">
   <a href="https://github.com/vmvarela/smbwebclient/actions/workflows/ci.yml"><img src="https://github.com/vmvarela/smbwebclient/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/vmvarela/smbwebclient/actions/workflows/release.yml"><img src="https://github.com/vmvarela/smbwebclient/actions/workflows/release.yml/badge.svg" alt="Zig Release"></a>
-  <a href="https://github.com/vmvarela/smbwebclient/blob/master/LICENSE"><img src="https://img.shields.io/github/license/vmvarela/smbwebclient" alt="License"></a>
+  <a href="https://github.com/vmvarela/smbwebclient/blob/next/LICENSE"><img src="https://img.shields.io/github/license/vmvarela/smbwebclient" alt="License"></a>
 </p>
 
 # smbwebclient

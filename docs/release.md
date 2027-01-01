@@ -25,23 +25,24 @@ relink objects, source, licenses and instructions under
 
 Workflow: [Zig Release](../.github/workflows/release.yml).
 
-1. A PR changing the release workflow or packaging rehearses a stable
-   release automatically. Manual dispatch accepts a stable `vX.Y.Z` version.
-   Both use the same nine builds, six Linux packages, complete checksum
-   verification, and local npm, wheel and OCI smoke tests. They never
-   create a GitHub release or publish to a registry.
-2. With approval, update `.github/prerelease-version` in a PR using a fresh
-   `vX.Y.Z-rc.N` tag. The merge to master creates that tag. An explicitly
-   authorized stable or candidate tag can also be pushed manually.
-3. Before release builds, the exact commit must be in master and its
-   master push CI must pass. The workflow waits up to ten minutes for CI;
-   failure or missing CI blocks publication.
-4. The verified 34-file candidate or 40-file stable artifact is uploaded
-   to a draft only after building and checking the version, complete file
-   set and hashes. The tag must refer to the built commit. The uploaded
-   assets and manifest are checked again before making the draft public.
-   Only OCI accepts testing; other channels remain stable-only.
-   An already published version is never overwritten.
+1. Release Drafter updates the release notes on ordinary merges. Nothing
+   is published.
+2. With approval, set `.github/release-version` in a PR to a fresh
+   `vX.Y.Z-rc.N` or `vX.Y.Z`. Merging to master triggers publication;
+   manually pushed version tags are also supported.
+3. The exact commit must pass master CI. The matrix builds executables
+   and relink objects; assembly verifies the base assets, builds the
+   six Linux packages for a stable version, tests relinking and verifies
+   the complete checksums.
+4. Release Drafter prepares the notes and attaches the assets to a draft.
+   The workflow checks the uploaded names and hashes before publishing.
+   A published version or tag pointing to a different commit is rejected.
+5. Distribution starts only once the release is public. OCI accepts
+   testing releases; other channels remain stable-only.
+
+A manual run (with a version input), or a PR changing release workflow
+or packaging, rehearses the same build and uses Release Drafter in
+dry-run mode. It never creates a tag, release or registry publication.
 
 ## External distribution
 

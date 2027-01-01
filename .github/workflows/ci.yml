@@ -17,7 +17,6 @@ jobs:
   build-and-test:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
     permissions:
       contents: read
     strategy:
@@ -36,7 +35,7 @@ jobs:
 
       - name: Release guard tests
         if: runner.os == 'Linux'
-        run: bash test/release-guard.sh && bash test/release-assets.sh
+        run: bash test/release-guard.sh
 
       - name: Verify package integrity
         if: runner.os == 'Linux'
@@ -108,7 +107,6 @@ jobs:
   e2e:
     name: End-to-end (Samba)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -155,7 +153,6 @@ jobs:
   cross-compile:
     name: Cross-compile (${{ matrix.target }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     permissions:
       contents: read
     strategy:

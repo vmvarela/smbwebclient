@@ -6,11 +6,14 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
+  pull-requests: read
 
 jobs:
   update-release-draft:
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-draft
+      cancel-in-progress: false
     steps:
       - uses: release-drafter/release-drafter@a8c0645c9a394340fc4c35b945a4c5d227fd82da # v8.1.0
         env:
