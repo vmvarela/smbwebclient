@@ -118,7 +118,7 @@ fn runServe(init: std.process.Init, open_browser: bool) !void {
     };
     try smb_client.initNetwork();
     defer smb_client.deinitNetwork();
-    try server.serve(port, root, env.get("SMBWEBCLIENT_LEGACY_SAFE_SHARES") orelse "");
+    try server.serve(init.io, port, root, env.get("SMBWEBCLIENT_LEGACY_SAFE_SHARES") orelse "");
 }
 
 fn openBrowserThread(io: std.Io, port: u16) void {

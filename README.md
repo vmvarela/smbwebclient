@@ -65,8 +65,10 @@ SMBWEBCLIENT_PORT=18080 ./smbwebclient-x86_64-linux serve
 ```
 
 The server speaks plain HTTP and listens on loopback only; do not expose it
-directly to the network. For HTTPS, terminate TLS in an external reverse proxy
-(Caddy) in front of it — see [docs/https-proxy.md](docs/https-proxy.md)
+directly to the network. HTTP request headers must complete within 10 seconds
+of acceptance, independent of partial progress. The deadline does not apply to
+request bodies or file transfers. For HTTPS, terminate TLS in an external
+reverse proxy (Caddy) in front of it — see [docs/https-proxy.md](docs/https-proxy.md)
 (including its real-origin caveat). SMB server compatibility notes are in
 [docs/compat-matrix.md](docs/compat-matrix.md).
 All SMB connections (including login, browsing, transfers and trash) require
@@ -171,8 +173,8 @@ example.
 - **Windows** x86_64 is tested natively against Windows Server 2025 (SMB 3.1.1),
   including file and directory trash. Windows ARM64 is cross-compile/relink
   verified only; other Windows server versions and macOS SMB servers are not
-  covered by the native suite. Windows HTTP idle socket timeouts remain
-  unverified (see [#35](https://github.com/vmvarela/smbwebclient/issues/35)).
+  covered by the native suite. Windows HTTP body/read-write idle socket timeouts
+  remain unverified. The absolute HTTP header deadline is tested separately.
 - **32-bit targets are cut**: `armv7`, `x86-linux` and `x86-windows` fail to
   build on 32-bit because of 64-bit atomics in `src/smb.zig` (lines 1365 and
   1264). Supported targets are the 64-bit ones listed above.

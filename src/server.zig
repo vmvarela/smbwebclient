@@ -10,6 +10,7 @@ const web = @import("web_assets.zig");
 
 const max_connection_threads: u32 = 16;
 const idle_timeout_ms: i32 = 60 * 1000;
+const header_timeout_ms = 10 * 1000;
 const max_json_body_bytes: usize = 32 * 1024;
 const max_upload_bytes: u64 = 536870912; // 512 MiB
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
@@ -711,10 +712,9 @@ fn nowMs(io: std.Io) i64 {
     return std.Io.Clock.real.now(io).toMilliseconds();
 }
 
-pub fn serve(port: u16, trash_root: []const u8, legacy_shares: []const u8) !void {
+pub fn serve(io: std.Io, port: u16, trash_root: []const u8, legacy_shares: []const u8) !void {
     trash_root_path = trash_root;
     legacy_safe_shares = legacy_shares;
-    const io = std.Io.Threaded.global_single_threaded.io();
     var addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
     var server = try addr.listen(io, .{ .kernel_backlog = 16 });
     defer server.deinit(io);
@@ -726,7 +726,11 @@ pub fn serve(port: u16, trash_root: []const u8, legacy_shares: []const u8) !void
             stream.close(io);
             continue;
         }
-        const t = std.Thread.spawn(.{}, handleConnectionThread, .{ io, stream, listen_port, &slots }) catch {
+        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(header_timeout_ms),
+        });
+        const t = std.Thread.spawn(.{}, handleConnectionThread, .{ io, stream, listen_port, &slots, deadline }) catch {
             slots.release();
             stream.close(io);
             continue;
@@ -740,12 +744,28 @@ fn handleConnectionThread(
     stream: std.Io.net.Stream,
     listen_port: u16,
     slots: *ConnectionSlots,
+    deadline: std.Io.Clock.Timestamp,
 ) void {
     defer slots.release();
-    handleConnection(io, stream, listen_port) catch {};
+    handleConnection(io, stream, listen_port, deadline) catch {};
 }
 
-fn handleConnection(io: std.Io, stream: std.Io.net.Stream, listen_port: u16) !void {
+fn receiveHead(srv: *std.http.Server, io: std.Io, ready: *std.Io.Event) std.http.Server.ReceiveHeadError!std.http.Server.Request {
+    defer ready.set(io);
+    return srv.receiveHead();
+}
+
+fn receiveHeadBefore(srv: *std.http.Server, io: std.Io, deadline: std.Io.Clock.Timestamp) !std.http.Server.Request {
+    var ready: std.Io.Event = .unset;
+    var pending = try io.concurrent(receiveHead, .{ srv, io, &ready });
+    // Cancel and join the read before the connection or its buffers are released.
+    errdefer if (pending.cancel(io)) |_| {} else |_| {};
+    try ready.waitTimeout(io, .{ .deadline = deadline });
+    if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+    return pending.await(io);
+}
+
+fn handleConnection(io: std.Io, stream: std.Io.net.Stream, listen_port: u16, deadline: std.Io.Clock.Timestamp) !void {
     defer stream.close(io);
     setSocketTimeouts(stream.socket.handle);
     var in_buf: [65536]u8 = undefined;
@@ -754,7 +774,7 @@ fn handleConnection(io: std.Io, stream: std.Io.net.Stream, listen_port: u16) !vo
     var connection_writer = stream.writer(io, &out_buf);
     var srv = std.http.Server.init(&connection_reader.interface, &connection_writer.interface);
 
-    var req = try srv.receiveHead();
+    var req = try receiveHeadBefore(&srv, io, deadline);
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();

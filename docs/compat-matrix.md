@@ -173,5 +173,5 @@ and [FSCTL_SET_REPARSE_POINT](https://learn.microsoft.com/en-us/windows-hardware
 The test covers local accounts and a local SMB connection on Windows Server
 2025 x86_64. It does not establish interoperability with all Windows versions,
 domain environments, macOS SMB servers, remote networks, or a native ARM64
-Windows runtime. The Windows HTTP socket timeout warning observed during
-debugging remains separate (issue [#35](https://github.com/vmvarela/smbwebclient/issues/35)).
+Windows runtime. The Windows HTTP body/read-write idle socket timeout warning
+observed during debugging remains separate from the absolute header deadline.
