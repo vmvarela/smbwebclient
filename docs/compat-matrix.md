@@ -43,8 +43,8 @@ Notes:
   final rename of the temporary file (same cause); mkdir does not use SET_INFO
   and works; copy creates the job (202), but the worker fails when renaming
   the temporary file (`error:"bad request"`).
-- **Windows/macOS servers**: **not tested** (only Samba in a Linux container
-  was tested; no evidence of native Windows/macOS SMB server interoperability).
+- **Windows/macOS servers**: not tested in this December 30 matrix. See the
+  native Windows CI update below.
 
 ## Control using `smbclient` on Samba 4.12.2 (same credentials/share)
 
@@ -130,9 +130,48 @@ The dialect and the format of libsmb2 PDUs are not the cause.
 ## Update: mandatory signing (#34)
 
 The matrix above covers the December 30 review; it has not been repeated
-against Samba 4.12.2 or native Windows/macOS servers. PR #49 CI verifies
+against Samba 4.12.2. PR #49 CI verifies
 Samba 4.17.12 with optional signing: the client requires signing, rejects
 an unsigned guest session accepted by `smbclient`, and verifies upload and
 download on a share requiring SMB3 encryption. Encryption is not forced
 globally by smbwebclient; require it on the server/share when confidentiality
 is needed.
+
+
+## Update: native Windows SMB server (#39)
+
+[CI run 53066949817](https://github.com/vmvarela/smbwebclient/actions/runs/53066949817)
+on January 1, 2027, tested the x86_64 Windows build against the native
+LanmanServer service on the standard GitHub-hosted Windows Server 2025
+Datacenter runner (10.0.26100). `Get-SmbOpenFile` correlated the active upload
+handle to `Get-SmbSession`, which reported SMB 3.1.1. No Samba, mock, or mapped
+Windows SMB client was involved.
+
+| Scenario | Result |
+| --- | --- |
+| Local-user authentication and share enumeration | Pass |
+| Upload, download, listing and rename (independent NTFS SHA-256 checks) | Pass |
+| File deletion, restore, purge and isolation between two accounts | Pass |
+| Directory deletion and restore (including empty directory, no legacy override) | Pass |
+| Cross-share directory copy, rename and nested directory restore | Pass |
+| NTFS access restrictions | Pass |
+| Alternate data stream and writable junction target preservation | Pass |
+| Logout and token invalidation | Pass |
+
+The native suite runs in the existing Windows CI job, with random synthetic
+credentials, two temporary shares, a loopback connection, and a temporary
+inbound SMB firewall block. It uses no extra infrastructure.
+
+The test exposed two interoperability defects: the Windows process needed
+explicit Winsock initialization; and directory restoration needed the parent
+directory to allow the server's own rename operation. The latter retries only
+a definitive sharing violation and retains a no-share-delete handle, verifies
+parent identity, and keeps the archive until publication is verified. See
+[MS-FSA FileRenameInformation](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/87f86c9b-6c2a-4803-84b7-131a74a434fa)
+and [FSCTL_SET_REPARSE_POINT](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/fsctl-set-reparse-point).
+
+The test covers local accounts and a local SMB connection on Windows Server
+2025 x86_64. It does not establish interoperability with all Windows versions,
+domain environments, macOS SMB servers, remote networks, or a native ARM64
+Windows runtime. The Windows HTTP socket timeout warning observed during
+debugging remains separate (issue [#35](https://github.com/vmvarela/smbwebclient/issues/35)).
