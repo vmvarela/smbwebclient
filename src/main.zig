@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const server = @import("server.zig");
+const smb_client = @import("libsmb2/client.zig");
 const cli = @import("cli.zig");
 const discover = @import("discover.zig");
 const build_options = @import("build_options");
@@ -115,6 +116,8 @@ fn runServe(init: std.process.Init, open_browser: bool) !void {
         const base = if (builtin.os.tag == .windows) "smbwebclient" else if (builtin.os.tag == .macos) "Library/Application Support/smbwebclient" else ".local/state/smbwebclient";
         break :blk try std.Io.Dir.path.join(std.heap.page_allocator, &.{ home, base, "trash" });
     };
+    try smb_client.initNetwork();
+    defer smb_client.deinitNetwork();
     try server.serve(port, root, env.get("SMBWEBCLIENT_LEGACY_SAFE_SHARES") orelse "");
 }
 

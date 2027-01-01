@@ -67,7 +67,7 @@ SMBWEBCLIENT_PORT=18080 ./smbwebclient-x86_64-linux serve
 The server speaks plain HTTP and listens on loopback only; do not expose it
 directly to the network. For HTTPS, terminate TLS in an external reverse proxy
 (Caddy) in front of it — see [docs/https-proxy.md](docs/https-proxy.md)
-(including its real-origin caveat). Samba server compatibility notes are in
+(including its real-origin caveat). SMB server compatibility notes are in
 [docs/compat-matrix.md](docs/compat-matrix.md).
 All SMB connections (including login, browsing, transfers and trash) require
 SMB signing and nonempty user/password credentials. Anonymous/guest sessions and servers
@@ -149,6 +149,9 @@ zig build test --summary all       # unit tests
 ./test/e2e.sh                      # end-to-end suite (needs Docker for Samba)
 ```
 
+The Windows CI job also runs `test/e2e-windows.ps1` against the native SMB
+server on a disposable GitHub-hosted runner.
+
 See [docs/release.md](docs/release.md) for the release runbook, verification
 steps and the relink recipe.
 
@@ -165,8 +168,11 @@ example.
 
 - **Unsigned artifacts**: macOS (Gatekeeper) and Windows (SmartScreen) warn
   when running the binaries; there is no signing or notarization.
-- **Windows** builds are cross-compile verified only; native runtime on
-  Windows has not been validated.
+- **Windows** x86_64 is tested natively against Windows Server 2025 (SMB 3.1.1),
+  including file and directory trash. Windows ARM64 is cross-compile/relink
+  verified only; other Windows server versions and macOS SMB servers are not
+  covered by the native suite. Windows HTTP idle socket timeouts remain
+  unverified (see [#35](https://github.com/vmvarela/smbwebclient/issues/35)).
 - **32-bit targets are cut**: `armv7`, `x86-linux` and `x86-windows` fail to
   build on 32-bit because of 64-bit atomics in `src/smb.zig` (lines 1365 and
   1264). Supported targets are the 64-bit ones listed above.
