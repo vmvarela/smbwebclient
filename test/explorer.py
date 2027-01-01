@@ -28,9 +28,12 @@ def exercise(page):
     listings = []
     unexpected = []
     jobs = []
+    polls = 0
+    next_job_id = 0
     expire = False
 
     def respond(route):
+        nonlocal polls, next_job_id
         url = urlparse(route.request.url)
         if url.path == "/app.wasm":
             return route.fulfill(path=WASM) if WASM else route.fulfill(status=404)
@@ -46,11 +49,16 @@ def exercise(page):
             query = parse_qs(url.query, keep_blank_values=True)
             share, path = query["share"][0], query["path"][0]
             listings.append((share, path))
-            if (share, path) in tree:
+            # The UNC spelling can differ from the actual Windows folder name.
+            canonical = (share, path)
+            if canonical not in tree:
+                canonical = next((key for key in tree if key[0] == share and
+                                  key[1].casefold() == path.casefold()), canonical)
+            if canonical in tree:
                 entries = [
-                    {"name": name, "is_dir": (share, "/".join(filter(None, (path, name)))) in tree,
+                    {"name": name, "is_dir": (share, "/".join(filter(None, (canonical[1], name)))) in tree,
                      "size": 20}
-                    for name in tree[share, path]
+                    for name in tree[canonical]
                 ]
                 return route.fulfill(json={"entries": entries})
         if url.path == "/api/rename":
@@ -66,15 +74,18 @@ def exercise(page):
                 return route.fulfill(status=409, json={})
             tree[share, parent].remove(name)
             tree[share, target].append(new_name)
-            if (share, src) in tree:
-                tree[share, dst] = tree.pop((share, src))
+            for key in list(tree):
+                if key[0] == share and (key[1] == src or key[1].startswith(src + "/")):
+                    tree[share, dst + key[1][len(src):]] = tree.pop(key)
             return route.fulfill(json={})
         if url.path == "/api/delete":
             body = route.request.post_data_json
             assert body == {"share": "Proyectos", "path": "Descargas/Informes", "is_dir": True}
-            jobs.append({"id": str(len(jobs)), "kind": "trash_dir", "state": "running"})
+            next_job_id += 1
+            jobs.append({"id": str(next_job_id), "kind": "trash_dir", "state": "running"})
             return route.fulfill(status=202, json={"job_id": jobs[-1]["id"]})
         if url.path == "/api/jobs":
+            polls += 1
             return route.fulfill(json={"jobs": jobs})
         if url.path == "/api/trash":
             return route.fulfill(json={"entries": []})
@@ -260,6 +271,73 @@ def exercise(page):
     page.get_by_role("tab").last.click()
     expect(rows).to_have_count(2)
     assert listings[-1] == ("Proyectos", "Descargas")
+
+    # A terminal job may be evicted before the browser sees its outcome.
+    # Stop polling and invalidate path references rather than guessing success.
+    tree["Proyectos", "Descargas"].append("Informes")
+    tree["Proyectos", "Descargas/Informes"] = []
+    page.click("#btn-refresh")
+    expect(moved).to_be_visible()
+    moved.click(button="right")
+    page.get_by_text("Anclar al acceso rápido", exact=True).click()
+    moved.click()
+    page.keyboard.press("Control+x")
+    with page.expect_response("**/api/delete"):
+        page.keyboard.press("Delete")
+    expect(page.locator(".st-running")).to_be_visible()
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+    page.click("#btn-close-jobs")
+    with page.expect_response("**/api/list?*"):
+        jobs.pop()
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+    count = polls
+    page.wait_for_timeout(2200)
+    assert polls == count, "Evicted job kept polling with the panel closed"
+    expect(page.locator("#quick-access")).to_be_hidden()
+    expect(page.locator("#btn-paste")).to_be_disabled()
+    expect(moved).to_be_visible()
+
+    # A differently cased UNC path is ambiguous on servers that may be
+    # case-sensitive. Never redirect a clipboard item, pin or tab by guessing.
+    tree["Proyectos", ""].append("Alias")
+    tree["Proyectos", "Alias"] = ["Keep.txt", "Child"]
+    tree["Proyectos", "Alias/Child"] = ["Inside.txt"]
+    page.reload()
+    login()
+    page.focus("#search-input")
+    page.keyboard.press("Alt+d")
+    page.fill("#breadcrumb input", r"\\NAS.local\Proyectos\alias")
+    page.keyboard.press("Enter")
+    keep = page.locator('#entries-body [data-entry-name="Keep.txt"]')
+    expect(keep).to_be_visible()
+    keep.click()
+    page.keyboard.press("Control+x")
+    child = page.locator('#entries-body [data-entry-name="Child"]')
+    child.click(button="right")
+    page.get_by_text("Anclar al acceso rápido", exact=True).click()
+    page.click("#btn-tab")
+    expect(keep).to_be_visible()
+    page.click('.share-btn[data-share="Proyectos"]')
+    page.click('#entries-body [data-entry-name="Alias"]')
+    page.keyboard.press("F2")
+    editor.fill("Renamed")
+    page.keyboard.press("Enter")
+    expect(page.locator('#entries-body [data-entry-name="Renamed"]')).to_be_visible()
+    expect(page.locator("#quick-access")).to_be_hidden()
+    expect(page.locator("#btn-paste")).to_be_disabled()
+    expect(page.get_by_role("tab").first).to_have_accessible_name(r"\\NAS.local\Proyectos")
+    # Recreate the old name with unrelated contents; paste must not touch it.
+    tree["Proyectos", ""].append("Alias")
+    tree["Proyectos", "Alias"] = ["Keep.txt"]
+    page.click("#btn-refresh")
+    expect(page.locator('#entries-body [data-entry-name="Alias"]')).to_be_visible()
+    page.dblclick('#entries-body [data-entry-name="Descargas"]')
+    expect(page.locator('#entries-body [data-entry-name="Datos.csv"]')).to_be_visible()
+    count = len(renames)
+    page.keyboard.press("Control+v")
+    assert len(renames) == count
+    assert tree["Proyectos", "Alias"] == ["Keep.txt"]
+    assert "Keep.txt" in tree["Proyectos", "Renamed"]
 
     page.fill("#search-input", "private query")
     expire = True

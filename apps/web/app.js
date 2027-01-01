@@ -1616,17 +1616,20 @@
   // A move changes the path of a whole subtree. A delete removes links and
   // sends open tabs to the surviving parent instead of leaving a broken path.
   function updateLocations(share, from, to, directory) {
-    const matches = item => item.share === share &&
-      (item.path === from || (directory && item.path.startsWith(from + '/')));
+    const within = (path, root) => path === root || (directory && path.startsWith(root + '/'));
+    const matches = item => item.share === share && within(item.path, from);
+    // Without a server-confirmed canonical path, a differently cased alias
+    // may denote either the same object or a distinct case-sensitive name.
+    const ambiguous = item => !matches(item) && item.share.toUpperCase() === share.toUpperCase() &&
+      within(item.path.toUpperCase(), from.toUpperCase());
     const removeMatches = items => {
       for (let i = items.length - 1; i >= 0; --i) {
-        if (matches(items[i])) items.splice(i, 1);
+        if (ambiguous(items[i]) || (to === null && matches(items[i]))) items.splice(i, 1);
       }
     };
-    if (to === null) {
-      removeMatches(clipboard.entries);
-      if (!clipboard.entries.length) clearClipboard();
-    } else {
+    removeMatches(clipboard.entries);
+    if (!clipboard.entries.length) clearClipboard();
+    else if (to !== null) {
       for (const item of clipboard.entries) {
         if (!matches(item)) continue;
         item.path = to + item.path.slice(from.length);
@@ -1639,17 +1642,17 @@
       if (tab !== activeTab) lists.push(tab.history, tab.forward);
     }
     const locations = new Set(tabs.map(tab => tab.location));
-    const changingFolder = matches(current);
+    const changingFolder = matches(current) || ambiguous(current);
     if (changingFolder) filesWrap.querySelector('.rename-editor')?.blur();
     for (const items of lists) {
       if (!items) continue;
-      if (to === null) removeMatches(items);
-      else for (const item of items) locations.add(item);
+      removeMatches(items);
+      if (to !== null) for (const item of items) locations.add(item);
     }
     // Duplicate tabs and their histories can share location objects.
     for (const item of locations) {
-      if (!matches(item)) continue;
-      item.path = to === null ? from.slice(0, Math.max(0, from.lastIndexOf('/'))) :
+      if (ambiguous(item)) item.path = '';
+      else if (matches(item)) item.path = to === null ? from.slice(0, Math.max(0, from.lastIndexOf('/'))) :
         to + item.path.slice(from.length);
     }
     restoreNavigation();
@@ -2089,7 +2092,7 @@
     let fail = 0;
     setBusy(true);
     try {
-      for (const entry of entries) {
+      for (const entry of [...entries]) {
         if (gen !== sessionGen) return completed;
         const sameShare = entry.share.toLowerCase() === destShare.toLowerCase();
         const source = normalize(entry.path);
@@ -2302,6 +2305,7 @@
 
   async function refreshJobs() {
     const gen = sessionGen;
+    const observedDeletes = [...pendingDeletes.keys()];
     try {
       const data = await fetchJson('/api/jobs');
       if (gen !== sessionGen) return;
@@ -2316,14 +2320,17 @@
           !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) {
         jobsRefreshPending = true;
       }
-      // A 202 only queues a directory deletion. Keep links on failure/cancellation.
-      for (const job of jobs) {
-        const deleted = pendingDeletes.get(job.id);
-        if (!deleted || JOB_ACTIVE.includes(job.state)) continue;
-        if (busy) continue;
-        pendingDeletes.delete(job.id);
-        if (job.state === 'done') updateLocations(deleted.share, deleted.path, null, true);
-        jobsRefreshPending = true;
+      // Only process IDs pending when the request started. An evicted job
+      // has an unknown outcome: discard potentially stale path references.
+      if (!busy && Array.isArray(data?.jobs)) {
+        for (const id of observedDeletes) {
+          const deleted = pendingDeletes.get(id);
+          const job = jobs.find(job => job.id === id);
+          if (!deleted || (job && JOB_ACTIVE.includes(job.state))) continue;
+          pendingDeletes.delete(id);
+          if (!job || job.state === 'done') updateLocations(deleted.share, deleted.path, null, true);
+          jobsRefreshPending = true;
+        }
       }
       if (jobsRefreshPending && !busy) {
         jobsRefreshPending = false;
