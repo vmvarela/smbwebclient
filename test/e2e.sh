@@ -1011,6 +1011,28 @@ s10_discover_intent() {
   pass S10 "discovery intent, origin, host and cooldown"
 }
 
+s11_browser_download() {
+  if [ "${SMBWEBCLIENT_E2E_BROWSER:-0}" != "1" ]; then
+    skip S11 "set SMBWEBCLIENT_E2E_BROWSER=1 to run native Chrome downloads"
+    return
+  fi
+  local hash
+  docker exec "$CID" sh -c 'truncate -s 256M /shares/src/browser-large.bin && touch /shares/src/browser-empty.txt && sha256sum /shares/src/browser-large.bin' >"$TMP/browser-hash" ||
+    { fail S11 "browser fixtures failed"; return; }
+  hash=$(cut -d' ' -f1 "$TMP/browser-hash")
+  do_login || { fail S11 "login failed"; return; }
+  local url="$BASE/api/download" form="token=$TOKEN&share=src&path=browser-empty.txt"
+  local args=(-sS --noproxy '*' -o /dev/null -w '%{http_code}' -H 'Content-Type: application/x-www-form-urlencoded')
+  [ "$(curl "${args[@]}" --data "$form" -H 'Origin: https://example.invalid' "$url")" = 403 ] &&
+    [ "$(curl "${args[@]}" --data 'share=src&path=browser-empty.txt' "$url")" = 401 ] &&
+    [ "$(curl "${args[@]}" --data 'share=src&path=browser-empty.txt' "$url?token=$TOKEN")" = 401 ] &&
+    [ "$(curl "${args[@]}" --data "$form" "$url")" = 200 ] ||
+    { fail S11 "form authentication or origin guard failed"; return; }
+  node "$ROOT/test/browser-download.mjs" "$BASE" "$SMB_SERVER" "$E2E_USER" "$E2E_PASS" "$hash" ||
+    { fail S11 "native browser download failed"; return; }
+  pass S11 "native downloads and form authentication"
+}
+
 s8_slow_idle() {
   if [ "${SMBWEBCLIENT_E2E_SLOW:-0}" != "1" ]; then
     skip S8 "definir SMBWEBCLIENT_E2E_SLOW=1 para ejecutar"
@@ -1055,6 +1077,7 @@ s5_directory_capture
 s6_trash_isolation
 s7_legacy_trash_preserved
 s8_slow_idle
+s11_browser_download
 s9_transport
 s10_discover_intent
 

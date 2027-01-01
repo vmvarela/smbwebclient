@@ -78,6 +78,10 @@ libsmb2 automatically uses SMB3 encryption when the server or share requires it.
 For confidentiality, configure the SMB server/share to require encryption;
 smbwebclient does not expose a client-side mandatory-encryption switch.
 
+Downloads use the browser’s native download manager without buffering the
+whole file in JavaScript. Cancel downloads there; download errors open in a
+separate tab rather than replacing the file browser.
+
 Directory copies are limited to 10,000 entries (including directories) because
 creation handles remain open until publication. Larger trees must be split into
 smaller operations; servers may impose lower handle limits.

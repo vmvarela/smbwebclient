@@ -1120,17 +1120,41 @@ fn handleList(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
 }
 
 fn handleDownload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
-    if (req.head.method != .GET) return respondError(req, alloc, .bad_request, "bad request");
     var token: [32]u8 = undefined;
-    if (!bearerToken(req, &token)) return respondError(req, alloc, .unauthorized, "unauthorized");
+    var params = query;
+    var form_body: ?[]u8 = null;
+    defer if (form_body) |body| zeroize(body);
+    switch (req.head.method) {
+        .GET => {
+            if (!bearerToken(req, &token)) return respondError(req, alloc, .unauthorized, "unauthorized");
+        },
+        .POST => {
+            const ct = requestHeader(req, "content-type") orelse "";
+            if (!std.ascii.eqlIgnoreCase(ct, "application/x-www-form-urlencoded"))
+                return respondError(req, alloc, .bad_request, "expected application/x-www-form-urlencoded");
+            form_body = switch (readBodyChecked(req, alloc)) {
+                .body => |body| body,
+                .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
+                .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
+            };
+            params = form_body.?;
+            const hex = (queryParam(alloc, params, "token") catch null) orelse
+                return respondError(req, alloc, .unauthorized, "unauthorized");
+            defer zeroize(hex);
+            if (hex.len != 64) return respondError(req, alloc, .unauthorized, "unauthorized");
+            _ = std.fmt.hexToBytes(&token, hex) catch
+                return respondError(req, alloc, .unauthorized, "unauthorized");
+        },
+        else => return respondError(req, alloc, .bad_request, "bad request"),
+    }
     const creds_opt = sessions.copy(io, token, alloc, nowMs(io)) catch
         return respondError(req, alloc, .bad_gateway, "request failed");
     const creds = creds_opt orelse return respondError(req, alloc, .unauthorized, "unauthorized");
     defer if (creds.password.len > 0) zeroize(creds.password);
 
-    const share = (queryParam(alloc, query, "share") catch return respondError(req, alloc, .bad_request, "bad request")) orelse
+    const share = (queryParam(alloc, params, "share") catch return respondError(req, alloc, .bad_request, "bad request")) orelse
         return respondError(req, alloc, .bad_request, "bad request");
-    const path = (queryParam(alloc, query, "path") catch return respondError(req, alloc, .bad_request, "bad request")) orelse
+    const path = (queryParam(alloc, params, "path") catch return respondError(req, alloc, .bad_request, "bad request")) orelse
         return respondError(req, alloc, .bad_request, "bad request");
 
     var file = smb.openDownload(alloc, toSmb(&creds), share, path) catch |err| return respondSmbError(req, alloc, err);
