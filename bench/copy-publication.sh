@@ -5,6 +5,11 @@ container_sh 'dd if=/dev/urandom of=/shares/src/bench-big.bin bs=1M count=64 sta
 restart_server() {
   kill "$SERVER_PID"
   wait "$SERVER_PID" || true
+  for _ in {1..20}; do
+    PORT=$((20000 + RANDOM % 40000))
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then break; fi
+  done
+  BASE="http://127.0.0.1:$PORT"
   SMBWEBCLIENT_PORT="$PORT" SMBWEBCLIENT_TRASH_DIR="$TMP/trash" SMBWEBCLIENT_LEGACY_SAFE_SHARES="$SMB_SERVER/dst" "$1" serve >"$TMP/server.log" 2>&1 &
   SERVER_PID=$!
   for _ in {1..100}; do
@@ -14,6 +19,7 @@ restart_server() {
     fi
     sleep 0.05
   done
+  cat "$TMP/server.log" >&2
   fatal "benchmark server failed"
 }
 measure() {
