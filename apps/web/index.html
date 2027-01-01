@@ -58,7 +58,7 @@
         <!-- File browser (shown after login): Windows 11 Explorer layout -->
         <section id="app-view" hidden>
           <div class="tab-strip">
-            <div id="folder-tabs"></div>
+            <div id="folder-tabs" role="tablist" data-i18n-aria="appTitle"></div>
             <button type="button" class="icon-btn" id="btn-tab" data-i18n-title="newTab" data-i18n-aria="newTab"><span data-icon="plus"></span></button>
           </div>
           <div class="address-row">
@@ -127,7 +127,7 @@
             <button id="btn-jobs" class="cmd-btn cmd-icon" type="button" aria-pressed="false" data-i18n-aria="jobs" data-i18n-title="jobs"><span data-icon="jobs"></span><span class="cmd-label" data-i18n="jobs" data-i18n-title="jobs">Trabajos</span><span id="jobs-badge" class="jobs-badge" hidden></span></button>
           </div>
 
-          <div class="content-row">
+          <div class="content-row" id="folder-panel" role="tabpanel" aria-labelledby="active-folder-tab">
             <aside class="nav-pane">
               <div id="quick-access" hidden>
                 <h2 class="nav-heading" data-i18n="quickAccess">Acceso rápido</h2>

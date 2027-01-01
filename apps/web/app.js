@@ -47,6 +47,7 @@
       unpin: 'Desanclar del acceso rápido',
       searchIn: 'Buscar en {name}',
       fileType: 'Archivo {ext}',
+      invalidName: 'Elige un nombre válido para Windows, sin caracteres reservados ni puntos o espacios al final.',
       invalidPath: 'Usa una ruta de este servidor y un recurso compartido disponible.',
       itemsCount: '{count} elementos',
       downloadRequested: 'Descarga solicitada: {name}',
@@ -195,6 +196,7 @@
       unpin: 'Unpin from Quick access',
       searchIn: 'Search {name}',
       fileType: '{ext} file',
+      invalidName: 'Choose a valid Windows name without reserved characters, trailing dots or spaces.',
       invalidPath: 'Use a path on this server with an available share.',
       itemsCount: '{count} items',
       downloadRequested: 'Download requested: {name}',
@@ -411,7 +413,7 @@
   // Explorer selection / sort / search / view (client-side only)
   let selectedName = '';
   let selectedNames = new Set();
-  const clipboard = { mode: null, share: '', path: '', entries: [] };
+  const clipboard = { mode: null, share: '', entries: [] };
   let detailsPaneOpen = false;
   let selectedTrashId = '';
   let sortMode = 'name';
@@ -423,6 +425,7 @@
   let jobsOpen = false;
   let jobsTimer = null;
   let jobsRefreshPending = false;
+  const pendingDeletes = new Map();
   let copySource = null;
 
   function setStatus(text, isError) {
@@ -600,6 +603,11 @@
     return true;
   }
 
+  // Compare only the connected host, without inferring DNS or IP aliases.
+  function uncHost(address) {
+    return address.replace(/^([^:]+|\[[^\]]+\]):445$/, '$1');
+  }
+
   function uncPath({ share, path }) {
     return ['', '', server, share, ...path.split('/').filter(Boolean)].join('\\');
   }
@@ -610,8 +618,12 @@
 
   function renderTabs() {
     const strip = $('folder-tabs');
+    const restoreFocus = strip.contains(document.activeElement);
     strip.replaceChildren();
-    if (!activeTab) return;
+    if (!activeTab) {
+      searchInput.placeholder = t('searchPlaceholder');
+      return;
+    }
     activeTab.location = current;
     activeTab.trash = viewMode === 'trash';
     for (const tab of tabs) {
@@ -621,7 +633,26 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.title = uncPath(tab.location);
-      button.setAttribute('aria-pressed', String(tab === activeTab));
+      group.setAttribute('role', 'presentation');
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-controls', 'folder-panel');
+      button.setAttribute('aria-selected', String(tab === activeTab));
+      button.setAttribute('aria-label', tab.trash ? name + ' · ' + button.title : button.title);
+      button.tabIndex = tab === activeTab ? 0 : -1;
+      if (tab === activeTab) button.id = 'active-folder-tab';
+      button.addEventListener('keydown', (event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
+        const index = tabs.indexOf(tab);
+        const targets = {
+          ArrowLeft: (index + tabs.length - 1) % tabs.length,
+          ArrowRight: (index + 1) % tabs.length,
+          Home: 0, End: tabs.length - 1
+        };
+        if (event.key === 'Delete') closeTab(tab);
+        else if (Object.hasOwn(targets, event.key)) activateTab(tabs[targets[event.key]]);
+        else return;
+        event.preventDefault();
+      });
       const label = document.createElement('span');
       label.textContent = name;
       button.append(iconSpan(tab.trash ? 'trash' : 'folder', 20), label);
@@ -634,7 +665,8 @@
         const close = document.createElement('button');
         close.type = 'button';
         close.className = 'icon-btn';
-        close.title = t('closeTab', { name });
+        close.tabIndex = -1;
+        close.title = t('closeTab', { name: button.title });
         close.setAttribute('aria-label', close.title);
         close.append(svgIcon('x', 14));
         close.addEventListener('click', () => closeTab(tab));
@@ -646,6 +678,7 @@
         searchInput.placeholder = t('searchIn', { name });
       }
     }
+    if (restoreFocus) $('active-folder-tab')?.focus({ preventScroll: true });
     strip.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
@@ -790,6 +823,8 @@
     jobs = [];
     jobsOpen = false;
     jobsRefreshPending = false;
+    pendingDeletes.clear();
+    filesWrap.querySelector('.rename-editor')?.blur();
     if (jobsTimer) { clearInterval(jobsTimer); jobsTimer = null; }
     jobsPanel.hidden = true;
     jobsBtn.setAttribute('aria-pressed', 'false');
@@ -844,6 +879,10 @@
     $('server-toggle').title = server;
     $('server-toggle').setAttribute('aria-label', server);
     $('quick-access').hidden = !pins.length;
+    const focused = document.activeElement;
+    const pinFocus = $('pinned-list').contains(focused);
+    const focusedIndex = pinFocus ? [...$('pinned-list').children].indexOf(focused.closest('li')) : -1;
+    const shareFocus = sharesList.contains(focused) ? focused.dataset.share : null;
     $('pinned-list').replaceChildren();
     for (const pin of pins) {
       const li = document.createElement('li');
@@ -868,6 +907,10 @@
       remove.addEventListener('click', () => togglePin(pin));
       li.append(btn, remove);
       $('pinned-list').append(li);
+    }
+    if (pinFocus) {
+      const li = $('pinned-list').children[focusedIndex] || $('pinned-list').lastElementChild;
+      (li?.firstElementChild || $('server-toggle')).focus({ preventScroll: true });
     }
     sharesList.textContent = '';
     const visible = visibleShares();
@@ -899,6 +942,7 @@
       btn.addEventListener('click', () => { goTo(share.name, ''); });
       li.appendChild(btn);
       sharesList.appendChild(li);
+      if (shareFocus === share.name) btn.focus({ preventScroll: true });
     });
   }
 
@@ -976,7 +1020,7 @@
       if (value.startsWith('//')) {
         const host = parts.shift();
         const name = parts.shift();
-        share = host?.toLowerCase() === server.toLowerCase() &&
+        share = host && uncHost(host).toLowerCase() === server.toLowerCase() &&
           shares.find(s => s.name.toLowerCase() === name?.toLowerCase())?.name;
       }
       if (!share || parts.some(p => p === '..' || p === '.')) {
@@ -1212,8 +1256,9 @@
 
   function applyEntrySelection() {
     // Keep the nodes (and focus) intact across clicks so dblclick can fire.
-    const cutNames = new Set(clipboard.mode === 'cut' && clipboard.share === current.share &&
-      clipboard.path === current.path ? clipboard.entries.map((entry) => entry.name) : []);
+    const cutNames = new Set(clipboard.mode === 'cut' ? clipboard.entries
+      .filter(item => item.share === current.share && item.path === joinPath(current.path, item.name))
+      .map(item => item.name) : []);
     filesWrap.querySelectorAll('[data-entry-name]').forEach((node) => {
       const selected = selectedNames.has(node.dataset.entryName);
       node.classList.toggle('selected', selected);
@@ -1264,7 +1309,8 @@
   }
 
   function renderEntries() {
-    const hadFocus = filesWrap.contains(document.activeElement);
+    const focusedName = document.activeElement.closest('[data-entry-name]')?.dataset.entryName;
+    const editor = filesWrap.querySelector('.rename-editor');
     entriesBody.textContent = '';
     iconsGrid.textContent = '';
     const list = visibleEntries();
@@ -1349,7 +1395,16 @@
       });
     }
     applyEntrySelection();
-    if (hadFocus) entryNodes()[0]?.focus({ preventScroll: true });
+    if (editor) {
+      const row = entryNode(editor.dataset.original);
+      if (row) positionEditor(editor, row);
+      else {
+        editor.blur();
+        setStatus(t('error404'), true);
+      }
+    } else if (focusedName) {
+      (entryNode(focusedName) || entryNodes()[0])?.focus({ preventScroll: true });
+    }
   }
 
   /* ── Listing & download ── */
@@ -1374,8 +1429,8 @@
         data && Array.isArray(data.entries)
           ? data.entries.filter((e) => e && typeof e.name === 'string')
           : [];
-      renderEntries();
       setStatus(t('ready'));
+      renderEntries();
     } catch (err) {
       if (gen !== sessionGen || (err && err.stale)) return;
       cachedEntries = [];
@@ -1430,7 +1485,11 @@
       const result = await postJson(url, body);
       if (gen !== sessionGen) return false;
       setBusy(false);
-      if (result && result.job_id) openJobsPanel();
+      if (url === '/api/delete') {
+        if (result?.job_id) pendingDeletes.set(result.job_id, body);
+        else updateLocations(body.share, body.path, null, body.is_dir);
+      }
+      if (result?.job_id) openJobsPanel();
       return true;
     } catch (err) {
       if (gen !== sessionGen || (err && err.stale)) return false;
@@ -1550,43 +1609,86 @@
     return (viewKind === 'details' ? entriesBody : iconsGrid).querySelectorAll('[data-entry-name]');
   }
 
-  function updateFolderLocations(share, from, to) {
-    // Locations can be shared by duplicate tabs. Update each object only once.
-    const locations = new Set([...pins, ...jsHistory, ...forwardStack]);
-    for (const tab of tabs) {
-      locations.add(tab.location);
-      if (tab === activeTab) continue;
-      for (const item of tab.history || []) locations.add(item);
-      for (const item of tab.forward || []) locations.add(item);
-    }
-    for (const item of locations) {
-      if (item.share === share && (item.path === from || item.path.startsWith(from + '/'))) {
-        item.path = to + item.path.slice(from.length);
+  function entryNode(name) {
+    return Array.from(entryNodes()).find(node => node.dataset.entryName === name);
+  }
+
+  // A move changes the path of a whole subtree. A delete removes links and
+  // sends open tabs to the surviving parent instead of leaving a broken path.
+  function updateLocations(share, from, to, directory) {
+    const matches = item => item.share === share &&
+      (item.path === from || (directory && item.path.startsWith(from + '/')));
+    const removeMatches = items => {
+      for (let i = items.length - 1; i >= 0; --i) {
+        if (matches(items[i])) items.splice(i, 1);
       }
+    };
+    if (to === null) {
+      removeMatches(clipboard.entries);
+      if (!clipboard.entries.length) clearClipboard();
+    } else {
+      for (const item of clipboard.entries) {
+        if (!matches(item)) continue;
+        item.path = to + item.path.slice(from.length);
+        item.name = locationName(item);
+      }
+    }
+    if (!directory) return;
+    const lists = [pins, jsHistory, forwardStack];
+    for (const tab of tabs) {
+      if (tab !== activeTab) lists.push(tab.history, tab.forward);
+    }
+    const locations = new Set(tabs.map(tab => tab.location));
+    const changingFolder = matches(current);
+    if (changingFolder) filesWrap.querySelector('.rename-editor')?.blur();
+    for (const items of lists) {
+      if (!items) continue;
+      if (to === null) removeMatches(items);
+      else for (const item of items) locations.add(item);
+    }
+    // Duplicate tabs and their histories can share location objects.
+    for (const item of locations) {
+      if (!matches(item)) continue;
+      item.path = to === null ? from.slice(0, Math.max(0, from.lastIndexOf('/'))) :
+        to + item.path.slice(from.length);
     }
     restoreNavigation();
     renderShares();
-    renderTabs();
+    if (changingFolder) renderLocation();
+    else renderTabs();
   }
 
-  function renameEntry(entry, entryPath, basePath, share) {
-    if (busy || viewMode !== 'files') return;
-    const node = Array.from(entryNodes()).find(el => el.dataset.entryName === entry.name);
-    if (!node) return;
+  function validWindowsName(name) {
+    return name.length > 0 && new TextEncoder().encode(name).length <= 255 &&
+      !/[\\/:*?"<>|\x00-\x1f\x7f-\x9f]/.test(name) && !/[. ]$/.test(name) &&
+      !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(name) &&
+      !/^\.smbwebclient-(trash$|tmp-|copy-)/i.test(name);
+  }
+
+  function positionEditor(editor, node) {
     const label = node.querySelector('.entry-name-cell span:last-child, .item-name');
     node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     // Place the editor beside the scroll surface, outside the draggable row/button.
     const bounds = filesWrap.getBoundingClientRect();
     const rect = label.getBoundingClientRect();
+    const width = Math.min(bounds.width, Math.max(180, rect.width + 28));
+    editor.style.width = width + 'px';
+    editor.style.left = Math.max(0, Math.min(rect.left - bounds.left - 4, bounds.width - width)) + 'px';
+    editor.style.top = Math.max(0, Math.min(rect.top - bounds.top - 4, bounds.height - 32)) + 'px';
+  }
+
+  function renameEntry(entry, entryPath, basePath, share) {
+    if (busy || viewMode !== 'files') return;
+    const node = entryNode(entry.name);
+    if (!node) return;
+    const gen = sessionGen;
     const editor = document.createElement('input');
     editor.type = 'text';
     editor.className = 'rename-editor';
     editor.value = entry.name;
     editor.setAttribute('aria-label', t('renameNamed', { name: entry.name }));
-    const width = Math.min(bounds.width, Math.max(180, rect.width + 28));
-    editor.style.width = width + 'px';
-    editor.style.left = Math.max(0, Math.min(rect.left - bounds.left - 4, bounds.width - width)) + 'px';
-    editor.style.top = Math.max(0, Math.min(rect.top - bounds.top - 4, bounds.height - 32)) + 'px';
+    editor.dataset.original = entry.name;
+    positionEditor(editor, node);
     filesWrap.append(editor);
     editor.focus();
     const dot = entry.name.lastIndexOf('.');
@@ -1597,25 +1699,37 @@
       if (e.isComposing || !['Escape', 'Enter'].includes(e.key)) return;
       e.preventDefault();
       e.stopPropagation();
-      const seg = editor.value.trim();
-      if (e.key === 'Enter' && (!seg || /[\\/]/.test(seg) || seg === '.' || seg === '..')) {
-        editor.setCustomValidity(t('error400'));
+      if (editor.readOnly) return;
+      const seg = editor.value;
+      if (e.key === 'Escape' || seg === entry.name) {
+        editor.blur();
+        entryNode(entry.name)?.focus();
+        return;
+      }
+      if (busy || !editor.isConnected) return;
+      if (!validWindowsName(seg)) {
+        editor.setCustomValidity(t('invalidName'));
+        editor.reportValidity();
+        return;
+      }
+      const to = joinPath(basePath, seg);
+      editor.readOnly = true;
+      const ok = await runPost('/api/rename', { share, from: entryPath, to });
+      if (gen !== sessionGen) return;
+      if (!ok) {
+        if (!editor.isConnected) return;
+        editor.readOnly = false;
+        editor.setCustomValidity(statusEl.textContent);
         editor.reportValidity();
         return;
       }
       editor.blur();
-      node.focus();
-      if (e.key === 'Escape' || seg === entry.name || !node.isConnected || busy) return;
-      const to = joinPath(basePath, seg);
-      if (await runPost('/api/rename', { share, from: entryPath, to })) {
-        if (entry.is_dir) updateFolderLocations(share, entryPath, to);
-        await loadList();
-        const renamed = Array.from(entryNodes()).find(el => el.dataset.entryName === seg);
-        if (renamed) {
-          renamed.focus();
-          renamed.click();
-        }
-      }
+      updateLocations(share, entryPath, to, entry.is_dir);
+      await loadList();
+      if (gen !== sessionGen) return;
+      const renamed = entryNode(seg);
+      renamed?.focus();
+      renamed?.click();
     });
   }
 
@@ -1916,7 +2030,7 @@
   }
 
   function clearClipboard() {
-    Object.assign(clipboard, { mode: null, share: '', path: '', entries: [] });
+    Object.assign(clipboard, { mode: null, share: '', entries: [] });
     syncActionButtons();
   }
 
@@ -1924,7 +2038,7 @@
     if (busy || viewMode !== 'files') return;
     const entries = selectionSnapshot();
     if (!entries.length) return;
-    Object.assign(clipboard, { mode, ...current, entries });
+    Object.assign(clipboard, { mode, share: current.share, entries });
     applyEntrySelection();
   }
 
@@ -1987,10 +2101,13 @@
         }
         const to = joinPath(destPath, entry.name);
         if (sameShare && copyOnly) { fail++; continue; }
-        acted.push(entry);
+        acted.push({ ...entry });
         try {
           if (sameShare) {
-            await postJson('/api/rename', { share: entry.share, from: entry.path, to });
+            const from = entry.path;
+            await postJson('/api/rename', { share: entry.share, from, to });
+            if (gen !== sessionGen) return completed;
+            updateLocations(entry.share, from, to, entry.is_dir);
             movedCount++;
           } else {
             const result = await postJson('/api/copy', {
@@ -2073,7 +2190,7 @@
   }
 
   function syncJobsPolling() {
-    const shouldPoll = !!token && (jobsOpen || hasActiveJobs() || jobsRefreshPending);
+    const shouldPoll = !!token && (jobsOpen || hasActiveJobs() || jobsRefreshPending || pendingDeletes.size);
     if (shouldPoll && !jobsTimer) {
       jobsTimer = setInterval(() => { refreshJobs(); }, 1000);
     } else if (!shouldPoll && jobsTimer) {
@@ -2195,7 +2312,19 @@
           : [];
       renderJobs();
       updateJobsBadge();
-      if (jobs.some((job) => ['trash_dir', 'restore_dir'].includes(job.kind) && !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) jobsRefreshPending = true;
+      if (jobs.some(job => ['trash_dir', 'restore_dir'].includes(job.kind) &&
+          !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) {
+        jobsRefreshPending = true;
+      }
+      // A 202 only queues a directory deletion. Keep links on failure/cancellation.
+      for (const job of jobs) {
+        const deleted = pendingDeletes.get(job.id);
+        if (!deleted || JOB_ACTIVE.includes(job.state)) continue;
+        if (busy) continue;
+        pendingDeletes.delete(job.id);
+        if (job.state === 'done') updateLocations(deleted.share, deleted.path, null, true);
+        jobsRefreshPending = true;
+      }
       if (jobsRefreshPending && !busy) {
         jobsRefreshPending = false;
         if (viewMode === 'trash') await loadTrash();
@@ -2742,7 +2871,7 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'F5' && current.share && !e.shiftKey && !e.ctrlKey) {
       e.preventDefault();
-      if (!busy && !copyDialog.open && !e.target.closest('.rename-editor')) refreshBtn.click();
+      if (!busy && !copyDialog.open) refreshBtn.click();
       return;
     }
     if (e.key === 'Escape' && e.target === searchInput) {
@@ -2757,19 +2886,29 @@
       closeAllMenus();
       return;
     }
-    if (e.defaultPrevented || !current.share || copyDialog.open ||
-        e.target.closest('input, textarea, select, [contenteditable]')) return;
-    if (!busy) {
-      const key = e.key.toLowerCase();
-      let action;
-      if (e.altKey && !e.ctrlKey) {
-        action = { arrowleft: btnBack, arrowright: btnForward, arrowup: btnUp,
-          d: viewMode === 'files' ? breadcrumbEl : null }[key];
-      } else if (e.key === 'F3' || (e.ctrlKey && key === 'f')) {
+    if (e.defaultPrevented || !current.share || copyDialog.open) return;
+    const key = e.key.toLowerCase();
+    const inAddress = e.target.closest('#breadcrumb input');
+    const inInput = e.target.closest('input, textarea, select, [contenteditable]');
+    if (!inInput || inAddress || e.target === searchInput) {
+      if (e.key === 'F3' || (e.ctrlKey && key === 'f')) {
         e.preventDefault();
         searchInput.focus();
         searchInput.select();
         return;
+      }
+      if (e.altKey && key === 'd' && viewMode === 'files') {
+        e.preventDefault();
+        if (inAddress) inAddress.select();
+        else breadcrumbEl.click();
+        return;
+      }
+    }
+    if (inInput) return;
+    if (!busy) {
+      let action;
+      if (e.altKey && !e.ctrlKey) {
+        action = { arrowleft: btnBack, arrowright: btnForward, arrowup: btnUp }[key];
       } else if (e.ctrlKey && e.shiftKey && key === 'n') action = mkdirBtn;
       else if (e.key === 'Backspace') action = btnBack;
       if (action) {
@@ -2975,7 +3114,7 @@
      WASM; only the returned token is handed over with set_token. */
   loginForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const address = serverInput.value.trim();
+    const address = serverInput.value.trim().replace(/^[\\/]{2}|[\\/]+$/g, '');
     loginError.hidden = true;
     loginBtn.disabled = true;
     loginBtn.textContent = t('connecting');
@@ -2996,7 +3135,7 @@
       }
       sessionGen += 1;
       token = data.token;
-      server = address;
+      server = uncHost(address);
       activeTab = {};
       tabs.push(activeTab);
       shares = Array.isArray(data.shares)

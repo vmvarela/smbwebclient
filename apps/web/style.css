@@ -38,7 +38,7 @@
     --surface-hover: #383838;
     --surface-press: #444444;
     --ink: #f3f3f3;
-    --ink-dim: #a8a8a8;
+    --ink-dim: #b8b8b8;
     --border: #383838;
     --accent: #4cc2ff;
     --accent-dark: #4cc2ff;
@@ -1054,7 +1054,8 @@ span[data-icon] { display: inline-flex; flex: 0 0 auto; }
 /* ── Narrow: nav pane collapses to icons ── */
 @media (max-width: 920px) {
   .nav-pane { width: 60px; padding: 10px 6px; }
-  #pinned-list .icon-btn, #server-toggle [data-icon="chevD"],
+  #pinned-list li { flex-direction: column; border-bottom: 1px solid var(--border); }
+  #server-toggle [data-icon="chevD"],
   .nav-pane h2,
   .nav-pane .share-name,
   .nav-pane .share-type { display: none; }
@@ -1088,7 +1089,7 @@ span[data-icon] { display: inline-flex; flex: 0 0 auto; }
   .icon-btn { width: 40px; height: 40px; }
   .cmd-btn { min-height: 40px; }
   .nav-item { min-height: 40px; }
-  .tab-strip .icon-btn { width: 36px; height: 36px; }
+  .tab-strip .icon-btn, #status-views button { width: 40px; height: 40px; }
   .folder-tab button:first-child { height: 40px; }
   .breadcrumb button { min-height: 0; max-width: min(220px, 100%); }
 }

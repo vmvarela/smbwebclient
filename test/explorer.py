@@ -15,9 +15,20 @@ WASM = os.getenv("SMBWEBCLIENT_TEST_WASM")
 def exercise(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
-    files = ["Notas.txt", "Foto.jpg", "doc.constructor"]
-    folders = ["Descargas", "Documentos"]
+    # Distinct contents for each share and path. Directory entries have a key
+    # of their own, so a wrong destination cannot pass on row counts alone.
+    tree = {
+        ("Proyectos", ""): ["Descargas", "Documentos", "Notas.txt", "Foto.jpg", "doc.constructor"],
+        ("Proyectos", "Documentos"): ["Acta.txt"],
+        ("Proyectos", "Descargas"): ["Datos.csv"],
+        ("Personal", ""): ["Docs"],
+        ("Personal", "Docs"): ["Privado.txt"],
+    }
     renames = []
+    listings = []
+    unexpected = []
+    jobs = []
+    expire = False
 
     def respond(route):
         url = urlparse(route.request.url)
@@ -26,19 +37,51 @@ def exercise(page):
         if url.path in ("/", "/style.css", "/app.js"):
             return route.fulfill(path=WEB / (url.path[1:] or "index.html"))
         if url.path == "/api/login":
+            assert route.request.post_data_json["server"] == "NAS.local:445"
             shares = [{"name": name, "type": "disk"} for name in ("Proyectos", "Personal")]
             return route.fulfill(json={"token": "test", "shares": shares})
+        if expire:
+            return route.fulfill(status=401, json={"error": "expired"})
         if url.path == "/api/list":
-            path = parse_qs(url.query).get("path", [""])[0]
-            names = folders + files if not path else ["test.txt"]
-            entries = [{"name": n, "is_dir": n in folders, "size": 20} for n in names]
-            return route.fulfill(json={"entries": entries})
+            query = parse_qs(url.query, keep_blank_values=True)
+            share, path = query["share"][0], query["path"][0]
+            listings.append((share, path))
+            if (share, path) in tree:
+                entries = [
+                    {"name": name, "is_dir": (share, "/".join(filter(None, (path, name)))) in tree,
+                     "size": 20}
+                    for name in tree[share, path]
+                ]
+                return route.fulfill(json={"entries": entries})
         if url.path == "/api/rename":
             change = route.request.post_data_json
             renames.append(change)
-            items = folders if change["from"] in folders else files
-            items[items.index(change["from"])] = change["to"]
-        route.fulfill(json={})
+            share, src, dst = change["share"], change["from"], change["to"]
+            parent, _, name = src.rpartition("/")
+            target, _, new_name = dst.rpartition("/")
+            if name not in tree.get((share, parent), []) or (share, target) not in tree:
+                unexpected.append(change)
+                return route.fulfill(status=404, json={})
+            if new_name in tree[share, target]:
+                return route.fulfill(status=409, json={})
+            tree[share, parent].remove(name)
+            tree[share, target].append(new_name)
+            if (share, src) in tree:
+                tree[share, dst] = tree.pop((share, src))
+            return route.fulfill(json={})
+        if url.path == "/api/delete":
+            body = route.request.post_data_json
+            assert body == {"share": "Proyectos", "path": "Descargas/Informes", "is_dir": True}
+            jobs.append({"id": str(len(jobs)), "kind": "trash_dir", "state": "running"})
+            return route.fulfill(status=202, json={"job_id": jobs[-1]["id"]})
+        if url.path == "/api/jobs":
+            return route.fulfill(json={"jobs": jobs})
+        if url.path == "/api/trash":
+            return route.fulfill(json={"entries": []})
+        if url.path == "/api/logout":
+            return route.fulfill(json={})
+        unexpected.append(route.request.url)
+        route.fulfill(status=404, json={})
 
     page.route("**/*", respond)
     page.goto("http://localhost:8080/")
@@ -46,10 +89,11 @@ def exercise(page):
     folder = page.locator('#entries-body [data-entry-name="Documentos"]')
 
     def login():
-        for key, value in [("server", "NAS.local"), ("user", "test"), ("password", "test")]:
+        for key, value in [("server", r"\\NAS.local:445"), ("user", "test"), ("password", "test")]:
             page.fill("#" + key, value)
         page.click("#login-btn")
-        expect(rows).to_have_count(5)
+        expect(rows).to_have_count(len(tree["Proyectos", ""]))
+        assert listings[-1] == ("Proyectos", "")
 
     login()
     folder.click(button="right")
@@ -58,6 +102,8 @@ def exercise(page):
     folder.click(button="right")
     page.get_by_text("Abrir en una pestaña nueva", exact=True).click()
     expect(rows).to_have_count(1)
+    expect(rows.first).to_contain_text("Acta.txt")
+    assert listings[-1] == ("Proyectos", "Documentos")
     page.click("#btn-up")
     expect(rows).to_have_count(5)
     page.keyboard.press("Alt+ArrowLeft")
@@ -76,10 +122,39 @@ def exercise(page):
     page.keyboard.press("Escape")
     assert not renames
     page.keyboard.press("F2")
-    page.keyboard.type("Nuevo")
+    for invalid in ("NUL.txt", "con", "LPT2", "Docs.", "name ", "a:b", r"x\y", "x/y", "a?b", "a\x01b"):
+        editor.fill(invalid)
+        page.keyboard.press("Enter")
+        expect(editor).to_be_focused()
+        assert editor.evaluate("e => !e.validity.valid")
+    assert not renames
+    editor.fill("Foto.jpg")
+    page.keyboard.press("Enter")
+    expect(page.locator("#status")).to_have_class("status error")
+    expect(editor).to_be_focused()
+    expect(editor).to_have_value("Foto.jpg")
+    editor.fill("Nuevo.txt")
+    with page.expect_response("**/api/list?*"):
+        page.keyboard.press("F5")
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+    expect(editor).to_be_focused()
+    expect(editor).to_have_value("Nuevo.txt")
     page.keyboard.press("Enter")
     expect(page.locator('#entries-body [data-entry-name="Nuevo.txt"]')).to_have_count(1)
-    assert renames == [{"share": "Proyectos", "from": "Notas.txt", "to": "Nuevo.txt"}]
+    assert renames[-1] == {"share": "Proyectos", "from": "Notas.txt", "to": "Nuevo.txt"}
+    with page.expect_response("**/api/list?*"):
+        page.keyboard.press("F5")
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+    expect(page.locator('#entries-body [data-entry-name="Nuevo.txt"]')).to_be_focused()
+
+    # Cut a child, rename its parent, then paste using the updated source.
+    page.click("#pinned-list .nav-item")
+    expect(rows.first).to_contain_text("Acta.txt")
+    assert listings[-1] == ("Proyectos", "Documentos")
+    rows.first.click()
+    page.keyboard.press("Control+x")
+    page.click("#btn-up")
+    expect(rows).to_have_count(5)
 
     folder.click()
     page.keyboard.press("F2")
@@ -87,6 +162,14 @@ def exercise(page):
     page.keyboard.press("Enter")
     expect(page.locator("#pinned-list .nav-item")).to_have_text("Informes")
     expect(page.locator(".folder-tab:nth-child(2) button:first-child")).to_have_text("Informes")
+    page.click('#entries-body [data-entry-name="Descargas"]', click_count=2)
+    expect(rows.first).to_contain_text("Datos.csv")
+    page.keyboard.press("Control+v")
+    expect(rows).to_have_count(2)
+    assert renames[-1] == {"share": "Proyectos", "from": "Informes/Acta.txt",
+                           "to": "Descargas/Acta.txt"}
+    page.click("#btn-up")
+    expect(rows).to_have_count(5)
     page.fill("#search-input", "Nuevo")
     expect(rows).to_have_count(1)
     page.click("#btn-tab")
@@ -99,7 +182,9 @@ def exercise(page):
     page.keyboard.press("Escape")
     expect(rows).to_have_count(5)
     page.click('#status-views [data-view="icons"]')
+    page.focus("#search-input")
     page.keyboard.press("Alt+d")
+    expect(page.locator("#breadcrumb input")).to_have_value(r"\\NAS.local\Proyectos")
     page.fill("#breadcrumb input", r"\\other\Personal\Docs")
     page.keyboard.press("Enter")
     expect(page.locator("#status")).to_have_class("status error")
@@ -108,6 +193,8 @@ def exercise(page):
     page.keyboard.press("Enter")
     expect(page.locator("#breadcrumb button").last).to_have_text("Docs")
     expect(page.locator(".item-card")).to_have_count(1)
+    expect(page.locator(".item-name")).to_have_text("Privado.txt")
+    assert listings[-1] == ("Personal", "Docs")
     page.click("#btn-trash")
     expect(page.locator("#trash-view")).to_be_visible()
     page.click(".folder-tab:nth-child(2) button:first-child")
@@ -123,8 +210,69 @@ def exercise(page):
     login()
     expect(page.locator(".folder-tab")).to_have_count(1)
     expect(page.locator("#quick-access")).to_be_hidden()
+    page.reload()
+    login()
+    expect(page.locator("#icons-view")).to_be_visible()
+    page.set_viewport_size({"width": 1200, "height": 780})
+    page.click('#status-views [data-view="details"]')
+
+    # A moved folder keeps both its pin and its other tab. A failed
+    # background deletion must preserve them until a job actually succeeds.
+    moved = page.locator('#entries-body [data-entry-name="Informes"]')
+    moved.click(button="right")
+    page.get_by_text("Anclar al acceso rápido", exact=True).click()
+    moved.click(button="right")
+    page.get_by_text("Abrir en una pestaña nueva", exact=True).click()
+    expect(page.locator("#btn-tab")).to_be_enabled()
+    page.focus("#active-folder-tab")
+    page.keyboard.press("ArrowLeft")
+    expect(moved).to_be_visible()
+    expect(page.locator("#active-folder-tab")).to_be_focused()
+    moved.click()
+    page.keyboard.press("Control+x")
+    page.dblclick('#entries-body [data-entry-name="Descargas"]')
+    expect(rows).to_have_count(2)
+    page.keyboard.press("Control+v")
+    expect(moved).to_be_visible()
+    target = r"\\NAS.local\Proyectos\Descargas\Informes"
+    expect(page.locator("#pinned-list .nav-item")).to_have_attribute("title", target)
+    expect(page.get_by_role("tab").last).to_have_accessible_name(target)
+    page.on("dialog", lambda dialog: dialog.accept())
+    for state in ("error", "done"):
+        moved.click()
+        page.keyboard.press("Control+x")
+        with page.expect_response("**/api/delete"):
+            page.keyboard.press("Delete")
+        expect(page.locator(".st-running")).to_be_visible()
+        expect(page.locator("#quick-access")).to_be_visible()
+        if state == "done":
+            tree["Proyectos", "Descargas"].remove("Informes")
+            del tree["Proyectos", "Descargas/Informes"]
+        jobs[-1]["state"] = state
+        expect(page.locator(".st-" + state)).to_be_visible()
+        expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+        page.click("#btn-close-jobs")
+        if state == "error":
+            expect(page.locator("#quick-access")).to_be_visible()
+            expect(page.locator("#btn-paste")).to_be_enabled()
+    expect(page.locator("#quick-access")).to_be_hidden()
+    expect(page.locator("#btn-paste")).to_be_disabled()
+    page.get_by_role("tab").last.click()
+    expect(rows).to_have_count(2)
+    assert listings[-1] == ("Proyectos", "Descargas")
+
+    page.fill("#search-input", "private query")
+    expire = True
+    page.click("#btn-refresh")
+    expect(page.locator("#login-view")).to_be_visible()
+    expire = False
+    login()
+    expect(page.locator("#search-input")).to_have_value("")
+    expect(page.locator(".folder-tab")).to_have_count(1)
+    expect(page.locator("#quick-access")).to_be_hidden()
     if WASM:
         expect(page.locator("#wasm-note")).to_be_empty()
+    assert not unexpected, unexpected
     assert not errors, errors
 
 
