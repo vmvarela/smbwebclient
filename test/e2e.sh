@@ -873,10 +873,15 @@ s5_directory_capture() {
   job=$(json_string job_id "$HTTP_BODY")
   [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" || { fail S5 "directory symlink job did not finish"; return; }
   container_sh 'test "$(cat /shares/dst/s5-important/keep)" = keep && test -L /shares/dst/s5-links/link' && [ "$JOB_STATE" = "error" ] || { fail S5 "directory symlink target or link lost"; return; }
-  container_sh 'truncate -s 513M /shares/dst/s5-oversize.bin' || { fail S5 "oversize fixture failed"; return; }
+  container_sh 'truncate -s 513M /shares/dst/s5-oversize.bin && chmod 0666 /shares/dst/s5-oversize.bin' || { fail S5 "oversize fixture failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-oversize.bin"}'
-  [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "000" ] || { fail S5 "oversize deletion must fail"; return; }
-  container_sh 'test -f /shares/dst/s5-oversize.bin && test "$(stat -c %s /shares/dst/s5-oversize.bin)" = 537919488' || { fail S5 "oversize source lost"; return; }
+  [ "$HTTP_CODE" = 413 ] && printf '%s' "$HTTP_BODY" | grep -q '512 MiB recoverable trash limit' || { fail S5 "oversize deletion did not report size limit"; return; }
+  container_sh 'test "$(stat -c %s /shares/dst/s5-oversize.bin)" = 537919488 && mkdir /shares/dst/s5-oversize-tree && chmod 0777 /shares/dst/s5-oversize-tree && mv /shares/dst/s5-oversize.bin /shares/dst/s5-oversize-tree/' || { fail S5 "oversize source lost"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-oversize-tree","is_dir":true}'
+  job=$(json_string job_id "$HTTP_BODY")
+  [ "$HTTP_CODE" = 202 ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = error ] && printf '%s' "$JOB_BODY" | grep -q '512 MiB recoverable trash limit' && container_sh 'test "$(stat -c %s /shares/dst/s5-oversize-tree/s5-oversize.bin)" = 537919488' || { fail S5 "oversize directory not safely rejected"; return; }
+  call GET '/api/trash?share=dst' "$TOKEN"
+  [ "$HTTP_CODE" = 200 ] && ! printf '%s' "$HTTP_BODY" | grep -q 's5-oversize' || { fail S5 "oversize deletion left trash"; return; }
   pass S5
 }
 
