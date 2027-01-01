@@ -115,8 +115,9 @@ run as background jobs. A conflicting file deletion, restore or purge returns
 an error immediately; retry after the current trash operation finishes.
 Restoring a directory stages a new tree, never
 overwrites the original destination, and retains the archive until publication
-is verified. Copy jobs also verify the published file tree and its contents
-before reporting success. On uncertain publication, inspect the destination
+is verified. Copy jobs check the published identity and size of individual
+files using their retained handle, and verify directory contents and tree
+structure. On uncertain publication, inspect the destination
 and any staging entries before retrying. Interrupted uploads, copies or restores clean up only objects whose original
 creation handles are still open. If cleanup cannot be proved safe, a hidden
 `.smbwebclient-copy-*` or `.smbwebclient-tmp-*` entry may remain for an

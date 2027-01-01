@@ -871,15 +871,16 @@ fn closeStagedChildren(ctx: *lib.Context, nodes: []StagedNode) Error!void {
     }
 }
 
-fn verifyRemote(ctx: *lib.Context, fh: *lib.Fh, size: u64, inode: u64, is_dir: bool, digest: [32]u8, buf: []u8) Error!void {
+fn verifyRemote(ctx: *lib.Context, fh: *lib.Fh, size: u64, inode: u64, is_dir: bool, digest: ?[32]u8, buf: []u8) Error!void {
     var st: lib.Stat64 = undefined;
     if (lib.smb2_fstat(ctx, fh, &st) < 0 or st.smb2_reparse_tag != 0 or st.smb2_ino != inode or st.smb2_type != @as(u32, @intFromBool(is_dir))) return error.Unavailable;
     if (is_dir) return;
     if (st.smb2_size != size) return error.Unavailable;
+    const expected = digest orelse return;
     var reader: RemoteReader = .{ .ctx = ctx, .fh = fh, .size = size, .buf = buf };
     var sink = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).init(&.{});
     reader.reader.streamExact64(&sink.writer, size) catch return error.Unavailable;
-    if (!std.mem.eql(u8, &sink.hasher.finalResult(), &digest)) return error.Unavailable;
+    if (!std.mem.eql(u8, &sink.hasher.finalResult(), &expected)) return error.Unavailable;
 }
 
 fn verifyStagedNode(ctx: *lib.Context, fh: *lib.Fh, node: StagedNode, buf: []u8) Error!void {
@@ -1063,6 +1064,7 @@ fn copyFileContent(
 
     var offset: u64 = 0;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    const hash_contents = node.relative.len != 0; // Directory children are reopened after publication.
     const wchunk = lib.writeChunkSize(dst);
     while (offset < size) {
         try checkCancel(cancel);
@@ -1070,7 +1072,7 @@ fn copyFileContent(
         const want: usize = if (remaining < buf.len) @intCast(remaining) else buf.len;
         const n = try lib.preadBounded(src.ctx, src_fh, buf[0..want], offset);
         if (n == 0) return error.Unavailable; // source shrank below snapshot
-        hash.update(buf[0..n]);
+        if (hash_contents) hash.update(buf[0..n]);
         const end_off = try lib.pwriteAll(dst, node.fh.?, buf[0..n], offset, wchunk);
         if (end_off != offset + n) return error.Unavailable;
         offset += @intCast(n);
@@ -1086,7 +1088,7 @@ fn copyFileContent(
     if (lib.smb2_fsync(dst, node.fh.?) < 0 or lib.smb2_fstat(dst, node.fh.?, &tst) < 0 or
         tst.smb2_type == lib.SMB2_TYPE_DIRECTORY or tst.smb2_size != size) return error.Unavailable;
     node.size = size;
-    node.digest = hash.finalResult();
+    if (hash_contents) node.digest = hash.finalResult();
     try checkCancel(cancel);
     _ = progress.files_done.fetchAdd(1, .monotonic);
 }
@@ -1242,7 +1244,13 @@ pub fn copyJob(
     publication_attempted = true;
     const rc = lib.smbwebclient_restore_rename(&dst_ctx, nodes.items[0].fh.?, final_z.ptr, null);
     if (rc < 0) return error.CopyPublicationIncomplete;
-    verifyPublishedTree(arena, &dst_ctx, to_path_cp, nodes.items, buf) catch return error.CopyPublicationIncomplete;
+    if (top.is_dir) {
+        verifyPublishedTree(arena, &dst_ctx, to_path_cp, nodes.items, buf) catch return error.CopyPublicationIncomplete;
+    } else {
+        // The single file retains its write/delete-excluding handle through rename.
+        const node = nodes.items[0];
+        verifyRemote(dst_ctx.?, node.fh.?, node.size, node.inode, false, null, buf) catch return error.CopyPublicationIncomplete;
+    }
     const crc = lib.smb2_close(dst_ctx.?, nodes.items[0].fh.?);
     nodes.items[0].fh = null;
     if (crc < 0) return error.CopyPublicationIncomplete;
