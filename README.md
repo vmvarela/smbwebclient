@@ -80,6 +80,35 @@ libsmb2 automatically uses SMB3 encryption when the server or share requires it.
 For confidentiality, configure the SMB server/share to require encryption;
 smbwebclient does not expose a client-side mandatory-encryption switch.
 
+### Browsing shares
+
+Use **+** to open the current folder in another tab. Right-click a folder to
+open it in a new tab or pin it to Quick access. Click the pin beside a shortcut
+to remove it. Middle-click a tab to close it. With a tab focused, use Left
+and Right to switch tabs or Delete to close it. Tabs keep separate navigation
+histories and search filters. Tabs and pins are cleared on logout or reload.
+The browser remembers the choice of Details or Large icons.
+
+Click the empty area of the address bar to edit a path. Enter a path from
+the share root or a UNC path such as `\\NAS.local\Projects\Design` on the
+connected server. Use the same hostname or IP address as at login, including
+any nonstandard port. The default port 445 is optional. Search filters only
+the current listing.
+
+| Shortcut | Action |
+| --- | --- |
+| Alt + Left / Right / Up | Go back, forward or up one level |
+| Backspace | Go back outside text fields |
+| Alt + D | Edit the address |
+| F3 or Ctrl + F | Search the current listing |
+| Escape in search | Clear the search filter |
+| F5 | Refresh the listing |
+| Arrows, Home, End | Move within the listing. Hold Shift to extend selection |
+| F2 | Rename the selected item. Enter confirms and Escape cancels |
+| Ctrl + Shift + N | Create a folder |
+
+Some browsers reserve shortcuts for their own controls.
+
 Downloads use the browser’s native download manager without buffering the
 whole file in JavaScript. Cancel downloads there; download errors open in a
 separate tab rather than replacing the file browser.
@@ -164,9 +193,25 @@ Tests and release tooling:
 
 ```bash
 zig build test --summary all       # unit tests
+python3 test/explorer.py           # offline UI test (Python Playwright + Chromium)
 ./packaging/release-local.sh       # local multi-target release build into dist/
 ./test/relink-lgpl.sh              # LGPL relink check (needs dist/ from above)
 ./test/e2e.sh                      # end-to-end suite (needs Docker for Samba)
+```
+
+To reproduce the Explorer checks on Linux, use the installed Chrome or
+Chromium executable and the same Playwright version as CI. The first run
+exercises the JavaScript fallback and the second uses the Zig navigation
+module. Both runs mock the SMB API locally.
+
+```bash
+python3 -m venv /tmp/smbwebclient-ui
+source /tmp/smbwebclient-ui/bin/activate
+python -m pip install -r test/requirements-explorer.txt
+export CHROME_BIN="$(command -v google-chrome || command -v chromium)"
+python test/explorer.py
+zig build-exe src/wasm_api.zig -target wasm32-freestanding -O ReleaseSmall -fno-entry -rdynamic -femit-bin="$VIRTUAL_ENV/app.wasm"
+SMBWEBCLIENT_TEST_WASM="$VIRTUAL_ENV/app.wasm" python test/explorer.py
 ```
 
 The Windows CI job also runs `test/e2e-windows.ps1` against the native SMB

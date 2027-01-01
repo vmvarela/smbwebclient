@@ -122,6 +122,18 @@ jobs:
       - name: Build release
         run: zig build -Doptimize=ReleaseSafe
 
+      - name: Test Explorer in Chrome with and without WebAssembly
+        timeout-minutes: 5
+        run: |
+          python3 -m venv "$RUNNER_TEMP/explorer"
+          source "$RUNNER_TEMP/explorer/bin/activate"
+          python -m pip install -r test/requirements-explorer.txt
+          export CHROME_BIN="$(command -v google-chrome)"
+          test -x "$CHROME_BIN"
+          zig build-exe src/wasm_api.zig -target wasm32-freestanding -O ReleaseSmall -fno-entry -rdynamic -femit-bin="$RUNNER_TEMP/app.wasm"
+          SMBWEBCLIENT_TEST_WASM="$RUNNER_TEMP/app.wasm" python test/explorer.py
+          python test/explorer.py
+
       - name: Build disposable Samba test image
         run: docker build -t smbwebclient-test-samba:bookworm-local -f test/Dockerfile.samba test/
 
