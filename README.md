@@ -66,14 +66,16 @@ SMBWEBCLIENT_PORT=18080 ./smbwebclient-x86_64-linux serve
 
 The server speaks plain HTTP and listens on loopback only; do not expose it
 directly to the network. HTTP request headers must complete within 10 seconds
-of acceptance, independent of partial progress. The deadline does not apply to
-request bodies or file transfers. For HTTPS, terminate TLS in an external
+of acceptance, independent of partial progress. Bounded JSON and form bodies
+have a separate 10-second deadline; streaming file transfers are not subject to it. For HTTPS, terminate TLS in an external
 reverse proxy (Caddy) in front of it — see [docs/https-proxy.md](docs/https-proxy.md)
 (including its real-origin caveat). SMB server compatibility notes are in
 [docs/compat-matrix.md](docs/compat-matrix.md).
 All SMB connections (including login, browsing, transfers and trash) require
 SMB signing and nonempty user/password credentials. Anonymous/guest sessions and servers
-that cannot authenticate signed traffic are unsupported. SMB signing protects integrity, not confidentiality;
+that cannot authenticate signed traffic are unsupported. Failed and in-progress
+login attempts share a process-wide budget of five; five failures within a minute
+block new attempts for 30 seconds. SMB signing protects integrity, not confidentiality;
 libsmb2 automatically uses SMB3 encryption when the server or share requires it.
 For confidentiality, configure the SMB server/share to require encryption;
 smbwebclient does not expose a client-side mandatory-encryption switch.
@@ -135,6 +137,9 @@ supply an alternate destination. The digest checks content integrity, not authen
 against modifications by the trusted process account or host administrators. Keep
 an eye on available disk space. Each file is limited to 512 MiB; a directory
 operation is limited to 10,000 entries (including directories) and 64 levels.
+Browsing limits a directory to 20,000 entries and 4 MiB of names; directory
+copy planning also caps names at 4 MiB across the tree. Invalid Unicode names
+are rejected instead of being silently rewritten.
 If private storage or verified capture fails, the source is not deleted. Files with additional or unverifiable data streams are
 rejected. Some SMB servers (including older Samba) expose symbolic links as
 ordinary files. Such links cannot be reliably identified by SMB attributes or
@@ -232,7 +237,7 @@ example.
   including file and directory trash. Windows ARM64 is cross-compile/relink
   verified only; other Windows server versions and macOS SMB servers are not
   covered by the native suite. Windows HTTP body/read-write idle socket timeouts
-  remain unverified. The absolute HTTP header deadline is tested separately.
+  remain unverified. Absolute HTTP header and small-body deadlines are tested separately.
 - **32-bit targets are cut**: `armv7`, `x86-linux` and `x86-windows` fail to
   build on 32-bit because of 64-bit atomics in `src/smb.zig` (lines 1365 and
   1264). Supported targets are the 64-bit ones listed above.

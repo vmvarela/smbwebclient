@@ -11,6 +11,7 @@ const web = @import("web_assets.zig");
 const max_connection_threads: u32 = 16;
 const idle_timeout_ms: i32 = 60 * 1000;
 const header_timeout_ms = 10 * 1000;
+const body_timeout_ms = 10 * 1000;
 const max_json_body_bytes: usize = 32 * 1024;
 const max_upload_bytes: u64 = 536870912; // 512 MiB
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
@@ -194,9 +195,7 @@ const login_max_failures: u32 = 5;
 const login_lockout_ms: i64 = 30_000;
 const login_failure_window_ms: i64 = 60_000;
 var login_mu: std.Io.Mutex = .init;
-var login_failures: u32 = 0;
-var login_window_start_ms: i64 = 0;
-var login_blocked_until_ms: i64 = 0;
+var login_budget: LoginBudget = .{};
 
 // /api/discover cooldown: one LAN scan per window, process-global like login.
 const discover_cooldown_ms: i64 = 5_000;
@@ -212,47 +211,64 @@ fn tryClaimDiscover(io: std.Io) bool {
     return true;
 }
 
-fn loginBlocked(io: std.Io) bool {
-    const now = nowMs(io);
+const LoginBudget = struct {
+    failures: u32 = 0,
+    in_flight: u32 = 0,
+    window_start_ms: i64 = 0,
+    blocked_until_ms: i64 = 0,
+
+    fn claim(self: *LoginBudget, now: i64) bool {
+        if (self.blocked_until_ms > now) return false;
+        if (self.blocked_until_ms != 0 or (self.window_start_ms != 0 and now - self.window_start_ms > login_failure_window_ms)) {
+            self.blocked_until_ms = 0;
+            self.window_start_ms = 0;
+            self.failures = 0;
+        }
+        if (self.failures + self.in_flight >= login_max_failures) return false;
+        self.in_flight += 1;
+        return true;
+    }
+
+    fn finish(self: *LoginBudget, now: i64, failed: bool) void {
+        std.debug.assert(self.in_flight > 0);
+        self.in_flight -= 1;
+        if (!failed) return; // A successful login never resets past failures.
+        if (self.window_start_ms == 0 or now - self.window_start_ms > login_failure_window_ms) {
+            self.window_start_ms = now;
+            self.failures = 0;
+        }
+        self.failures += 1;
+        if (self.failures >= login_max_failures) self.blocked_until_ms = now + login_lockout_ms;
+    }
+};
+
+fn beginLogin(io: std.Io) bool {
     login_mu.lockUncancelable(io);
     defer login_mu.unlock(io);
-    if (login_blocked_until_ms > now) return true;
-    if (login_blocked_until_ms != 0) {
-        // Lockout window elapsed: reset the failure budget.
-        login_blocked_until_ms = 0;
-        login_failures = 0;
-        login_window_start_ms = 0;
-    }
-    return false;
+    return login_budget.claim(std.Io.Clock.awake.now(io).toMilliseconds());
 }
 
-fn loginRecordFailure(io: std.Io) void {
-    const now = nowMs(io);
+fn finishLogin(io: std.Io, failed: bool) void {
     login_mu.lockUncancelable(io);
     defer login_mu.unlock(io);
-    if (login_blocked_until_ms > now) return;
-    if (login_window_start_ms == 0 or now - login_window_start_ms > login_failure_window_ms) {
-        login_window_start_ms = now;
-        login_failures = 0;
-    }
-    if (login_failures < login_max_failures) login_failures += 1;
-    if (login_failures >= login_max_failures) {
-        login_blocked_until_ms = now + login_lockout_ms;
-    }
+    login_budget.finish(std.Io.Clock.awake.now(io).toMilliseconds(), failed);
 }
 
-fn loginRecordSuccess(io: std.Io) void {
-    // A success must NOT reset the failure budget: interleaving one valid
-    // login would otherwise bypass the lockout indefinitely. Failures only
-    // expire with the window (loginRecordFailure) or an elapsed lockout.
-    const now = nowMs(io);
-    login_mu.lockUncancelable(io);
-    defer login_mu.unlock(io);
-    if (login_blocked_until_ms != 0 and login_blocked_until_ms <= now) {
-        login_blocked_until_ms = 0;
-        login_failures = 0;
-        login_window_start_ms = 0;
-    }
+test "login budget includes pending attempts and expires without forgetting failures on success" {
+    var budget: LoginBudget = .{};
+    for (0..login_max_failures) |_| try std.testing.expect(budget.claim(1000));
+    try std.testing.expect(!budget.claim(1000));
+    budget.finish(1000, true);
+    budget.finish(1000, false);
+    try std.testing.expect(budget.claim(1000));
+    try std.testing.expect(!budget.claim(1000));
+    for (0..login_max_failures - 1) |_| budget.finish(1000, true);
+    try std.testing.expect(!budget.claim(1000 + login_lockout_ms - 1));
+    try std.testing.expect(budget.claim(1000 + login_lockout_ms));
+    budget.finish(1000 + login_lockout_ms, true);
+    try std.testing.expect(budget.claim(1000 + login_lockout_ms + login_failure_window_ms + 1));
+    try std.testing.expectEqual(@as(u32, 0), budget.failures);
+    budget.finish(1000 + login_lockout_ms + login_failure_window_ms + 1, false);
 }
 
 const JobState = enum { queued, running, cancelling, done, @"error", cancelled };
@@ -514,7 +530,9 @@ fn jobErrString(err: smb.Error) []const u8 {
         error.DirectoryRestoreIncomplete => "restoration may have published the destination; inspect it before retrying",
         error.CopyPublicationIncomplete => "copy publication could not be verified; inspect the destination and staging before retrying",
         error.DirectoryStagingPresent => "directory contains hidden staging; inspect it on the SMB server after operations finish",
-        error.DirectoryTooLarge => "directory copy exceeds 10000 entries including directories",
+        error.DirectoryTooLarge => "directory copy exceeds 10000 entries including directories or the name budget",
+        error.DirectoryListingTooLarge => "directory listing exceeds 20000 entries or the 4 MiB name budget",
+        error.InvalidRemoteName => "server returned a filename or share name that cannot be represented safely",
         error.Unavailable, error.OutOfMemory => "bad gateway",
         error.Cancelled => "bad gateway",
     };
@@ -757,13 +775,17 @@ fn receiveHead(srv: *std.http.Server, io: std.Io, ready: *std.Io.Event) std.http
     return srv.receiveHead();
 }
 
-fn receiveHeadBefore(srv: *std.http.Server, io: std.Io, deadline: std.Io.Clock.Timestamp) !std.http.Server.Request {
-    var ready: std.Io.Event = .unset;
-    var pending = try io.concurrent(receiveHead, .{ srv, io, &ready });
+fn waitBefore(io: std.Io, pending: anytype, ready: *std.Io.Event, deadline: std.Io.Clock.Timestamp) !void {
     // Cancel and join the read before the connection or its buffers are released.
     errdefer if (pending.cancel(io)) |_| {} else |_| {};
     try ready.waitTimeout(io, .{ .deadline = deadline });
     if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+}
+
+fn receiveHeadBefore(srv: *std.http.Server, io: std.Io, deadline: std.Io.Clock.Timestamp) !std.http.Server.Request {
+    var ready: std.Io.Event = .unset;
+    var pending = try io.concurrent(receiveHead, .{ srv, io, &ready });
+    try waitBefore(io, &pending, &ready, deadline);
     return pending.await(io);
 }
 
@@ -888,7 +910,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.UnsupportedStreams => return respondError(req, alloc, .conflict, "alternate data streams cannot be safely preserved"),
         error.StreamCheckFailed => return respondError(req, alloc, .bad_gateway, "could not verify SMB data streams"),
         error.UnsafeDirectoryServer => return respondError(req, alloc, .conflict, "server cannot safely identify links; see legacy share configuration"),
-        error.DirectoryDeleteIncomplete, error.DirectoryRestoreIncomplete, error.CopyPublicationIncomplete, error.DirectoryStagingPresent, error.DirectoryTooLarge => return respondError(req, alloc, .conflict, jobErrString(err)),
+        error.DirectoryDeleteIncomplete, error.DirectoryRestoreIncomplete, error.CopyPublicationIncomplete, error.DirectoryStagingPresent, error.DirectoryTooLarge, error.DirectoryListingTooLarge, error.InvalidRemoteName => return respondError(req, alloc, .conflict, jobErrString(err)),
         error.OutOfMemory, error.Unavailable, error.Cancelled => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }
@@ -1001,10 +1023,19 @@ const BodyRead = union(enum) {
     oom: void,
 };
 
-fn readBodyChecked(req: *std.http.Server.Request, alloc: std.mem.Allocator) BodyRead {
+fn readBodyChecked(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !BodyRead {
     if (req.head.content_length) |len| {
         if (len > max_json_body_bytes) return .too_large;
     }
+    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(body_timeout_ms) });
+    var ready: std.Io.Event = .unset;
+    var pending = try io.concurrent(readBody, .{ req, alloc, io, &ready });
+    try waitBefore(io, &pending, &ready, deadline);
+    return pending.await(io);
+}
+
+fn readBody(req: *std.http.Server.Request, alloc: std.mem.Allocator, io: std.Io, ready: *std.Io.Event) std.Io.Cancelable!BodyRead {
+    defer ready.set(io);
     var tmp: [4096]u8 = undefined;
     const reader = req.readerExpectContinue(&tmp) catch return .bad;
     const body = reader.allocRemaining(alloc, .limited(max_json_body_bytes)) catch |err| switch (err) {
@@ -1034,9 +1065,7 @@ fn hasControl(s: []const u8) bool {
 fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
-    // ponytail: process-global lockout; a local client can self-block 30s (accepted for loopback tool).
-    if (loginBlocked(io)) return respondError(req, alloc, .too_many_requests, "too many attempts");
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1055,6 +1084,7 @@ fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
     defer if (body_req.password.len > 0) zeroize(@constCast(body_req.password));
 
     if (body_req.server.len == 0 or body_req.server.len > 1024 or hasControl(body_req.server) or
+        !std.unicode.utf8ValidateSlice(body_req.user) or !std.unicode.utf8ValidateSlice(body_req.domain) or
         std.mem.indexOfScalar(u8, body_req.user, 0) != null or
         std.mem.indexOfScalar(u8, body_req.domain, 0) != null or
         std.mem.indexOfScalar(u8, body_req.password, 0) != null)
@@ -1066,11 +1096,12 @@ fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
         .user = body_req.user,
         .password = body_req.password,
     };
+    if (!beginLogin(io)) return respondError(req, alloc, .too_many_requests, "too many attempts");
     const shares = smb.enumShares(alloc, smb_creds) catch |err| {
-        if (err == error.LogonFailed or err == error.SigningRequired) loginRecordFailure(io);
+        finishLogin(io, err == error.LogonFailed or err == error.SigningRequired);
         return respondSmbError(req, alloc, err);
     };
-    loginRecordSuccess(io);
+    finishLogin(io, false);
 
     var token: [32]u8 = undefined;
     io.randomSecure(&token) catch return respondError(req, alloc, .bad_gateway, "request failed");
@@ -1134,7 +1165,7 @@ fn handleDownload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allo
             const ct = requestHeader(req, "content-type") orelse "";
             if (!std.ascii.eqlIgnoreCase(ct, "application/x-www-form-urlencoded"))
                 return respondError(req, alloc, .bad_request, "expected application/x-www-form-urlencoded");
-            form_body = switch (readBodyChecked(req, alloc)) {
+            form_body = switch (try readBodyChecked(req, io, alloc)) {
                 .body => |body| body,
                 .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
                 .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1197,7 +1228,7 @@ fn handleLogout(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     var token: [32]u8 = undefined;
     if (!bearerToken(req, &token)) return respondError(req, alloc, .unauthorized, "unauthorized");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
-    switch (readBodyChecked(req, alloc)) {
+    switch (try readBodyChecked(req, io, alloc)) {
         .body => {},
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1253,9 +1284,8 @@ fn formatIsoUtc(alloc: std.mem.Allocator, epoch_secs: i64) ![]u8 {
 }
 
 fn deletedByField(alloc: std.mem.Allocator, creds: *const Creds) ![]u8 {
-    if (creds.domain.len == 0) return smb.sanitizeUtf8(alloc, creds.user) catch error.OutOfMemory;
-    const raw = try std.fmt.allocPrint(alloc, "{s}\\{s}", .{ creds.domain, creds.user });
-    return smb.sanitizeUtf8(alloc, raw) catch error.OutOfMemory;
+    if (creds.domain.len == 0) return alloc.dupe(u8, creds.user);
+    return std.fmt.allocPrint(alloc, "{s}\\{s}", .{ creds.domain, creds.user });
 }
 
 fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
@@ -1348,7 +1378,7 @@ fn handleMkdir(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1372,7 +1402,7 @@ fn handleRename(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1397,7 +1427,7 @@ fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     };
     const creds = auth.creds;
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1464,7 +1494,7 @@ fn handleTrashRestore(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.
     };
     const creds = auth.creds;
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1506,7 +1536,7 @@ fn handleTrashPurge(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1549,7 +1579,7 @@ fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
 
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1761,7 +1791,7 @@ fn handleJobsCancel(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
     const owner = auth.token;
     defer if (creds.password.len > 0) zeroize(creds.password);
 
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),

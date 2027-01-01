@@ -421,8 +421,15 @@ s0_regression() {
   local injector code
   container_sh 'for n in $(seq 1 300); do stage=$(find /shares/src -maxdepth 1 -type f -name ".smbwebclient-tmp-*" -print -quit); if [ -n "$stage" ]; then printf keep > /shares/src/s0-collision.bin; exit; fi; sleep 0.02; done; exit 1' &
   injector=$!
-  code=$(curl -sS --noproxy '*' --max-time 15 --limit-rate 1M -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" --data-binary "@$TMP/s0-collision.bin" "$BASE/api/upload?share=src&path=&name=s0-collision.bin")
+  code=$(curl -sS --noproxy '*' --max-time 30 --limit-rate 160k -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" --data-binary "@$TMP/s0-collision.bin" "$BASE/api/upload?share=src&path=&name=s0-collision.bin")
   wait "$injector" && [ "$code" = 409 ] && container_sh 'test "$(cat /shares/src/s0-collision.bin)" = keep && test -z "$(find /shares/src -maxdepth 1 -name ".smbwebclient-tmp-*" -print -quit)"' || { fail S0 "upload conflict changed destination or left staging"; return; }
+  container_sh 'printf keep > "/shares/src/valid-�.txt"' || { fail S0 "Unicode replacement fixture failed"; return; }
+  call GET '/api/list?share=src&path=' "$TOKEN"
+  [ "$HTTP_CODE" = 200 ] && api_list_has_name "$HTTP_BODY" "valid-�.txt" || { fail S0 "valid Unicode name not preserved"; return; }
+  download src 'valid-%FF.txt' "$dl"
+  [ "$HTTP_CODE" = 400 ] || { fail S0 "invalid UTF-8 path accepted"; return; }
+  download src 'valid-%EF%BF%BD.txt' "$dl"
+  [ "$HTTP_CODE" = 200 ] && [ "$(cat "$dl")" = keep ] || { fail S0 "valid replacement name inaccessible"; return; }
   call POST /api/logout "$TOKEN" '{}'
   if [ "$HTTP_CODE" != "200" ]; then
     fail S0 "logout HTTP $HTTP_CODE"
@@ -675,6 +682,9 @@ s3_cancel_dir() {
   start_copy src s3-limit dst s3-limit
   [ "$COPY_CODE" = "202" ] && [ -n "$COPY_ID" ] && wait_job "$TOKEN" "$COPY_ID" 120 && [ "$JOB_STATE" = "error" ] && printf '%s' "$JOB_BODY" | grep -q 'directory copy exceeds 10000 entries' || { fail S3 "directory limit not enforced"; return; }
   [ -z "$(container_staging dst)" ] && container_sh 'test ! -e /shares/dst/s3-limit' || { fail S3 "directory limit created a stage"; return; }
+  container_sh 'cd /shares/src/s3-limit && seq 10001 20001 | xargs touch' || { fail S3 "listing limit fixture failed"; return; }
+  call GET '/api/list?share=src&path=s3-limit' "$TOKEN"
+  [ "$HTTP_CODE" = 409 ] && printf '%s' "$HTTP_BODY" | grep -q 'directory listing exceeds 20000' || { fail S3 "listing limit did not reject oversized directory"; return; }
   pass S3
 }
 
@@ -1046,11 +1056,24 @@ s9_transport() {
   if docker exec "$CID" smbclient //127.0.0.1/sealed -U "$E2E_USER%$E2E_PASS" -m SMB2_10 -c ls >"$TMP/s9-sealed-smb2.log" 2>&1; then
     fail S9 "encrypted share accepted SMB2 without encryption"; return
   fi
-  # The first rejected guest login above also counts; successes do not reset it.
-  for n in 1 2 3 4; do
-    call POST /api/login "" "{\"server\":\"$SMB_SERVER\",\"user\":\"unknown-s9\",\"password\":\"wrong\"}"
-    [ "$HTTP_CODE" = "403" ] || { fail S9 "guest failure budget mismatch ($HTTP_CODE)"; return; }
-  done
+  # One failure is already counted. Hold Samba so only four concurrent
+  # attempts can enter it; the other eight must return 429 before unpausing.
+  if (
+    docker pause "$CID" >/dev/null || exit 1
+    trap 'docker unpause "$CID" >/dev/null' EXIT
+    for n in {1..12}; do
+      curl -sS --noproxy '*' --max-time 20 -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' --data-binary "{\"server\":\"$SMB_SERVER\",\"user\":\"unknown-s9\",\"password\":\"wrong\"}" "$BASE/api/login" >"$TMP/s9-login-$n" &
+    done
+    for _ in {1..50}; do
+      [ "$(grep -l '^429$' "$TMP"/s9-login-* | wc -l)" = 8 ] && break
+      sleep 0.1
+    done
+    [ "$(grep -l '^429$' "$TMP"/s9-login-* | wc -l)" = 8 ] || exit 1
+    docker unpause "$CID" >/dev/null || exit 1
+    trap - EXIT
+    wait
+    [ "$(grep -l '^403$' "$TMP"/s9-login-* | wc -l)" = 4 ]
+  ); then :; else fail S9 "concurrent guest failure budget exceeded"; return; fi
   if do_login || [ "$HTTP_CODE" != "429" ]; then
     fail S9 "five guest failures did not trigger login lockout"; return
   fi
