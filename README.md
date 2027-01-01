@@ -73,7 +73,9 @@ reverse proxy (Caddy) in front of it — see [docs/https-proxy.md](docs/https-pr
 [docs/compat-matrix.md](docs/compat-matrix.md).
 All SMB connections (including login, browsing, transfers and trash) require
 SMB signing and nonempty user/password credentials. Anonymous/guest sessions and servers
-that cannot authenticate signed traffic are unsupported. SMB signing protects integrity, not confidentiality;
+that cannot authenticate signed traffic are unsupported. Failed and in-progress
+login attempts share a process-wide budget of five; five failures within a minute
+block new attempts for 30 seconds. SMB signing protects integrity, not confidentiality;
 libsmb2 automatically uses SMB3 encryption when the server or share requires it.
 For confidentiality, configure the SMB server/share to require encryption;
 smbwebclient does not expose a client-side mandatory-encryption switch.
