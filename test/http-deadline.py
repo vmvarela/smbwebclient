@@ -1,4 +1,4 @@
-"""Loopback HTTP header deadline regression, with no SMB server required."""
+"""Loopback HTTP header and small-body deadline regression, with no SMB server required."""
 import contextlib
 import os
 from pathlib import Path
@@ -34,50 +34,74 @@ def run(port):
         def connect():
             return stack.enter_context(socket.create_connection(address, timeout=2))
 
-        # A complete header received before the deadline must not impose that
-        # deadline on the request body. Expect/Continue proves routing started.
+        def expire(waiting, start):
+            drip = waiting[-1]
+            while waiting:
+                assert time.monotonic() - start < DEADLINE + 4, "Slow request did not expire"
+                if drip in waiting:
+                    try:
+                        drip.sendall(b"x")
+                    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                        pass
+                readable, _, _ = select.select(waiting, [], [], 0.25)
+                for client in readable:
+                    try:
+                        assert client.recv(1) == b"", "Unexpected response to slow request"
+                    except (ConnectionResetError, ConnectionAbortedError):
+                        pass
+                    assert time.monotonic() - start >= DEADLINE - 2, "Premature closure"
+                    waiting.remove(client)
+
+        # The body gets its own deadline after the header completes.
         body = connect()
         body.sendall(
             f"POST /api/login HTTP/1.1\r\nHost: {host}\r\n"
             "Content-Type: application/json\r\nContent-Length: 2\r\n"
-            "Expect: 100-continue\r\nConnection: close\r\n\r\n".encode()
+            "Expect: 100-continue\r\nConnection: close\r\n".encode()
         )
-        reader = stack.enter_context(body.makefile("rb"))
-        assert reader.readline().startswith(b"HTTP/1.1 100 ")
-        assert reader.readline() == b"\r\n"
-
-        # Fill the other slots with incomplete headers, one making progress.
         start = time.monotonic()
         waiting = []
         for _ in range(SLOTS - 1):
             client = connect()
             client.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nX-Test: ".encode())
             waiting.append(client)
-        drip = waiting[-1]
-        while waiting:
-            elapsed = time.monotonic() - start
-            assert elapsed < DEADLINE + 4, "Incomplete header did not expire"
-            if drip in waiting:
-                try:
-                    drip.sendall(b"x")
-                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-                    pass
-            readable, _, _ = select.select(waiting, [], [], 0.25)
-            for client in readable:
-                try:
-                    assert client.recv(1) == b"", "Unexpected response to incomplete header"
-                except (ConnectionResetError, ConnectionAbortedError):
-                    pass
-                assert time.monotonic() - start >= DEADLINE - 2, "Premature closure"
-                waiting.remove(client)
 
-        # The body can still be read after the header deadline, and freed
-        # connection slots serve ordinary requests again.
+        time.sleep(DEADLINE / 2)
+        body.sendall(b"\r\n")
+        reader = stack.enter_context(body.makefile("rb"))
+        assert reader.readline().startswith(b"HTTP/1.1 100 ")
+        assert reader.readline() == b"\r\n"
+        expire(waiting, start)
         body.sendall(b"{}")
         assert reader.readline().startswith(b"HTTP/1.1 400 ")
+        reader.read()
         with opener.open(url, timeout=2) as response:
             assert response.status == 200
-    print("PASS absolute header deadline, slot recovery and unaffected body")
+            response.read()
+
+        # Saturate every connection slot with JSON and chunked form bodies.
+        start = time.monotonic()
+        waiting = []
+        for index in range(SLOTS):
+            client = connect()
+            if index % 2:
+                request = (
+                    f"POST /api/download HTTP/1.1\r\nHost: {host}\r\n"
+                    "Content-Type: application/x-www-form-urlencoded\r\n"
+                    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n400\r\nx"
+                )
+            else:
+                request = (
+                    f"POST /api/login HTTP/1.1\r\nHost: {host}\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: 1024\r\nConnection: close\r\n\r\n{"
+                )
+            client.sendall(request.encode())
+            waiting.append(client)
+        expire(waiting, start)
+        with opener.open(url, timeout=2) as response:
+            assert response.status == 200
+    print("PASS absolute header and small-body deadlines, independent deadlines and slot recovery")
 
 
 if __name__ == "__main__":
