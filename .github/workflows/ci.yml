@@ -97,12 +97,9 @@ jobs:
         timeout-minutes: 10
         run: ./test/e2e-windows.ps1
 
-      # The pin below (package-distribution main, first commit containing
-      # catalog/smbwebclient.json) must be bumped whenever the catalog there
-      # changes; the pinned catalog is read from that repository, not this
-      # checkout.
+      # Keep this pin in sync with the release workflow's shared catalog.
       - name: Test PyPI wheel installation
-        uses: vmvarela/package-distribution/.github/actions/smoke-wheel@3fbbc316067e4270384212991b9024375c2ddc69
+        uses: vmvarela/package-distribution/.github/actions/smoke-wheel@b88ea751dad53e82dac24a47f1b062ace0a37413
         with:
           project: smbwebclient
           binary: ${{ runner.os == 'Windows' && 'zig-out/bin/smbwebclient.exe' || 'zig-out/bin/smbwebclient' }}
