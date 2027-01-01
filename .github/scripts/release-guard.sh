@@ -1,26 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
-  echo "skip=false" >> "$GITHUB_OUTPUT"
-  exit 0
-fi
-if [ "$GITHUB_REF" = "refs/heads/master" ]; then
-  TAG="$(cat .github/prerelease-version)"
-  if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
-    echo "::error::Only release candidate tags are allowed in .github/prerelease-version"
-    exit 1
+stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+candidate="${stable%$}-rc\\.(0|[1-9][0-9]*)$"
+case "$GITHUB_EVENT_NAME" in
+  pull_request) TAG="$(cat .github/prerelease-version)"; TAG="${TAG%-rc.*}" ;;
+  workflow_dispatch) TAG="${REHEARSAL_VERSION:?A stable rehearsal version is required}" ;;
+  push)
+    if [ "$GITHUB_REF" = refs/heads/master ]; then
+      TAG="$(cat .github/prerelease-version)"
+      [[ "$TAG" =~ $candidate ]] || { echo "::error::Only release candidates may be triggered on master"; exit 1; }
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+if [[ "$TAG" =~ $stable ]]; then
+  prerelease=false
+elif [[ "$GITHUB_EVENT_NAME" = push && "$TAG" =~ $candidate ]]; then
+  prerelease=true
+else
+  if [ "$GITHUB_EVENT_NAME" != push ]; then
+    echo "::error::Expected a stable rehearsal version"; exit 1
   fi
-fi
-if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-  echo "::notice::Tag '$TAG' is not a release tag (^v\\d+\\.\\d+\\.\\d+(-rc\\.\\d+)?$); skipping"
   echo "skip=true" >> "$GITHUB_OUTPUT"
   exit 0
 fi
-echo "skip=false" >> "$GITHUB_OUTPUT"
-echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-if [[ "$TAG" == *"-rc."* ]]; then
-  echo "prerelease=true" >> "$GITHUB_OUTPUT"
-else
-  echo "prerelease=false" >> "$GITHUB_OUTPUT"
-fi
+printf 'skip=false\ntag=%s\nprerelease=%s\n' "$TAG" "$prerelease" >> "$GITHUB_OUTPUT"

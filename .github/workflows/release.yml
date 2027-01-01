@@ -5,12 +5,18 @@ on:
     tags: ["v*"]
     branches: [master]
     paths: [".github/prerelease-version"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/scripts/release-*.sh"
+      - ".github/scripts/verify-release-assets.sh"
+      - "packaging/**"
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: "Rehearsal only: build and relink-check without creating, package or distributing a release"
-        type: boolean
-        default: true
+      version:
+        description: "Stable version to rehearse (vX.Y.Z); never publishes"
+        type: string
+        required: true
 
 env:
   ZIG_VERSION: "0.17.1"
@@ -19,15 +25,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: zig-release
+  group: zig-release-${{ github.event_name == 'push' && 'publish' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   guard:
-    name: Check release tag
+    name: Check release tag and CI
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
     outputs:
       skip: ${{ steps.guard.outputs.skip }}
       tag: ${{ steps.guard.outputs.tag }}
@@ -35,18 +43,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Check release tag
         id: guard
         env:
           TAG: ${{ github.ref_name }}
+          REHEARSAL_VERSION: ${{ inputs.version }}
         run: bash .github/scripts/release-guard.sh
+      - name: Require successful CI for the exact release commit
+        if: github.event_name == 'push' && steps.guard.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-ci.sh
 
   build:
     name: Build ${{ matrix.triple }}
     needs: guard
     if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     strategy:
@@ -116,7 +132,7 @@ jobs:
           EXT: ${{ matrix.ext }}
           TAG: ${{ needs.guard.outputs.tag }}
         run: |
-          VERSION="${TAG:-$(git describe --tags --always 2>/dev/null || echo dev)}"
+          VERSION="$TAG"
           zig build -Dtarget="$TARGET" -Doptimize=ReleaseSafe -Dversion="$VERSION"
           zig build objects -Dtarget="$TARGET" -Doptimize=ReleaseSafe -Dversion="$VERSION"
           mkdir -p stage
@@ -131,19 +147,20 @@ jobs:
         with:
           name: zig-target-${{ matrix.arch }}-${{ matrix.os }}
           path: stage/
+          if-no-files-found: error
 
   assemble:
-    name: Assemble dist & stage draft release
+    name: Assemble and verify base release
     needs: [guard, build]
     if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
     outputs:
       skip: ${{ needs.guard.outputs.skip }}
       tag: ${{ needs.guard.outputs.tag }}
       prerelease: ${{ needs.guard.outputs.prerelease }}
-      dist_count: ${{ steps.assets.outputs.count }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -179,7 +196,7 @@ jobs:
         env:
           TAG: ${{ needs.guard.outputs.tag }}
         run: |
-          VERSION="${TAG:-$(git describe --tags --always 2>/dev/null || echo dev)}"
+          VERSION="$TAG"
           zig build objects -Doptimize=ReleaseSafe -Dversion="$VERSION"
           zig build man
 
@@ -205,111 +222,29 @@ jobs:
             "${hash_cmd[@]}" $files > sha256sums.txt
           )
 
-      - name: Verify dist completeness
-        run: |
-          expected="$(cat <<'EOF'
-          LICENCE-LGPL-2.1.txt
-          LICENSE
-          NOTICE-LGPL.txt
-          RELINK.md
-          libsmb2-aarch64-freebsd.a
-          libsmb2-aarch64-linux.a
-          libsmb2-aarch64-macos.a
-          libsmb2-aarch64-windows.a
-          libsmb2-riscv64-linux.a
-          libsmb2-source.tar.gz
-          libsmb2-x86_64-freebsd.a
-          libsmb2-x86_64-linux.a
-          libsmb2-x86_64-macos.a
-          libsmb2-x86_64-windows.a
-          sha256sums.txt
-          smbwebclient-aarch64-freebsd
-          smbwebclient-aarch64-freebsd.o
-          smbwebclient-aarch64-linux
-          smbwebclient-aarch64-linux.o
-          smbwebclient-aarch64-macos
-          smbwebclient-aarch64-macos.o
-          smbwebclient-aarch64-windows.a
-          smbwebclient-aarch64-windows.exe
-          smbwebclient-riscv64-linux
-          smbwebclient-riscv64-linux.o
-          smbwebclient-x86_64-freebsd
-          smbwebclient-x86_64-freebsd.o
-          smbwebclient-x86_64-linux
-          smbwebclient-x86_64-linux.o
-          smbwebclient-x86_64-macos
-          smbwebclient-x86_64-macos.o
-          smbwebclient-x86_64-windows.a
-          smbwebclient-x86_64-windows.exe
-          smbwebclient.1.gz
-          EOF
-          )"
-          actual="$(find dist -maxdepth 1 -type f | sed 's|^dist/||' | LC_ALL=C sort)"
-          if [ "$actual" != "$expected" ]; then
-            echo "error: staged dist/ does not match expected 34-file layout" >&2
-            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
-            exit 1
-          fi
+      - name: Verify dist completeness and version
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: bash .github/scripts/verify-release-assets.sh dist "$TAG" false
 
       - name: LGPL relink test
         run: ./test/relink-lgpl.sh
-
-      - name: Record staged asset count
-        id: assets
-        run: echo "count=$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zig-release-dist
           path: dist/
-
-      - name: Create draft release
-        if: github.event_name == 'push' && needs.guard.outputs.skip == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.guard.outputs.tag }}
-          PRERELEASE: ${{ needs.guard.outputs.prerelease }}
-        run: |
-          if [ "$GITHUB_REF" = "refs/heads/master" ]; then
-            existing_commit="$(git rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null || true)"
-            if [ -n "$existing_commit" ] && [ "$existing_commit" != "$GITHUB_SHA" ]; then
-              echo "::error::Tag $TAG already points to another commit"
-              exit 1
-            fi
-            if [ -z "$existing_commit" ]; then
-              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-                -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA"
-            fi
-          fi
-          pre_flag=""
-          if [ "$PRERELEASE" = "true" ]; then pre_flag="--prerelease"; fi
-          existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null || echo missing)"
-          if [ "$existing" = "false" ]; then
-            echo "error: release $TAG already exists and is published; refusing to reuse or redraft it" >&2
-            exit 1
-          fi
-          if [ "$existing" = "true" ]; then
-            echo "Draft release $TAG already exists; uploading assets (rerun reuse)"
-            gh release edit "$TAG" --draft=true --prerelease="$PRERELEASE" --repo "$GITHUB_REPOSITORY"
-            # A retried draft must not keep assets from an earlier attempt.
-            for name in $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do
-              [ -e "dist/$name" ] || gh release delete-asset "$TAG" "$name" --repo "$GITHUB_REPOSITORY" --yes
-            done
-            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$TAG" dist/* --verify-tag --draft --generate-notes $pre_flag
-          fi
+          if-no-files-found: error
 
   packages:
     name: Build Linux packages (deb/rpm/apk)
     needs: assemble
-    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
+    if: needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
-      contents: write
-    outputs:
-      packages_count: ${{ steps.pkgcount.outputs.count }}
+      contents: read
     steps:
       - name: Check stable tag
         id: gate
@@ -397,107 +332,142 @@ jobs:
             rm -rf "$verify_dir"
           done
 
-      - name: Upload packages to GitHub Release
+      - name: Upload package artifacts
         if: steps.gate.outputs.stable == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.assemble.outputs.tag }}
-        run: gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
-
-      - name: Record package count
-        id: pkgcount
-        run: |
-          count=0
-          if [ -d out ]; then
-            count="$(find out -maxdepth 1 -type f | wc -l | tr -d ' ')"
-          fi
-          echo "count=$count" >> "$GITHUB_OUTPUT"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zig-release-packages
+          path: out/
+          if-no-files-found: error
 
   checksums:
-    name: Regenerate sha256sums.txt over all release assets
+    name: Verify complete distribution
     needs: [assemble, packages]
-    if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
+    if: needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
     steps:
-      - name: Regenerate and upload sha256sums.txt
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zig-release-dist
+          path: dist
+      - if: needs.assemble.outputs.prerelease == 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zig-release-packages
+          path: dist
+      - name: Generate and verify final checksums
         env:
-          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.assemble.outputs.tag }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
+        run: |
+          (cd dist && rm sha256sums.txt && sha256sum -- * | LC_ALL=C sort -k2 > sha256sums.txt)
+          bash .github/scripts/verify-release-assets.sh dist "$TAG" "$([[ "$PRERELEASE" == false ]] && echo true || echo false)"
+      - name: Checkout shared distribution
+        if: github.event_name != 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: vmvarela/package-distribution
+          ref: b88ea751dad53e82dac24a47f1b062ace0a37413
+          path: distribution
+          persist-credentials: false
+      - name: Rehearse native distribution without publishing
+        if: github.event_name != 'push'
+        env:
           TAG: ${{ needs.assemble.outputs.tag }}
         run: |
-          mkdir -p assets && cd assets
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir .
-          rm -f sha256sums.txt
-          sha256sum -- * | sort -k2 > sha256sums.txt
-          wc -l sha256sums.txt
-          gh release upload "$TAG" sha256sums.txt --repo "$GITHUB_REPOSITORY" --clobber
+          version="${TAG#v}"
+          python3 -m venv "$RUNNER_TEMP/wheel-env"
+          export PYTHON="$RUNNER_TEMP/wheel-env/bin/python"
+          "$PYTHON" -m pip install wheel==0.48.0
+          for channel in npm pypi oci; do
+            node distribution/scripts/native-package.mjs --catalog distribution/catalog/smbwebclient.json \
+              --channel "$channel" --version "$version" --source dist --out "$channel" --license dist/LICENSE
+          done
+          (cd npm && npm pack --pack-destination "$RUNNER_TEMP")
+          npm install --offline --no-audit --no-fund --prefix "$RUNNER_TEMP/npm-test" "$RUNNER_TEMP/vmvarela-smbwebclient-$version.tgz"
+          test "$("$RUNNER_TEMP/npm-test/node_modules/.bin/smbwebclient" --version)" = "smbwebclient $TAG"
+          "$PYTHON" -m pip install --no-index --find-links pypi "vmvarela-smbwebclient==$version"
+          test "$("$RUNNER_TEMP/wheel-env/bin/smbwebclient" --version)" = "smbwebclient $TAG"
+          docker build --platform linux/amd64 -t smbwebclient:rehearsal oci
+          test "$(docker run --rm smbwebclient:rehearsal --version)" = "smbwebclient $TAG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zig-release-complete
+          path: dist/
+          if-no-files-found: error
 
   publish:
-    name: Verify assets & publish release
-    needs: [assemble, packages, checksums]
+    name: Publish verified release
+    needs: [assemble, checksums]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
-      - name: Verify release assets
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zig-release-complete
+          path: dist
+      - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.assemble.outputs.tag }}
-          DIST_COUNT: ${{ needs.assemble.outputs.dist_count }}
-          PACKAGES_COUNT: ${{ needs.packages.outputs.packages_count }}
+          PRERELEASE: ${{ needs.assemble.outputs.prerelease }}
         run: |
-          pkg="${PACKAGES_COUNT:-0}"
-          expected=$(( DIST_COUNT + pkg ))
-          expected_names="$(
-            for spec in \
-              "x86_64-linux:" "aarch64-linux:" "riscv64-linux:" \
-              "x86_64-macos:" "aarch64-macos:" \
-              "x86_64-windows:.exe" "aarch64-windows:.exe" \
-              "x86_64-freebsd:" "aarch64-freebsd:"; do
-              name="${spec%%:*}"; ext="${spec##*:}"
-              echo "smbwebclient-${name}${ext}"
-              relink_ext=o
-              if [ "$ext" = .exe ]; then relink_ext=a; fi
-              echo "smbwebclient-${name}.$relink_ext"
-              echo "libsmb2-${name}.a"
-            done
-            echo LICENCE-LGPL-2.1.txt
-            echo LICENSE
-            echo NOTICE-LGPL.txt
-            echo RELINK.md
-            echo libsmb2-source.tar.gz
-            echo smbwebclient.1.gz
-            echo sha256sums.txt
-            if [ "$pkg" != "0" ]; then
-              VERSION="${TAG#v}"
-              echo "smbwebclient_${VERSION}_amd64.deb"
-              echo "smbwebclient_${VERSION}_arm64.deb"
-              echo "smbwebclient-${VERSION}-1.x86_64.rpm"
-              echo "smbwebclient-${VERSION}-1.aarch64.rpm"
-              echo "smbwebclient_${VERSION}_x86_64.apk"
-              echo "smbwebclient_${VERSION}_aarch64.apk"
+          if [ "$GITHUB_REF" = "refs/heads/master" ]; then
+            existing_commit="$(git rev-parse --verify "refs/tags/$TAG^{commit}" 2>/dev/null || true)"
+            if [ -n "$existing_commit" ] && [ "$existing_commit" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::Tag $TAG already points to another commit"
+              exit 1
             fi
-          )"
-          actual_names="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | LC_ALL=C sort)"
-          expected_sorted="$(printf '%s' "$expected_names" | LC_ALL=C sort)"
-          count="$(printf '%s' "$actual_names" | grep -c . || true)"
-          echo "draft release assets: $count (expected ${DIST_COUNT} staged + ${pkg} packages = ${expected})"
-          if [ "$count" != "$expected" ] || [ "$actual_names" != "$expected_sorted" ]; then
-            echo "error: draft asset set does not match the expected ${expected} files" >&2
-            diff -u <(printf '%s\n' "$expected_sorted") <(printf '%s\n' "$actual_names") >&2 || true
+            if [ -z "$existing_commit" ]; then
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f "ref=refs/tags/$TAG" -f "sha=$(git rev-parse HEAD)"
+            fi
+          fi
+          actual_commit="$(git rev-parse HEAD)"
+          git fetch origin "refs/tags/$TAG:refs/tags/$TAG"
+          [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$actual_commit" ]
+          pre_flag=""
+          if [ "$PRERELEASE" = "true" ]; then pre_flag="--prerelease"; fi
+          existing="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null || echo missing)"
+          if [ "$existing" = "false" ]; then
+            echo "error: release $TAG already exists and is published; refusing to reuse or redraft it" >&2
             exit 1
           fi
-          mkdir -p verify && cd verify
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir .
-          sha256sum --check sha256sums.txt
-
-      - name: Publish release
+          if [ "$existing" = "true" ]; then
+            echo "Draft release $TAG already exists; uploading assets (rerun reuse)"
+            gh release edit "$TAG" --draft=true --prerelease="$PRERELEASE" --repo "$GITHUB_REPOSITORY"
+            # A retried draft must not keep assets from an earlier attempt.
+            for name in $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do
+              [ -e "dist/$name" ] || gh release delete-asset "$TAG" "$name" --repo "$GITHUB_REPOSITORY" --yes
+            done
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --draft --generate-notes $pre_flag
+          fi
+      - name: Verify uploaded assets and publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.assemble.outputs.tag }}
-        run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+        run: |
+          mkdir verify
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir verify
+          cmp dist/sha256sums.txt verify/sha256sums.txt
+          diff -u <(ls -A1 dist | LC_ALL=C sort) <(ls -A1 verify | LC_ALL=C sort)
+          (cd verify && sha256sum --strict --check sha256sums.txt)
+          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
 
   # ── Stable-only distribution channels ────────────────────────
   # These jobs skip with a notice on prerelease tags and when their
@@ -508,6 +478,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -627,6 +598,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -723,6 +695,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -758,6 +731,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
@@ -808,6 +782,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -848,6 +823,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -888,6 +864,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -928,6 +905,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -968,6 +946,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
@@ -1011,6 +990,7 @@ jobs:
     needs: [assemble, publish]
     if: github.event_name == 'push' && needs.assemble.outputs.skip == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -1056,6 +1036,7 @@ jobs:
     needs: [assemble, build-pypi]
     if: ${{ github.event_name == 'push' && needs.assemble.outputs.prerelease != 'true' && vars.PYPI_TRUSTED_PUBLISHING == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: pypi
     permissions:
       id-token: write
@@ -1077,6 +1058,7 @@ jobs:
     needs: [assemble, publish]
     if: ${{ github.event_name == 'push' && needs.assemble.outputs.skip == 'false' && vars.OCI_PUBLISHING == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write

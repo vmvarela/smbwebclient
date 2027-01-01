@@ -25,24 +25,23 @@ relink objects, source, licenses and instructions under
 
 Workflow: [Zig Release](../.github/workflows/release.yml).
 
-1. Run the workflow manually on `master` for a rehearsal. It builds,
-   relinks, stages corresponding source and checks the asset set. Manual
-   dispatch never publishes or builds stable distribution packages.
-2. With approval, update `.github/prerelease-version` in a PR using a
-   fresh `vX.Y.Z-rc.N` tag. The merge to master creates that tag and
-   publishes a GitHub pre-release. A manually pushed version tag also
-   triggers the workflow. Only an explicitly authorized stable tag
-   `vX.Y.Z` publishes stable distribution packages.
-3. The matrix builds executables and relink objects. The assemble job
-   creates or reuses a draft, generates complete checksums and runs the
-   LGPL relink test. The packages job adds Linux packages for a stable
-   tag. The checksums job regenerates the manifest over all assets.
-   Publish checks the exact asset names and SHA-256 hashes before
-   making the draft public.
-4. Distribution runs after the GitHub release is public. Only OCI accepts
-   the testing track; other channels remain stable-only. Re-running a
-   failed draft is allowed; an already published version or a tag
-   pointing to a different commit is never overwritten.
+1. A PR changing the release workflow or packaging rehearses a stable
+   release automatically. Manual dispatch accepts a stable `vX.Y.Z` version.
+   Both use the same nine builds, six Linux packages, complete checksum
+   verification, and local npm, wheel and OCI smoke tests. They never
+   create a GitHub release or publish to a registry.
+2. With approval, update `.github/prerelease-version` in a PR using a fresh
+   `vX.Y.Z-rc.N` tag. The merge to master creates that tag. An explicitly
+   authorized stable or candidate tag can also be pushed manually.
+3. Before release builds, the exact commit must be in master and its
+   master push CI must pass. The workflow waits up to ten minutes for CI;
+   failure or missing CI blocks publication.
+4. The verified 34-file candidate or 40-file stable artifact is uploaded
+   to a draft only after building and checking the version, complete file
+   set and hashes. The tag must refer to the built commit. The uploaded
+   assets and manifest are checked again before making the draft public.
+   Only OCI accepts testing; other channels remain stable-only.
+   An already published version is never overwritten.
 
 ## External distribution
 

@@ -1,9 +1,5 @@
 name: Zig dependency updates
 
-# The schedule trigger only runs from the repository's default branch, so it is
-# inert until this workflow reaches that branch. workflow_dispatch works from
-# next; set create_pr=true to publish a PR from the current branch when it is
-# the configured base branch.
 on:
   schedule:
     - cron: '17 6 * * 1'
@@ -15,7 +11,7 @@ on:
         default: false
 
 env:
-  ZIG_DEPS_BASE: next
+  ZIG_DEPS_BASE: master
 
 concurrency:
   group: zig-deps-update
@@ -24,6 +20,7 @@ concurrency:
 jobs:
   propose:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     outputs:
@@ -49,6 +46,7 @@ jobs:
     needs: propose
     if: needs.propose.outputs.changed == 'true' && needs.propose.outputs.on_base == 'true' && github.repository == 'vmvarela/smbwebclient' && (github.event_name == 'schedule' || inputs.create_pr == true)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
       pull-requests: write
