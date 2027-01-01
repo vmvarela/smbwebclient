@@ -64,6 +64,10 @@ jobs:
           "$bin" --help | grep -q "Usage:"
           "$bin" --version | grep -q "^smbwebclient "
 
+      - name: HTTP header deadline
+        timeout-minutes: 2
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} test/http-deadline.py
+
       - name: End-to-end (native Windows SMB Server)
         if: runner.os == 'Windows'
         shell: pwsh
