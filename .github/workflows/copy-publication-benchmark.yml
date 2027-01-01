@@ -1,0 +1,32 @@
+name: Copy publication benchmark
+on:
+  push:
+    branches: [bench/staging-publication-conflicts]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: "0.17.1"
+      - name: Build both versions
+        run: |
+          zig build -Doptimize=ReleaseSafe
+          mkdir -p "$RUNNER_TEMP/baseline"
+          git archive 094949592cf193a382c00f7057b34fcf08ac7c2a | tar -x -C "$RUNNER_TEMP/baseline"
+          cd "$RUNNER_TEMP/baseline"
+          zig build -Doptimize=ReleaseSafe
+      - name: Build disposable Samba
+        run: docker build -t smbwebclient-test-samba:bookworm-local -f test/Dockerfile.samba test/
+      - name: Compare verified copies on the same host
+        run: |
+          sed '/^# ── Scenarios/,$d; s/sleep 0\.1$/sleep 0.02/' test/e2e.sh > "$RUNNER_TEMP/copy-bench.sh"
+          cat bench/copy-publication.sh >> "$RUNNER_TEMP/copy-bench.sh"
+          SMBWEBCLIENT_E2E_BIN="$RUNNER_TEMP/baseline/zig-out/bin/smbwebclient" COPY_BENCH_CANDIDATE="$PWD/zig-out/bin/smbwebclient" bash "$RUNNER_TEMP/copy-bench.sh"
