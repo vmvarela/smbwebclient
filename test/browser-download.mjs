@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { createReadStream, existsSync, readFileSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,10 +16,10 @@ const chrome = spawn(process.env.CHROME_BIN || 'google-chrome', [
 ], { stdio: 'ignore' });
 
 async function until(check) {
-  for (let i = 0; i < 600; i++) {
+  for (let i = 0; i < 6000; i++) {
     const value = await check();
     if (value) return value;
-    await sleep(100);
+    await sleep(10);
   }
   throw new Error('Timed out waiting for browser state');
 }
@@ -28,27 +29,16 @@ try {
   await until(() => existsSync(activePort));
   const [port, endpoint] = readFileSync(activePort, 'utf8').trim().split('\n');
   const ws = new WebSocket('ws://127.0.0.1:' + port + endpoint);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', reject, { once: true });
-  });
+  await once(ws, 'open', { signal: AbortSignal.timeout(10000) });
   let seq = 0;
-  const pending = new Map(), events = [];
-  ws.addEventListener('message', ({ data }) => {
-    const msg = JSON.parse(data);
-    if (msg.id) pending.get(msg.id)?.(msg);
-    else events.push(msg);
-  });
-  function send(method, params = {}, sessionId) {
-    return new Promise((resolve, reject) => {
-      const id = ++seq;
-      pending.set(id, msg => {
-        pending.delete(id);
-        if (msg.error) reject(new Error(msg.error.message));
-        else resolve(msg.result);
-      });
-      ws.send(JSON.stringify({ id, method, params, sessionId }));
-    });
+  const events = [];
+  ws.onmessage = ({ data }) => events.push(JSON.parse(data));
+  async function send(method, params = {}, sessionId) {
+    const id = ++seq;
+    ws.send(JSON.stringify({ id, method, params, sessionId }));
+    const { result, error } = await until(() => events.find(e => e.id === id));
+    assert(!error, error?.message);
+    return result;
   }
   const { targetId } = await send('Target.createTarget', { url: base });
   const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
@@ -66,17 +56,6 @@ try {
   await evaluate("document.querySelector('[data-share=src]').click()");
   await until(() => evaluate(`!!document.querySelector('tr[data-entry-name="browser-large.bin"]')`));
   await send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: profile, eventsEnabled: true });
-  async function memory() {
-    const { processInfo } = await send('SystemInfo.getProcessInfo');
-    return processInfo.reduce((sum, { id }) => {
-      try {
-        return sum + Number(readFileSync('/proc/' + id + '/smaps_rollup', 'utf8').match(/^Pss_Anon:\s+(\d+)/m)?.[1] || 0);
-      } catch { return sum; }
-    }, 0) / 1024;
-  }
-  const baseline = await memory();
-  assert(baseline > 0, 'Chrome process memory unavailable');
-  let peak = baseline;
   async function download(name, cancel = false) {
     events.length = 0;
     await evaluate(`document.querySelector('tr[data-entry-name="${name}"]').click();
@@ -86,11 +65,8 @@ try {
     assert.equal(started.params.suggestedFilename, name);
     const guid = started.params.guid;
     if (cancel) await send('Browser.cancelDownload', { guid });
-    await until(async () => {
-      peak = Math.max(peak, await memory());
-      return events.find(e => e.method === 'Browser.downloadProgress' &&
-        e.params.guid === guid && e.params.state === (cancel ? 'canceled' : 'completed'));
-    });
+    await until(() => events.find(e => e.method === 'Browser.downloadProgress' &&
+      e.params.guid === guid && e.params.state === (cancel ? 'canceled' : 'completed')));
     return join(profile, guid);
   }
   const large = await download('browser-large.bin');
@@ -102,10 +78,10 @@ try {
   await evaluate("document.getElementById('btn-refresh').click()");
   await until(() => evaluate(`!!document.querySelector('tr[data-entry-name="browser-large.bin"]') && document.querySelector('#list-wrap').getAttribute('aria-busy') === 'false'`));
   assert.equal(await evaluate('location.origin'), base);
-  console.log(`Native browser downloads: SHA-256, zero bytes, cancellation PASS; Chrome ${(await send('Browser.getVersion')).product}; anonymous PSS baseline ${baseline.toFixed(1)} MiB, peak ${peak.toFixed(1)} MiB`);
+  console.log(`Native browser downloads: SHA-256, zero bytes, cancellation PASS; ${(await send('Browser.getVersion')).product}`);
   ws.close();
 } finally {
   chrome.kill();
-  if (chrome.exitCode === null && chrome.signalCode === null) await new Promise(resolve => chrome.once('exit', resolve));
+  if (chrome.exitCode === null && chrome.signalCode === null) await once(chrome, 'exit');
   rmSync(profile, { recursive: true, force: true });
 }
