@@ -64,6 +64,12 @@ jobs:
           "$bin" --help | grep -q "Usage:"
           "$bin" --version | grep -q "^smbwebclient "
 
+      - name: End-to-end (native Windows SMB Server)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./test/e2e-windows.ps1
+
       # The pin below (package-distribution main, first commit containing
       # catalog/smbwebclient.json) must be bumped whenever the catalog there
       # changes; the pinned catalog is read from that repository, not this
