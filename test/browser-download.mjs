@@ -16,10 +16,11 @@ const chrome = spawn(process.env.CHROME_BIN || 'google-chrome', [
 ], { stdio: 'ignore' });
 
 async function until(check) {
-  for (let i = 0; i < 6000; i++) {
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
     const value = await check();
     if (value) return value;
-    await sleep(10);
+    await sleep(20);
   }
   throw new Error('Timed out waiting for browser state');
 }
@@ -48,7 +49,7 @@ try {
     if (exceptionDetails) throw new Error(exceptionDetails.text);
     return result.value;
   }
-  await until(() => evaluate("!!document.querySelector('#login-btn')"));
+  await until(() => evaluate("document.readyState === 'complete' && !!document.querySelector('#login-btn')"));
   const values = JSON.stringify({ server, user, password });
   await evaluate(`for (const [key, value] of Object.entries(${values})) document.getElementById(key).value = value;
     document.getElementById('login-btn').click();`);
