@@ -66,8 +66,12 @@ function SetPrivateAcl($Path, $Users) {
 try {
     # Never open an inbound firewall exception. Block non-loopback SMB for
     # the test, even if the runner image has an existing allow rule.
+    $nonLoopback = @(Get-NetIPAddress | Where-Object {
+        $_.IPAddress -notmatch '^127\.' -and $_.IPAddress -notin @('::1','::','0.0.0.0')
+    } | Select-Object -ExpandProperty IPAddress -Unique)
+    Require ($nonLoopback.Count -gt 0) 'No non-loopback addresses found'
     $rule = @{ Name = $firewall; DisplayName = $firewall; Direction = 'Inbound'; Action = 'Block'
-        Protocol = 'TCP'; LocalPort = @(139,445); RemoteAddress = @('0.0.0.0-127.0.0.0','127.0.0.2-255.255.255.255','::/0') }
+        Protocol = 'TCP'; LocalPort = @(139,445); LocalAddress = $nonLoopback; RemoteAddress = 'Any' }
     New-NetFirewallRule @rule | Out-Null
     $ruleCreated = $true
     Start-Service LanmanServer
