@@ -106,6 +106,9 @@ supply an alternate destination. The digest checks content integrity, not authen
 against modifications by the trusted process account or host administrators. Keep
 an eye on available disk space. Each file is limited to 512 MiB; a directory
 operation is limited to 10,000 entries (including directories) and 64 levels.
+Browsing limits a directory to 20,000 entries and 4 MiB of names; directory
+copy planning also caps names at 4 MiB across the tree. Invalid Unicode names
+are rejected instead of being silently rewritten.
 If private storage or verified capture fails, the source is not deleted. Files with additional or unverifiable data streams are
 rejected. Some SMB servers (including older Samba) expose symbolic links as
 ordinary files. Such links cannot be reliably identified by SMB attributes or

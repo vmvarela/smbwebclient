@@ -7,7 +7,7 @@ const builtin = @import("builtin");
 const trash_store = @import("trash_store.zig");
 const lib = @import("libsmb2/client.zig");
 
-pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete, CopyPublicationIncomplete, DirectoryStagingPresent, DirectoryTooLarge };
+pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete, CopyPublicationIncomplete, DirectoryStagingPresent, DirectoryTooLarge, DirectoryListingTooLarge, InvalidRemoteName };
 pub const Creds = lib.Creds;
 pub const validShareName = lib.validShareName;
 
@@ -46,44 +46,17 @@ pub const TrashEntry = struct {
     incomplete: bool,
 };
 
-/// Sanitize arbitrary bytes to valid UTF-8, replacing each invalid byte with U+FFFD.
-pub fn sanitizeUtf8(allocator: std.mem.Allocator, bytes: []const u8) Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try appendSanitized(&out, allocator, bytes);
-    return out.toOwnedSlice(allocator);
-}
-
-fn appendSanitized(out: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) Error!void {
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
-            try out.appendSlice(allocator, "\u{FFFD}");
-            i += 1;
-            continue;
-        };
-        if (i + seq_len > bytes.len or !std.unicode.utf8ValidateSlice(bytes[i .. i + seq_len])) {
-            try out.appendSlice(allocator, "\u{FFFD}");
-            i += 1;
-            continue;
-        }
-        try out.appendSlice(allocator, bytes[i .. i + seq_len]);
-        i += seq_len;
-    }
-}
-
 /// Canonicalize a share-relative path: reject NUL/control, >4096 bytes, and
 /// "."/".." segments. Root is "". Segments are joined with a backslash.
 pub fn canonicalizePath(allocator: std.mem.Allocator, raw: []const u8) Error![]u8 {
-    if (raw.len > MAX_PATH_LEN) return error.InvalidPath;
-    if (lib.hasControl(raw)) return error.InvalidPath;
+    if (raw.len > MAX_PATH_LEN or !std.unicode.utf8ValidateSlice(raw) or lib.hasControl(raw)) return error.InvalidPath;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var it = std.mem.tokenizeAny(u8, raw, "/\\");
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidPath;
         if (out.items.len > 0) try out.append(allocator, '\\');
-        try appendSanitized(&out, allocator, seg);
+        try out.appendSlice(allocator, seg);
     }
     return out.toOwnedSlice(allocator);
 }
@@ -228,8 +201,10 @@ pub fn enumShares(allocator: std.mem.Allocator, creds: Creds) Error![]Share {
             2 => .device,
             else => .ipc,
         };
+        const name = std.mem.span(info.netname);
+        if (!validShareName(name) or std.mem.indexOf(u8, name, "\u{FFFD}") != null) return error.InvalidRemoteName;
         try shares.append(allocator, .{
-            .name = try sanitizeUtf8(allocator, std.mem.span(info.netname)),
+            .name = try allocator.dupe(u8, name),
             .type = stype,
             .hidden = (raw_type & lib.SMB2_SHARE_TYPE_HIDDEN) != 0,
         });
@@ -237,33 +212,83 @@ pub fn enumShares(allocator: std.mem.Allocator, creds: Creds) Error![]Share {
     return shares.toOwnedSlice(allocator);
 }
 
+const MAX_LIST_ENTRIES = 20000;
+const DirectoryBudget = struct {
+    entries: usize,
+    names: usize = 4 * 1024 * 1024,
+};
+const DirectoryReader = struct {
+    allocator: std.mem.Allocator,
+    budget: *DirectoryBudget,
+    entries: std.ArrayList(Entry) = .empty,
+    progress: ?*Progress = null,
+    root: bool = false,
+    err: ?Error = null,
+    dot: bool = false,
+    dotdot: bool = false,
+
+    fn visit(opaque_data: *anyopaque, name: [*:0]const u8, size: u64, mtime: u64, attributes: u32, tag: u32) callconv(.c) c_int {
+        const self: *DirectoryReader = @ptrCast(@alignCast(opaque_data));
+        self.append(std.mem.span(name), size, mtime, attributes, tag) catch |err| {
+            self.err = err;
+            return 1;
+        };
+        return 0;
+    }
+
+    fn append(self: *DirectoryReader, name: []const u8, size: u64, mtime: u64, attributes: u32, tag: u32) Error!void {
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+            const seen = if (name.len == 1) &self.dot else &self.dotdot;
+            if (seen.*) return error.Unavailable;
+            seen.* = true;
+            return;
+        }
+        if (name.len == 0 or name.len > MAX_PATH_LEN or !std.unicode.utf8ValidateSlice(name) or lib.hasControl(name) or std.mem.indexOfAny(u8, name, "/\\") != null) return error.InvalidRemoteName;
+        if (self.budget.entries == 0 or name.len > self.budget.names) return error.DirectoryListingTooLarge;
+        self.budget.entries -= 1;
+        self.budget.names -= name.len;
+        const reparse = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (self.root and std.ascii.eqlIgnoreCase(name, trash_dir)) return;
+        if (isTempName(name) or isCopyTempName(name) or (self.progress != null and reparse)) {
+            if (self.progress) |p| _ = p.files_skipped.fetchAdd(1, .monotonic);
+            return;
+        }
+        const directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 and !(reparse and (tag == 0 or (tag & 0x20000000) != 0));
+        try self.entries.append(self.allocator, .{ .name = try self.allocator.dupe(u8, name), .is_dir = directory, .size = size, .mtime = saturateMtime(mtime) });
+    }
+};
+
+fn readDirectory(ctx: *?*lib.Context, allocator: std.mem.Allocator, path: []const u8, budget: *DirectoryBudget, cancel: ?*const std.atomic.Value(bool), progress: ?*Progress) Error![]Entry {
+    const z = try lib.dupZ(allocator, path);
+    var fh: ?*lib.Fh = null;
+    const opened = lib.smbwebclient_list_open(ctx, z.ptr, &fh);
+    if (opened < 0 or fh == null) return if (ctx.*) |c| lib.mapStatus(opened, c) else error.Unavailable;
+    defer if (ctx.*) |c| {
+        _ = lib.smb2_close(c, fh.?);
+    };
+    var reader: DirectoryReader = .{ .allocator = allocator, .budget = budget, .progress = progress, .root = path.len == 0 };
+    errdefer reader.entries.deinit(allocator);
+    var first = true;
+    while (true) {
+        if (cancel) |flag| try checkCancel(flag);
+        const rc = lib.smbwebclient_list_batch(ctx, fh.?, DirectoryReader.visit, &reader, @intFromBool(first));
+        first = false;
+        if (reader.err) |err| return err;
+        if (rc == 1) break;
+        if (rc == 2) return error.InvalidRemoteName;
+        if (rc != 0) return if (ctx.*) |c| lib.mapStatus(rc, c) else error.Unavailable;
+    }
+    return reader.entries.toOwnedSlice(allocator);
+}
+
 pub fn list(allocator: std.mem.Allocator, creds: Creds, share: []const u8, path: []const u8) Error![]Entry {
     if (!validShareName(share)) return error.InvalidPath;
     const cpath = try validatePublicPath(allocator, path);
-    const cpath_z = try lib.dupZ(allocator, cpath);
-    const is_root = cpath.len == 0;
-
-    var conn = try lib.openShare(allocator, creds, share);
-    defer conn.deinit();
-
-    const dir = lib.smb2_opendir(conn.ctx, cpath_z.ptr) orelse return lib.mapStatus(0, conn.ctx);
-    defer lib.smb2_closedir(conn.ctx, dir);
-
-    var entries: std.ArrayList(Entry) = .empty;
-    errdefer entries.deinit(allocator);
-    while (lib.smb2_readdir(conn.ctx, dir)) |ent| {
-        const raw = std.mem.span(ent.name);
-        if (std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) continue;
-        if (isTempName(raw) or isCopyTempName(raw)) continue;
-        if (is_root and std.ascii.eqlIgnoreCase(raw, trash_dir)) continue;
-        try entries.append(allocator, .{
-            .name = try sanitizeUtf8(allocator, raw),
-            .is_dir = ent.st.smb2_type == lib.SMB2_TYPE_DIRECTORY,
-            .size = ent.st.smb2_size,
-            .mtime = saturateMtime(ent.st.smb2_mtime),
-        });
-    }
-    return entries.toOwnedSlice(allocator);
+    const conn = try lib.openShare(allocator, creds, share);
+    var ctx: ?*lib.Context = conn.ctx;
+    defer closeContext(ctx);
+    var budget: DirectoryBudget = .{ .entries = MAX_LIST_ENTRIES };
+    return readDirectory(&ctx, allocator, cpath, &budget, null, null);
 }
 
 pub const DownloadFile = struct {
@@ -689,7 +714,8 @@ const LockedTree = struct {
             const rc = lib.smbwebclient_capture_next(tree.ctx, fh.?, &child, @intFromBool(first));
             first = false;
             if (rc == 1) break;
-            if (rc < 0) return error.Unavailable;
+            if (rc == 2) return error.InvalidRemoteName;
+            if (rc != 0) return error.Unavailable;
             const name = std.mem.sliceTo(&child.name, 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             if (isTempName(name) or isCopyTempName(name)) return error.DirectoryStagingPresent;
@@ -1025,7 +1051,8 @@ fn verifyTreeEntries(ctx: *?*lib.Context, nodes: []const StagedNode) Error!void 
             const rc = lib.smbwebclient_capture_next(ctx, node.fh.?, &entry, @intFromBool(restart));
             restart = false;
             if (rc == 1) break;
-            if (rc < 0) return error.Unavailable;
+            if (rc == 2) return error.InvalidRemoteName;
+            if (rc != 0) return error.Unavailable;
             const name = std.mem.sliceTo(&entry.name, 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             if ((entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.Conflict;
@@ -1050,7 +1077,7 @@ fn copyStagingPath(allocator: std.mem.Allocator, final_cp: []const u8, nonce: [1
 
 fn copyFileContent(
     arena: std.mem.Allocator,
-    src: *lib.Conn,
+    src: *lib.Context,
     dst: *lib.Context,
     node: *StagedNode,
     src_cp: []const u8,
@@ -1061,8 +1088,8 @@ fn copyFileContent(
     try checkCancel(cancel);
     const src_z = try lib.dupZ(arena, src_cp);
     var sst: lib.Stat64 = undefined;
-    const src_stat_rc = lib.smb2_stat(src.ctx, src_z.ptr, &sst);
-    if (src_stat_rc < 0) return lib.mapStatus(src_stat_rc, src.ctx);
+    const src_stat_rc = lib.smb2_stat(src, src_z.ptr, &sst);
+    if (src_stat_rc < 0) return lib.mapStatus(src_stat_rc, src);
     const sst_info = infoFromStat(sst);
     if (sst_info.reparse or sst_info.is_dir) return error.InvalidPath;
     // Snapshot size+mtime+ctime at start: any change (growth, shrink or
@@ -1070,8 +1097,8 @@ fn copyFileContent(
     const size = sst_info.size;
     if (size > std.math.maxInt(i64)) return error.Unavailable;
 
-    const src_fh = lib.smb2_open(src.ctx, src_z.ptr, lib.O_RDONLY) orelse return lib.mapStatus(0, src.ctx);
-    defer _ = lib.smb2_close(src.ctx, src_fh);
+    const src_fh = lib.smb2_open(src, src_z.ptr, lib.O_RDONLY) orelse return lib.mapStatus(0, src);
+    defer _ = lib.smb2_close(src, src_fh);
 
     var offset: u64 = 0;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -1081,7 +1108,7 @@ fn copyFileContent(
         try checkCancel(cancel);
         const remaining = size - offset;
         const want: usize = if (remaining < buf.len) @intCast(remaining) else buf.len;
-        const n = try lib.preadBounded(src.ctx, src_fh, buf[0..want], offset);
+        const n = try lib.preadBounded(src, src_fh, buf[0..want], offset);
         if (n == 0) return error.Unavailable; // source shrank below snapshot
         if (hash_contents) hash.update(buf[0..n]);
         const end_off = try lib.pwriteAll(dst, node.fh.?, buf[0..n], offset, wchunk);
@@ -1091,8 +1118,8 @@ fn copyFileContent(
     }
 
     var cur: lib.Stat64 = undefined;
-    const cur_rc = lib.smb2_fstat(src.ctx, src_fh, &cur);
-    if (cur_rc < 0) return lib.mapStatus(cur_rc, src.ctx);
+    const cur_rc = lib.smb2_fstat(src, src_fh, &cur);
+    if (cur_rc < 0) return lib.mapStatus(cur_rc, src);
     if (!sameSnapshot(sst, cur)) return error.Unavailable;
 
     var tst: lib.Stat64 = undefined;
@@ -1113,18 +1140,19 @@ const PlanNode = struct {
 
 const TreeWalk = struct {
     arena: std.mem.Allocator,
-    src: *lib.Conn,
+    src: *?*lib.Context,
     dst: *lib.Conn,
     plan: *std.ArrayList(PlanNode),
     progress: *Progress,
     cancel: *const std.atomic.Value(bool),
     total_files: i64 = 0,
     total_bytes: i64 = 0,
+    budget: DirectoryBudget = .{ .entries = MAX_DIRECTORY_NODES - 1 },
 
     fn walk(self: *TreeWalk, src_cp: []const u8, dst_cp: []const u8, depth: u32) Error!void {
         if (depth > PURGE_MAX_DEPTH) return error.Unavailable;
         try checkCancel(self.cancel);
-        const info = try statOnCtx(self.src.ctx, self.arena, src_cp);
+        const info = try statOnCtx(self.src.*.?, self.arena, src_cp);
         if (info.reparse) {
             _ = self.progress.files_skipped.fetchAdd(1, .monotonic);
             return;
@@ -1140,36 +1168,14 @@ const TreeWalk = struct {
 
         if (info.is_dir) {
             try self.plan.append(self.arena, .{ .kind = .dir, .src = src_cp, .dst = dst_cp });
-            const src_z = try lib.dupZ(self.arena, src_cp);
-            const dir = lib.smb2_opendir(self.src.ctx, src_z.ptr) orelse return lib.mapStatus(0, self.src.ctx);
-            const Child = struct { name: []const u8, reparse: bool };
-            var children: std.ArrayList(Child) = .empty;
-            while (lib.smb2_readdir(self.src.ctx, dir)) |ent| {
-                const raw = std.mem.span(ent.name);
-                if (std.mem.eql(u8, raw, ".") or std.mem.eql(u8, raw, "..")) continue;
-                const copy = try self.arena.dupe(u8, raw);
-                try children.append(self.arena, .{
-                    .name = copy,
-                    .reparse = infoFromStat(ent.st).reparse,
-                });
-            }
-            lib.smb2_closedir(self.src.ctx, dir);
-            for (children.items) |child| {
+            const children = readDirectory(self.src, self.arena, src_cp, &self.budget, self.cancel, self.progress) catch |err|
+                return if (err == error.DirectoryListingTooLarge) error.DirectoryTooLarge else err;
+            for (children) |child| {
                 try checkCancel(self.cancel);
-                if (src_cp.len == 0 and std.ascii.eqlIgnoreCase(child.name, trash_dir)) continue;
-                if (isTempName(child.name) or isCopyTempName(child.name)) {
-                    _ = self.progress.files_skipped.fetchAdd(1, .monotonic);
-                    continue;
-                }
-                // Reparse points are skipped without stat/opendir (some
-                // servers fail path stat with STATUS_PATH_NOT_COVERED).
-                if (child.reparse) {
-                    _ = self.progress.files_skipped.fetchAdd(1, .monotonic);
-                    continue;
-                }
-                if (!validNewName(child.name)) return error.InvalidPath;
-                const child_src = try joinRel(self.arena, src_cp, child.name);
-                const child_dst = try joinRel(self.arena, dst_cp, child.name);
+                const name = child.name;
+                if (!validNewName(name)) return error.InvalidPath;
+                const child_src = try joinRel(self.arena, src_cp, name);
+                const child_dst = try joinRel(self.arena, dst_cp, name);
                 try self.walk(child_src, child_dst, depth + 1);
             }
         } else {
@@ -1205,14 +1211,15 @@ pub fn copyJob(
     const arena = arena_state.allocator();
 
     try checkCancel(cancel);
-    var src_conn = try lib.openShare(arena, creds, from_share);
-    defer src_conn.deinit();
+    const src_conn = try lib.openShare(arena, creds, from_share);
+    var src_ctx: ?*lib.Context = src_conn.ctx;
+    defer closeContext(src_ctx);
     var dst_conn = try lib.openShare(arena, creds, to_share);
     var dst_ctx: ?*lib.Context = dst_conn.ctx;
     defer closeContext(dst_ctx);
 
     const buf = try arena.alloc(u8, lib.MAX_WRITE_CHUNK);
-    const top = try statOnCtx(src_conn.ctx, arena, from_path_cp);
+    const top = try statOnCtx(src_ctx.?, arena, from_path_cp);
     if (top.reparse) return error.InvalidPath;
     var nodes: std.ArrayList(StagedNode) = .empty;
     var publication_attempted = false;
@@ -1224,7 +1231,7 @@ pub fn copyJob(
         var plan: std.ArrayList(PlanNode) = .empty;
         var walker = TreeWalk{
             .arena = arena,
-            .src = &src_conn,
+            .src = &src_ctx,
             .dst = &dst_conn,
             .plan = &plan,
             .progress = progress,
@@ -1239,7 +1246,7 @@ pub fn copyJob(
             const relative = if (node.dst.len == stage.len) "" else node.dst[stage.len + 1 ..];
             const staged = try createStagedNode(&dst_ctx, arena, &nodes, node.dst, relative, node.kind == .dir);
             if (node.kind == .file)
-                try copyFileContent(arena, &src_conn, dst_ctx.?, staged, node.src, buf, progress, cancel);
+                try copyFileContent(arena, src_ctx.?, dst_ctx.?, staged, node.src, buf, progress, cancel);
         }
         try checkCancel(cancel);
         try verifyTreeEntries(&dst_ctx, nodes.items);
@@ -1250,7 +1257,7 @@ pub fn copyJob(
         progress.bytes_total.store(@intCast(top.size), .monotonic);
         progress.files_total.store(1, .monotonic);
         const node = try createStagedNode(&dst_ctx, arena, &nodes, stage, "", false);
-        try copyFileContent(arena, &src_conn, dst_ctx.?, node, from_path_cp, buf, progress, cancel);
+        try copyFileContent(arena, src_ctx.?, dst_ctx.?, node, from_path_cp, buf, progress, cancel);
     }
     try checkCancel(cancel);
     publication_attempted = true;
@@ -1302,14 +1309,31 @@ test "canonicalizePath: rejects dot segments, control, too long" {
     try std.testing.expectError(error.InvalidPath, canonicalizePath(alloc, long));
 }
 
-test "sanitizeUtf8: invalid bytes become U+FFFD" {
+test "paths reject invalid UTF-8 without changing valid replacement characters" {
     const alloc = std.testing.allocator;
-    const out = try sanitizeUtf8(alloc, "ok\xff\xfe");
-    defer alloc.free(out);
-    try std.testing.expectEqualStrings("ok\u{FFFD}\u{FFFD}", out);
-    const valid = try sanitizeUtf8(alloc, "caf\xc3\xa9");
-    defer alloc.free(valid);
-    try std.testing.expectEqualStrings("caf\u{e9}", valid);
+    try std.testing.expectError(error.InvalidPath, canonicalizePath(alloc, "ok\xff"));
+    const path = try canonicalizePath(alloc, "ok\u{FFFD}");
+    defer alloc.free(path);
+    try std.testing.expectEqualStrings("ok\u{FFFD}", path);
+}
+
+test "directory budget rejects before accumulating more names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var budget: DirectoryBudget = .{ .entries = 2, .names = 3 };
+    var reader: DirectoryReader = .{ .allocator = arena.allocator(), .budget = &budget };
+    try reader.append("ab", 0, 0, 0, 0);
+    try std.testing.expectError(error.DirectoryListingTooLarge, reader.append("cd", 0, 0, 0, 0));
+    try reader.append("c", 0, 0, 0, 0);
+    try std.testing.expectError(error.DirectoryListingTooLarge, reader.append("d", 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(usize, 2), reader.entries.items.len);
+}
+
+test "wire names reject malformed UTF-16 and preserve legitimate Unicode" {
+    try std.testing.expect(lib.smbwebclient_valid_utf16_name(&.{ 0x3d, 0xd8, 0x00, 0xde, 0xfd, 0xff }, 6) != 0);
+    for ([_][]const u8{ &.{0x61}, &.{ 0x00, 0x00 }, &.{ 0x00, 0xd8 }, &.{ 0x00, 0xdc }, &.{ 0x00, 0xd8, 0x61, 0x00 } }) |name| {
+        try std.testing.expect(lib.smbwebclient_valid_utf16_name(name.ptr, name.len) == 0);
+    }
 }
 
 test "validatePublicPath: rejects reserved root segment case-insensitively" {
