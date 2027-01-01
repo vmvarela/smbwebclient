@@ -23,7 +23,7 @@ runs:
         MODE: ${{ inputs.mode }}
       run: |
         case "$MODE" in propose|publish) ;; *) exit 1 ;; esac
-    - uses: mlugg/setup-zig@v2
+    - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
       if: inputs.mode == 'propose'
       with:
         version: 0.17.1
@@ -52,12 +52,12 @@ runs:
       shell: bash
       working-directory: ${{ github.workspace }}
       run: zig build test
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       if: inputs.mode == 'propose' && steps.propose.outputs.changed == 'true'
       with:
         name: zig-deps-patch
         path: ${{ runner.temp }}/zig-deps.patch
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       if: inputs.mode == 'publish'
       with:
         name: zig-deps-patch
