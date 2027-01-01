@@ -649,6 +649,13 @@ s3_cancel_dir() {
   [ "$COPY_CODE" = "202" ] && [ -n "$COPY_ID" ] && wait "$injector" || { fail S3 "publication fixture failed"; return; }
   wait_job "$TOKEN" "$COPY_ID" 120 && [ "$JOB_STATE" = "error" ] && printf '%s' "$JOB_BODY" | grep -q 'copy publication could not be verified' || { fail S3 "unverified publication reported success"; return; }
   container_sh 'test "$(cat /shares/dst/s3-published/foreign.txt)" = foreign && cmp /shares/src/s3-src/f01.bin /shares/dst/s3-published/f01.bin' || { fail S3 "published or source content lost"; return; }
+  # A destination created during copying is a definitive conflict, never overwritten.
+  container_sh 'for n in $(seq 1 300); do stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit); if [ -n "$stage" ]; then mkdir /shares/dst/s3-collision && printf keep > /shares/dst/s3-collision/keep; exit; fi; sleep 0.02; done; exit 1' &
+  injector=$!
+  start_copy src s3-src dst s3-collision
+  [ "$COPY_CODE" = "202" ] && [ -n "$COPY_ID" ] && wait "$injector" || { fail S3 "publication conflict fixture failed"; return; }
+  wait_job "$TOKEN" "$COPY_ID" 120 && [ "$JOB_STATE" = "error" ] && printf '%s' "$JOB_BODY" | grep -q '"error":"conflict"' || { fail S3 "definitive publication conflict not reported"; return; }
+  container_sh 'test "$(cat /shares/dst/s3-collision/keep)" = keep && test ! -e /shares/dst/s3-collision/f01.bin && test -f /shares/src/s3-src/f01.bin && stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit) && { [ -z "$stage" ] || rm -rf -- "$stage"; }' || { fail S3 "conflicting destination or source changed"; return; }
   # The limit is checked before any staging object is created (root + 10,000 files).
   container_sh 'mkdir /shares/src/s3-limit && cd /shares/src/s3-limit && seq 1 10000 | xargs touch' || { fail S3 "directory limit fixture failed"; return; }
   start_copy src s3-limit dst s3-limit

@@ -1243,7 +1243,10 @@ pub fn copyJob(
     const final_z = try lib.dupZ(arena, to_path_cp);
     publication_attempted = true;
     const rc = lib.smbwebclient_restore_rename(&dst_ctx, nodes.items[0].fh.?, final_z.ptr, null);
-    if (rc < 0) return error.CopyPublicationIncomplete;
+    if (rc < 0) {
+        if (dst_ctx) |c| if (lib.mapStatus(rc, c) == error.Conflict) return error.Conflict;
+        return error.CopyPublicationIncomplete;
+    }
     if (top.is_dir) {
         verifyPublishedTree(arena, &dst_ctx, to_path_cp, nodes.items, buf) catch return error.CopyPublicationIncomplete;
     } else {

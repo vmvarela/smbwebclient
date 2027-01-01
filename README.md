@@ -117,9 +117,11 @@ Restoring a directory stages a new tree, never
 overwrites the original destination, and retains the archive until publication
 is verified. Copy jobs check the published identity and size of individual
 files using their retained handle, and verify directory contents and tree
-structure. On uncertain publication, inspect the destination
-and any staging entries before retrying. Interrupted uploads, copies or restores clean up only objects whose original
-creation handles are still open. If cleanup cannot be proved safe, a hidden
+structure. Once publication has occurred, verification runs to completion
+even if cancellation is requested. On uncertain publication, inspect the
+destination and any staging entries before retrying. Interrupted uploads,
+copies or restores clean up only objects whose original creation handles are
+still open. If cleanup cannot be proved safe, a hidden
 `.smbwebclient-copy-*` or `.smbwebclient-tmp-*` entry may remain for an
 administrator to inspect and remove manually while no operation is active.
 Servers must report reparse-point support. For older Samba with link traversal
