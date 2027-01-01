@@ -966,6 +966,25 @@ s9_transport() {
   call POST /api/login "" "{\"server\":\"$SMB_SERVER\",\"user\":\"unknown-s9\",\"password\":\"wrong\"}"
   [ "$HTTP_CODE" = "403" ] && printf '%s' "$HTTP_BODY" | grep -q 'SMB signing required' || { fail S9 "guest login not rejected with signing error ($HTTP_CODE)"; return; }
   do_login || { fail S9 "authenticated login failed"; return; }
+  # Observe the real, unencrypted upload session on the disposable server.
+  # SMB 3.1.1 uses CMAC even if Samba prefers GMAC for other clients.
+  echo "Server signing algorithms: $(docker exec "$CID" testparm -s --parameter-name='server smb3 signing algorithms' 2>/dev/null)"
+  dd if=/dev/zero of="$TMP/s9-signed.bin" bs=1024 count=512 2>/dev/null || { fail S9 "signing fixture failed"; return; }
+  curl -sS --noproxy '*' --limit-rate 64K --max-time 25 -o "$TMP/s9-signing.body" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer $TOKEN" --data-binary "@$TMP/s9-signed.bin" \
+    "$BASE/api/upload?share=src&path=&name=s9-signed.bin" >"$TMP/s9-signing.code" 2>"$TMP/s9-signing.err" &
+  local upload_pid=$! signing_pid observed=""
+  for n in {1..30}; do
+    signing_pid=$(docker exec "$CID" smbstatus -S 2>/dev/null | awk '$1 == "src" && $(NF-1) == "-" && $NF == "AES-128-CMAC" {print $2; exit}')
+    if [ -n "$signing_pid" ]; then
+      observed=$(docker exec "$CID" smbstatus -p 2>/dev/null | awk -v pid="$signing_pid" '$1 == pid && /SMB3_11/ && /AES-128-CMAC/ {print "SMB3_11 AES-128-CMAC"; exit}')
+      [ -z "$observed" ] || break
+    fi
+    sleep 0.2
+  done
+  wait "$upload_pid" && [ "$(cat "$TMP/s9-signing.code")" = 200 ] && [ -n "$observed" ] ||
+    { fail S9 "could not verify unencrypted SMB 3.1.1 CMAC session"; return; }
+  echo "Observed unencrypted signing: $observed"
   printf 'encrypted share payload\n' >"$f"
   upload sealed "" s9-file.txt "$f"
   [ "$HTTP_CODE" = "200" ] || { fail S9 "encrypted upload HTTP $HTTP_CODE"; return; }

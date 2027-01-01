@@ -77,6 +77,8 @@ that cannot authenticate signed traffic are unsupported. SMB signing protects in
 libsmb2 automatically uses SMB3 encryption when the server or share requires it.
 For confidentiality, configure the SMB server/share to require encryption;
 smbwebclient does not expose a client-side mandatory-encryption switch.
+The pinned libsmb2 7.0.0 uses AES-CMAC for SMB 3.x and HMAC-SHA256 for SMB 2.x;
+it does not offer AES-GMAC signing (CVE-2026-126983). See the compatibility notes.
 
 Directory copies are limited to 10,000 entries (including directories) because
 creation handles remain open until publication. Larger trees must be split into

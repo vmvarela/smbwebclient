@@ -175,3 +175,34 @@ The test covers local accounts and a local SMB connection on Windows Server
 domain environments, macOS SMB servers, remote networks, or a native ARM64
 Windows runtime. The Windows HTTP body/read-write idle socket timeout warning
 observed during debugging remains separate from the absolute header deadline.
+
+
+## Update: AES-GMAC signing review (#52)
+
+[Samba's CVE-2026-126983 advisory](https://www.samba.org/samba/security/CVE-2026-126983.html)
+describes a nonce-reuse flaw specific to AES-GMAC signing, including SMB3
+multichannel session binding. The pinned libsmb2 7.0.0 source (tag commit
+[`62a861a`](https://github.com/sahlberg/libsmb2/tree/62a861a043fadb69ee375464efb17e94099f8f76))
+was checked rather than inferring the signing algorithm from the dialect:
+
+- [Negotiation](https://github.com/sahlberg/libsmb2/blob/62a861a043fadb69ee375464efb17e94099f8f76/lib/smb2-cmd-negotiate.c#L177-L194)
+  sends preauthentication and encryption contexts, not a signing algorithm
+  list. The [reply parser](https://github.com/sahlberg/libsmb2/blob/62a861a043fadb69ee375464efb17e94099f8f76/lib/smb2-cmd-negotiate.c#L425-L431)
+  does not select a signing algorithm.
+- [Signature computation](https://github.com/sahlberg/libsmb2/blob/62a861a043fadb69ee375464efb17e94099f8f76/lib/smb2-signing.c#L411-L482)
+  uses AES-128-CMAC for SMB 3.x and HMAC-SHA256 for SMB 2.x, including the
+  optional accelerated/OpenSSL paths. There is no GMAC signing implementation.
+  The [final session setup signature check](https://github.com/sahlberg/libsmb2/blob/62a861a043fadb69ee375464efb17e94099f8f76/lib/libsmb2.c#L1061-L1091)
+  rejects a mismatched signature; it does not switch algorithms.
+- The client does not advertise multichannel in its
+  [connection negotiation](https://github.com/sahlberg/libsmb2/blob/62a861a043fadb69ee375464efb17e94099f8f76/lib/libsmb2.c#L1364-L1383).
+
+This matches the [SMB signing specification](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/5b570c0b-0854-4324-8fb5-d410692dde3e):
+SMB 3.x without a selected signing algorithm uses AES-CMAC. The implicated
+AES-GMAC signing path is not reachable with this pinned client. No production
+change or new dependency is required. The S9 Samba regression observes the
+actual unencrypted SMB 3.1.1 upload session's signing algorithm on the server.
+Re-evaluate this finding when updating libsmb2. This does not establish that
+other clients sharing an affected SMB server are safe; administrators should
+apply the vendor's security updates and require encryption where confidentiality
+is needed.
