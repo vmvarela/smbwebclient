@@ -7,8 +7,10 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'
 $tag = [guid]::NewGuid().ToString('N').Substring(0, 10)
 $root = Join-Path $env:RUNNER_TEMP "smb-e2e-$tag"
 $data = Join-Path $root 'share'
+$copyData = Join-Path $root 'dest'
 $outside = Join-Path $data 'important'
 $share = "sw$tag"
+$copyShare = "${share}dst"
 $alice = "swa$tag"
 $bob = "swb$tag"
 $accounts = @($alice, $bob) | ForEach-Object { "$env:COMPUTERNAME\$_" }
@@ -16,7 +18,7 @@ $password = @{}
 $createdUsers = @()
 $firewall = "smb-e2e-$tag"
 $server = $transfer = $null
-$shared = $ruleCreated = $false
+$shared = $copyShared = $ruleCreated = $false
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
@@ -83,11 +85,14 @@ try {
             Add-LocalGroupMember -SID 'S-1-5-32-545' -Member "$env:COMPUTERNAME\$user"
         }
     }
-    New-Item -ItemType Directory -Path $root,$data,$outside | Out-Null
+    New-Item -ItemType Directory -Path $root,$data,$outside,$copyData | Out-Null
     SetPrivateAcl $root @()
     SetPrivateAcl $data $accounts
     New-SmbShare -Name $share -Path $data -ChangeAccess $accounts -CachingMode None | Out-Null
     $shared = $true
+    SetPrivateAcl $copyData $accounts
+    New-SmbShare -Name $copyShare -Path $copyData -ChangeAccess $accounts -CachingMode None | Out-Null
+    $copyShared = $true
     Require ((Get-SmbShare -Name $share).Path -eq $data) 'Native Windows share missing'
     Require ((Get-Service LanmanServer).Status -eq 'Running') 'Windows SMB Server is not running'
     Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List
@@ -173,22 +178,24 @@ try {
     WaitState (Api POST trash/restore 202 @{ share = $share; id = $entry.id; is_dir = $true }).job_id done
     AssertHash "$data/tree/keep.bin" $hash
     Require (Test-Path "$data/tree/empty" -PathType Container) 'Empty directory lost'
+    Require (-not ((Api GET "trash?share=$share").entries.id -contains $entry.id)) 'Restored tree remains in trash'
     Write-Host 'PASS recoverable directory without legacy share override'
-    WaitState (Api POST copy 202 @{ from_share = $share; from_path = 'tree'; to_share = $share; to_path = 'copied-tree' }).job_id done
-    AssertHash "$data/copied-tree/keep.bin" $hash
-    Require (Test-Path "$data/copied-tree/empty" -PathType Container) 'Empty directory lost during copy'
+    WaitState (Api POST copy 202 @{ from_share = $share; from_path = 'tree'; to_share = $copyShare; to_path = 'copied-tree' }).job_id done
+    AssertHash "$copyData/copied-tree/keep.bin" $hash
+    Require (Test-Path "$copyData/copied-tree/empty" -PathType Container) 'Empty directory lost during copy'
     AssertHash "$data/tree/keep.bin" $hash
-    $null = Api POST rename 200 @{ share = $share; from = 'copied-tree'; to = 'renamed-tree' }
-    AssertHash "$data/renamed-tree/keep.bin" $hash
-    $null = Api POST mkdir 200 @{ share = $share; path = 'holder' }
-    $null = Api POST rename 200 @{ share = $share; from = 'renamed-tree'; to = 'holder/renamed-tree' }
-    WaitState (Api POST delete 202 @{ share = $share; path = 'holder/renamed-tree'; is_dir = $true }).job_id done
-    $nested = (Api GET "trash?share=$share").entries | Where-Object original_path -eq 'holder/renamed-tree'
+    $null = Api POST rename 200 @{ share = $copyShare; from = 'copied-tree'; to = 'renamed-tree' }
+    AssertHash "$copyData/renamed-tree/keep.bin" $hash
+    $null = Api POST mkdir 200 @{ share = $copyShare; path = 'holder' }
+    $null = Api POST rename 200 @{ share = $copyShare; from = 'renamed-tree'; to = 'holder/renamed-tree' }
+    WaitState (Api POST delete 202 @{ share = $copyShare; path = 'holder/renamed-tree'; is_dir = $true }).job_id done
+    $nested = (Api GET "trash?share=$copyShare").entries | Where-Object original_path -eq 'holder/renamed-tree'
     Require ($nested.is_dir -and $nested.id) 'Nested tree missing from trash'
-    WaitState (Api POST trash/restore 202 @{ share = $share; id = $nested.id; is_dir = $true }).job_id done
-    AssertHash "$data/holder/renamed-tree/keep.bin" $hash
-    Require (Test-Path "$data/holder/renamed-tree/empty" -PathType Container) 'Nested empty directory lost'
-    Write-Host 'PASS directory copy, rename and nested restore'
+    WaitState (Api POST trash/restore 202 @{ share = $copyShare; id = $nested.id; is_dir = $true }).job_id done
+    AssertHash "$copyData/holder/renamed-tree/keep.bin" $hash
+    Require (Test-Path "$copyData/holder/renamed-tree/empty" -PathType Container) 'Nested empty directory lost'
+    Require (-not ((Api GET "trash?share=$copyShare").entries.id -contains $nested.id)) 'Restored nested tree remains in trash'
+    Write-Host 'PASS cross-share directory copy, rename and nested restore'
 
     New-Item -ItemType Directory -Path "$data/private" | Out-Null
     SetPrivateAcl "$data/private" @($accounts[0])
@@ -237,6 +244,7 @@ try {
 } finally {
     if ($transfer -and -not $transfer.HasExited) { Stop-Process -Id $transfer.Id -Force }
     if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
+    if ($copyShared) { Remove-SmbShare -Name $copyShare -Force -ErrorAction Continue }
     if ($shared) { Remove-SmbShare -Name $share -Force -ErrorAction Continue }
     foreach ($user in $createdUsers) { Remove-LocalUser -Name $user -ErrorAction Continue }
     if (Test-Path "$data/links/junction") { [IO.Directory]::Delete("$data/links/junction") }
