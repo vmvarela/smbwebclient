@@ -84,5 +84,5 @@ try {
 } finally {
   chrome.kill();
   if (chrome.exitCode === null && chrome.signalCode === null) await once(chrome, 'exit');
-  rmSync(profile, { recursive: true, force: true });
+  rmSync(profile, { recursive: true, force: true, maxRetries: 10 });
 }
