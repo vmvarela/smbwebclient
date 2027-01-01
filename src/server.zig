@@ -11,6 +11,7 @@ const web = @import("web_assets.zig");
 const max_connection_threads: u32 = 16;
 const idle_timeout_ms: i32 = 60 * 1000;
 const header_timeout_ms = 10 * 1000;
+const body_timeout_ms = 10 * 1000;
 const max_json_body_bytes: usize = 32 * 1024;
 const max_upload_bytes: u64 = 536870912; // 512 MiB
 const session_ttl_ms: i64 = 12 * 60 * 60 * 1000;
@@ -759,13 +760,17 @@ fn receiveHead(srv: *std.http.Server, io: std.Io, ready: *std.Io.Event) std.http
     return srv.receiveHead();
 }
 
-fn receiveHeadBefore(srv: *std.http.Server, io: std.Io, deadline: std.Io.Clock.Timestamp) !std.http.Server.Request {
-    var ready: std.Io.Event = .unset;
-    var pending = try io.concurrent(receiveHead, .{ srv, io, &ready });
+fn waitBefore(io: std.Io, pending: anytype, ready: *std.Io.Event, deadline: std.Io.Clock.Timestamp) !void {
     // Cancel and join the read before the connection or its buffers are released.
     errdefer if (pending.cancel(io)) |_| {} else |_| {};
     try ready.waitTimeout(io, .{ .deadline = deadline });
     if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+}
+
+fn receiveHeadBefore(srv: *std.http.Server, io: std.Io, deadline: std.Io.Clock.Timestamp) !std.http.Server.Request {
+    var ready: std.Io.Event = .unset;
+    var pending = try io.concurrent(receiveHead, .{ srv, io, &ready });
+    try waitBefore(io, &pending, &ready, deadline);
     return pending.await(io);
 }
 
@@ -1003,10 +1008,19 @@ const BodyRead = union(enum) {
     oom: void,
 };
 
-fn readBodyChecked(req: *std.http.Server.Request, alloc: std.mem.Allocator) BodyRead {
+fn readBodyChecked(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !BodyRead {
     if (req.head.content_length) |len| {
         if (len > max_json_body_bytes) return .too_large;
     }
+    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(body_timeout_ms) });
+    var ready: std.Io.Event = .unset;
+    var pending = try io.concurrent(readBody, .{ req, alloc, io, &ready });
+    try waitBefore(io, &pending, &ready, deadline);
+    return pending.await(io);
+}
+
+fn readBody(req: *std.http.Server.Request, alloc: std.mem.Allocator, io: std.Io, ready: *std.Io.Event) std.Io.Cancelable!BodyRead {
+    defer ready.set(io);
     var tmp: [4096]u8 = undefined;
     const reader = req.readerExpectContinue(&tmp) catch return .bad;
     const body = reader.allocRemaining(alloc, .limited(max_json_body_bytes)) catch |err| switch (err) {
@@ -1038,7 +1052,7 @@ fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
     // ponytail: process-global lockout; a local client can self-block 30s (accepted for loopback tool).
     if (loginBlocked(io)) return respondError(req, alloc, .too_many_requests, "too many attempts");
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1137,7 +1151,7 @@ fn handleDownload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allo
             const ct = requestHeader(req, "content-type") orelse "";
             if (!std.ascii.eqlIgnoreCase(ct, "application/x-www-form-urlencoded"))
                 return respondError(req, alloc, .bad_request, "expected application/x-www-form-urlencoded");
-            form_body = switch (readBodyChecked(req, alloc)) {
+            form_body = switch (try readBodyChecked(req, io, alloc)) {
                 .body => |body| body,
                 .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
                 .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1200,7 +1214,7 @@ fn handleLogout(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     var token: [32]u8 = undefined;
     if (!bearerToken(req, &token)) return respondError(req, alloc, .unauthorized, "unauthorized");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
-    switch (readBodyChecked(req, alloc)) {
+    switch (try readBodyChecked(req, io, alloc)) {
         .body => {},
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1350,7 +1364,7 @@ fn handleMkdir(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1374,7 +1388,7 @@ fn handleRename(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1399,7 +1413,7 @@ fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     };
     const creds = auth.creds;
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1466,7 +1480,7 @@ fn handleTrashRestore(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.
     };
     const creds = auth.creds;
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1508,7 +1522,7 @@ fn handleTrashPurge(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
         .server_error => return respondError(req, alloc, .bad_gateway, "request failed"),
     };
     defer if (creds.password.len > 0) zeroize(creds.password);
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1551,7 +1565,7 @@ fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
 
     if (req.head.method != .POST) return respondError(req, alloc, .bad_request, "bad request");
     if (!jsonContentType(req)) return respondError(req, alloc, .bad_request, "expected application/json");
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),
@@ -1763,7 +1777,7 @@ fn handleJobsCancel(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
     const owner = auth.token;
     defer if (creds.password.len > 0) zeroize(creds.password);
 
-    const body = switch (readBodyChecked(req, alloc)) {
+    const body = switch (try readBodyChecked(req, io, alloc)) {
         .body => |b| b,
         .too_large => return respondError(req, alloc, .payload_too_large, "payload too large"),
         .oom, .bad => return respondError(req, alloc, .bad_request, "bad request"),

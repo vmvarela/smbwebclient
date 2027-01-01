@@ -421,7 +421,7 @@ s0_regression() {
   local injector code
   container_sh 'for n in $(seq 1 300); do stage=$(find /shares/src -maxdepth 1 -type f -name ".smbwebclient-tmp-*" -print -quit); if [ -n "$stage" ]; then printf keep > /shares/src/s0-collision.bin; exit; fi; sleep 0.02; done; exit 1' &
   injector=$!
-  code=$(curl -sS --noproxy '*' --max-time 15 --limit-rate 1M -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" --data-binary "@$TMP/s0-collision.bin" "$BASE/api/upload?share=src&path=&name=s0-collision.bin")
+  code=$(curl -sS --noproxy '*' --max-time 30 --limit-rate 160k -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" --data-binary "@$TMP/s0-collision.bin" "$BASE/api/upload?share=src&path=&name=s0-collision.bin")
   wait "$injector" && [ "$code" = 409 ] && container_sh 'test "$(cat /shares/src/s0-collision.bin)" = keep && test -z "$(find /shares/src -maxdepth 1 -name ".smbwebclient-tmp-*" -print -quit)"' || { fail S0 "upload conflict changed destination or left staging"; return; }
   container_sh 'printf keep > "/shares/src/valid-�.txt"' || { fail S0 "Unicode replacement fixture failed"; return; }
   call GET '/api/list?share=src&path=' "$TOKEN"
