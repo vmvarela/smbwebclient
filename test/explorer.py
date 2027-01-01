@@ -103,7 +103,11 @@ def exercise(page):
         for key, value in [("server", r"\\NAS.local:445"), ("user", "test"), ("password", "test")]:
             page.fill("#" + key, value)
         page.click("#login-btn")
-        expect(rows).to_have_count(len(tree["Proyectos", ""]))
+        expect(page.locator("#login-view")).to_be_hidden()
+        visible = page.locator(".item-card") if page.locator("#icons-view").is_visible() else rows
+        expect(visible).to_have_count(len(tree["Proyectos", ""]))
+        hidden = rows if page.locator("#icons-view").is_visible() else page.locator(".item-card")
+        expect(hidden).to_have_count(0)
         assert listings[-1] == ("Proyectos", "")
 
     login()

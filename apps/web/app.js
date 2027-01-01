@@ -1314,85 +1314,60 @@
     entriesBody.textContent = '';
     iconsGrid.textContent = '';
     const list = visibleEntries();
+    const details = viewKind === 'details';
     if (!current.share || !list.length) {
       const message = !current.share ? t('noShareSelected') :
         searchText ? t('noResults', { q: searchInput.value.trim() }) : t('emptyFolder');
-      emptyRow(entriesBody, message, 4);
-      const note = document.createElement('p');
-      note.className = 'grid-empty';
-      note.textContent = message;
-      iconsGrid.append(note);
+      if (details) emptyRow(entriesBody, message, 4);
+      else {
+        const note = document.createElement('p');
+        note.className = 'grid-empty';
+        note.textContent = message;
+        iconsGrid.append(note);
+      }
     } else {
       const basePath = current.path;
-      list.forEach((entry) => {
+      for (const entry of list) {
         const isDir = !!entry.is_dir;
         const entryPath = joinPath(basePath, entry.name);
-        const isSelected = selectedNames.has(entry.name);
-
-        const tr = document.createElement('tr');
-        tr.dataset.entryName = entry.name;
-        tr.title = entry.name;
-        if (isDir) tr.classList.add('row-dir');
-        if (isSelected) tr.classList.add('selected');
-        tr.tabIndex = 0;
-        tr.setAttribute('aria-selected', String(isSelected));
-
-        const nameTd = document.createElement('td');
-        nameTd.className = 'entry-name-cell';
-        nameTd.appendChild(iconSpan(fileIconName(entry), 18));
-        const nameSpan = document.createElement('span');
-        nameSpan.textContent = entry.name;
-        nameTd.appendChild(nameSpan);
-        tr.appendChild(nameTd);
-
-        const sizeTd = document.createElement('td');
-        sizeTd.className = 'num';
-        sizeTd.textContent = isDir ? '' : formatSize(entry.size);
-
-        const typeTd = document.createElement('td');
-        typeTd.textContent = fileType(entry);
-
-        const dateTd = document.createElement('td');
-        dateTd.textContent = fileDate(entry) || '—';
-        tr.append(dateTd, typeTd, sizeTd);
-
-        tr.draggable = true;
-        tr.addEventListener('click', (e) => {
+        const node = document.createElement(details ? 'tr' : 'button');
+        node.dataset.entryName = node.title = entry.name;
+        node.draggable = true;
+        const name = document.createElement('span');
+        name.textContent = entry.name;
+        if (details) {
+          if (isDir) node.classList.add('row-dir');
+          node.tabIndex = 0;
+          const nameTd = document.createElement('td');
+          nameTd.className = 'entry-name-cell';
+          nameTd.append(iconSpan(fileIconName(entry), 18), name);
+          const dateTd = document.createElement('td');
+          dateTd.textContent = fileDate(entry) || '—';
+          const typeTd = document.createElement('td');
+          typeTd.textContent = fileType(entry);
+          const sizeTd = document.createElement('td');
+          sizeTd.className = 'num';
+          sizeTd.textContent = isDir ? '' : formatSize(entry.size);
+          node.append(nameTd, dateTd, typeTd, sizeTd);
+        } else {
+          node.type = 'button';
+          node.className = 'item-card';
+          name.className = 'item-name';
+          node.append(iconSpan(fileIconName(entry), 64), name);
+          node.setAttribute('aria-label', isDir ? t('openFolder', { name: entry.name }) : t('downloadNamed', { name: entry.name }));
+        }
+        node.addEventListener('click', (e) => {
           if (e.shiftKey) e.preventDefault();
           selectEntry(entry, e);
         });
-        tr.addEventListener('contextmenu', (e) => { openEntryMenu(e, entry, entryPath); });
-        tr.addEventListener('dblclick', () => { openEntry(entry, entryPath); });
-        tr.addEventListener('keydown', (e) => {
+        node.addEventListener('contextmenu', (e) => { openEntryMenu(e, entry, entryPath); });
+        node.addEventListener('dblclick', () => { openEntry(entry, entryPath); });
+        node.addEventListener('keydown', (e) => {
           if (e.key === 'Enter') { e.preventDefault(); openEntry(entry, entryPath); }
-          else if (e.key === ' ') { e.preventDefault(); selectEntry(entry); }
+          else if (details && e.key === ' ') { e.preventDefault(); selectEntry(entry); }
         });
-        entriesBody.appendChild(tr);
-
-        const card = document.createElement('button');
-        card.type = 'button';
-        card.dataset.entryName = entry.name;
-        card.title = entry.name;
-        card.className = 'item-card' + (isSelected ? ' selected' : '');
-        card.setAttribute('aria-pressed', String(isSelected));
-        card.appendChild(iconSpan(fileIconName(entry), 64));
-        const cardName = document.createElement('span');
-        cardName.className = 'item-name';
-        cardName.textContent = entry.name;
-        card.appendChild(cardName);
-        card.setAttribute('aria-label', isDir ? t('openFolder', { name: entry.name }) : t('downloadNamed', { name: entry.name }));
-        card.draggable = true;
-        card.addEventListener('click', (e) => {
-          if (e.shiftKey) e.preventDefault();
-          selectEntry(entry, e);
-        });
-        card.addEventListener('contextmenu', (e) => { openEntryMenu(e, entry, entryPath); });
-        card.addEventListener('dblclick', () => { openEntry(entry, entryPath); });
-        card.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') { e.preventDefault(); openEntry(entry, entryPath); }
-        });
-        iconsGrid.appendChild(card);
-      });
+        (details ? entriesBody : iconsGrid).append(node);
+      }
     }
     applyEntrySelection();
     if (editor) {
