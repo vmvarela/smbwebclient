@@ -958,6 +958,42 @@ s7_legacy_trash_preserved() {
   pass S7
 }
 
+s12_trash_contention() {
+  local job state op body code
+  do_login || { fail S12 "login failed"; return; }
+  container_sh 'mkdir /shares/dst/s12-tree && chmod 0777 /shares/dst/s12-tree && printf keep > /shares/dst/s12-tree/keep && printf keep > /shares/dst/s12-file && chmod 0666 /shares/dst/s12-tree/keep /shares/dst/s12-file' || { fail S12 "fixture failed"; return; }
+  if (
+    docker pause "$CID" >/dev/null || exit 1
+    trap 'docker unpause "$CID" >/dev/null' EXIT
+    call POST /api/delete "$TOKEN" '{"share":"dst","path":"s12-tree","is_dir":true}'
+    job=$(json_string job_id "$HTTP_BODY")
+    [ "$HTTP_CODE" = 202 ] && [ -n "$job" ] || exit 1
+    for _ in {1..50}; do
+      call GET "/api/jobs?id=$job" "$TOKEN"
+      state=$(json_string state "$HTTP_BODY")
+      [ "$state" = running ] && break
+      sleep 0.1
+    done
+    [ "$state" = running ] || exit 1
+    sleep 0.2
+    for op in delete trash/restore trash/purge; do
+      body='{"share":"dst","id":"x-file.txt-0123456789abcdef0123456789abcdef"}'
+      [ "$op" != delete ] || body='{"share":"dst","path":"s12-file","is_dir":false}'
+      code=$(curl -sS --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary "$body" "$BASE/api/$op") || exit 1
+      [ "$code" = 409 ] || exit 1
+    done
+    call GET "/api/jobs?id=$job" "$TOKEN"
+    [ "$HTTP_CODE" = 200 ] && [ "$(json_string state "$HTTP_BODY")" = running ] || exit 1
+    call POST /api/jobs/cancel "$TOKEN" "{\"id\":\"$job\"}"
+    [ "$HTTP_CODE" = 200 ] || exit 1
+    docker unpause "$CID" >/dev/null || exit 1
+    trap - EXIT
+    wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = cancelled ] &&
+      container_sh 'test "$(cat /shares/dst/s12-tree/keep)" = keep && test "$(cat /shares/dst/s12-file)" = keep'
+  ); then pass S12 "contending trash mutations rejected; cancellation and sources preserved"
+  else fail S12 "trash contention or cancellation failed"; fi
+}
+
 s9_transport() {
   local f="$TMP/s9-file.txt" out="$TMP/s9-download.txt" n
   # Prove Samba really accepts a guest mapping with unsigned client protection.
@@ -1076,6 +1112,7 @@ s4_logout_in_progress
 s5_directory_capture
 s6_trash_isolation
 s7_legacy_trash_preserved
+s12_trash_contention
 s8_slow_idle
 s11_browser_download
 s9_transport
