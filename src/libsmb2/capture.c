@@ -130,7 +130,9 @@ static int exchange(struct smb2_context **ctx, struct smb2_pdu *pdu, struct repl
         *ctx = NULL;
         return -EIO;
     }
-    return r->status ? -nterror_to_errno((uint32_t)r->status) : 0;
+    if (!r->status) return 0;
+    smb2_set_error(*ctx, "%s (0x%08x)", nterror_to_str((uint32_t)r->status), (uint32_t)r->status);
+    return -nterror_to_errno((uint32_t)r->status);
 }
 
 static int open_node(struct smb2_context **ctx, const char *path, struct smb2fh **file, int directory, int want_delete, int create) {
