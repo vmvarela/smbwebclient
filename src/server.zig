@@ -1423,7 +1423,7 @@ fn handleDelete(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Alloca
     const cancel: std.atomic.Value(bool) = .init(false);
     const result = blk: {
         const lock = trashLock(&creds, parsed.value.share);
-        lock.lockUncancelable(io);
+        if (!lock.tryLock()) return respondError(req, alloc, .conflict, "trash is busy; retry when the current operation finishes");
         defer lock.unlock(io);
         break :blk smb.captureFile(alloc, io, toSmb(&creds), parsed.value.share, parsed.value.path, trash_root_path, id_bytes, .{
             .original_path = "",
@@ -1484,7 +1484,7 @@ fn handleTrashRestore(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.
     var op_err: ?smb.Error = null;
     {
         const lock = trashLock(&creds, parsed.value.share);
-        lock.lockUncancelable(io);
+        if (!lock.tryLock()) return respondError(req, alloc, .conflict, "trash is busy; retry when the current operation finishes");
         defer lock.unlock(io);
         smb.restore(alloc, io, toSmb(&creds), parsed.value.share, trash_root_path, parsed.value.id) catch |err| {
             op_err = err;
@@ -1518,7 +1518,7 @@ fn handleTrashPurge(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Al
     var op_err: ?smb.Error = null;
     {
         const lock = trashLock(&creds, parsed.value.share);
-        lock.lockUncancelable(io);
+        if (!lock.tryLock()) return respondError(req, alloc, .conflict, "trash is busy; retry when the current operation finishes");
         defer lock.unlock(io);
         smb.purge(alloc, io, toSmb(&creds), parsed.value.share, trash_root_path, parsed.value.id) catch |err| {
             op_err = err;

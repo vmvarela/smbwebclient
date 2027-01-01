@@ -111,7 +111,9 @@ rejected. Some SMB servers (including older Samba) expose symbolic links as
 ordinary files. Such links cannot be reliably identified by SMB attributes or
 file IDs; the local copy may contain the linked file rather than the link.
 Directory deletion uses a verified local TAR archive; deletion and restoration
-run as background jobs. Restoring a directory stages a new tree, never
+run as background jobs. A conflicting file deletion, restore or purge returns
+an error immediately; retry after the current trash operation finishes.
+Restoring a directory stages a new tree, never
 overwrites the original destination, and retains the archive until publication
 is verified. Interrupted uploads, copies or restores clean up only objects whose original
 creation handles are still open. If cleanup cannot be proved safe, a hidden
