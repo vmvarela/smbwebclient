@@ -7,7 +7,7 @@ const builtin = @import("builtin");
 const trash_store = @import("trash_store.zig");
 const lib = @import("libsmb2/client.zig");
 
-pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete, CopyPublicationIncomplete, DirectoryTooLarge };
+pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete, CopyPublicationIncomplete, DirectoryStagingPresent, DirectoryTooLarge };
 pub const Creds = lib.Creds;
 pub const validShareName = lib.validShareName;
 
@@ -17,6 +17,7 @@ const PURGE_MAX_DEPTH: u32 = 64;
 const trash_dir = ".smbwebclient-trash";
 const temp_prefix = ".smbwebclient-tmp-";
 const copy_temp_prefix = ".smbwebclient-copy-";
+const rename_collision = -17; // libsmb2 EEXIST; ambiguous exchanges return EIO.
 
 pub const ShareType = enum { disk, print, device, ipc };
 
@@ -343,6 +344,14 @@ pub fn rename(allocator: std.mem.Allocator, creds: Creds, share: []const u8, fro
     if (rc < 0) return lib.mapStatus(rc, conn.ctx);
 }
 
+fn requireAbsent(ctx: *lib.Context, path: [:0]const u8) Error!void {
+    var st: lib.Stat64 = undefined;
+    const rc = lib.smb2_stat(ctx, path.ptr, &st);
+    if (rc == 0) return error.Conflict;
+    const err = lib.mapStatus(rc, ctx);
+    if (err != error.NotFound) return err;
+}
+
 fn closeStaged(ctx: *?*lib.Context, fh: *lib.Fh, discard: bool) void {
     if (discard and ctx.* != null) {
         var rejected: c_int = 0;
@@ -404,6 +413,10 @@ pub const UploadFile = struct {
             st.smb2_size != expected_size) return error.Unavailable;
         publication_attempted = true;
         const rc = lib.smbwebclient_restore_rename(&self.ctx, fh, self.dest_z.ptr, null);
+        if (rc == rename_collision) {
+            publication_attempted = false;
+            return error.Conflict;
+        }
         if (rc < 0) return if (self.ctx) |c| lib.mapStatus(rc, c) else error.Unavailable;
         if (expected_digest) |digest| {
             var expected: [32]u8 = undefined;
@@ -442,11 +455,7 @@ fn openUploadOnConnection(allocator: std.mem.Allocator, conn: lib.Conn, dir_cp: 
     const dest_z = try lib.dupZ(allocator, dest_rel);
     const temp_z = try lib.dupZ(allocator, temp_rel);
 
-    var st: lib.Stat64 = undefined;
-    const src = lib.smb2_stat(ctx.?, dest_z.ptr, &st);
-    if (src == 0) return error.Conflict;
-    const serr = lib.mapStatus(src, ctx.?);
-    if (serr != error.NotFound) return serr;
+    try requireAbsent(ctx.?, dest_z);
 
     var fh: ?*lib.Fh = null;
     const rc = lib.smbwebclient_restore_create(&ctx, temp_z.ptr, &fh, 0);
@@ -683,6 +692,7 @@ const LockedTree = struct {
             if (rc < 0) return error.Unavailable;
             const name = std.mem.sliceTo(&child.name, 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (isTempName(name) or isCopyTempName(name)) return error.DirectoryStagingPresent;
             if (!validNewName(name) or (child.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.InvalidPath;
             const child_cp = try joinRel(tree.arena, cp, name);
             const child_rel = try joinRel(tree.arena, relative, name);
@@ -933,11 +943,7 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     defer ancestors.deinit();
     try ancestors.lockAncestors(cp, legacy_trusted);
     const dest_z = try lib.dupZ(arena, cp);
-    var st: lib.Stat64 = undefined;
-    const rc = lib.smb2_stat(ctx.?, dest_z.ptr, &st);
-    if (rc == 0) return error.Conflict;
-    const err = lib.mapStatus(rc, ctx.?);
-    if (err != error.NotFound) return err;
+    try requireAbsent(ctx.?, dest_z);
     var nonce: [16]u8 = undefined;
     io.randomSecure(&nonce) catch return error.Unavailable;
     const stage = try copyStagingPath(arena, cp, nonce);
@@ -969,6 +975,7 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     }
     try checkCancel(cancel);
     try verifyTreeEntries(&ctx, nodes.items);
+    try requireAbsent(ctx.?, dest_z);
     // Some servers refuse directory rename with open descendants. Retain the
     // root handle, close verified children and never recursively delete by path.
     try closeStagedChildren(ctx.?, nodes.items);
@@ -978,6 +985,10 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     if (rename_rc < 0 and sharing_violation != 0 and ctx != null) {
         ancestors.allowParentWrite(cp) catch return error.DirectoryRestoreIncomplete;
         rename_rc = lib.smbwebclient_restore_rename(&ctx, nodes.items[0].fh.?, dest_z.ptr, null);
+    }
+    if (rename_rc == rename_collision) {
+        publication_attempted = false;
+        return error.Conflict;
     }
     if (rename_rc < 0) {
         if (ctx) |c| if (lib.mapStatus(rename_rc, c) == error.Conflict) return error.Conflict;
@@ -1208,6 +1219,7 @@ pub fn copyJob(
     defer closeStagedNodes(&dst_ctx, nodes.items, !publication_attempted);
 
     const stage = try copyStagingPath(arena, to_path_cp, nonce);
+    const final_z = try lib.dupZ(arena, to_path_cp);
     if (top.is_dir) {
         var plan: std.ArrayList(PlanNode) = .empty;
         var walker = TreeWalk{
@@ -1231,6 +1243,7 @@ pub fn copyJob(
         }
         try checkCancel(cancel);
         try verifyTreeEntries(&dst_ctx, nodes.items);
+        try requireAbsent(dst_ctx.?, final_z);
         try closeStagedChildren(dst_ctx.?, nodes.items);
     } else {
         if (top.size > std.math.maxInt(i64)) return error.Unavailable;
@@ -1240,9 +1253,12 @@ pub fn copyJob(
         try copyFileContent(arena, &src_conn, dst_ctx.?, node, from_path_cp, buf, progress, cancel);
     }
     try checkCancel(cancel);
-    const final_z = try lib.dupZ(arena, to_path_cp);
     publication_attempted = true;
     const rc = lib.smbwebclient_restore_rename(&dst_ctx, nodes.items[0].fh.?, final_z.ptr, null);
+    if (rc == rename_collision) {
+        publication_attempted = false;
+        return error.Conflict;
+    }
     if (rc < 0) {
         if (dst_ctx) |c| if (lib.mapStatus(rc, c) == error.Conflict) return error.Conflict;
         return error.CopyPublicationIncomplete;
