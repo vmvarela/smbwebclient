@@ -1,0 +1,9 @@
+smbwebclient is licensed under the MIT license (LICENSE). The executables
+statically link libsmb2, distributed under GNU LGPL version 2.1 or later.
+See LICENCE-LGPL-2.1.txt for the license text and libsmb2-source.tar.gz for
+the corresponding library source, application source and build configuration.
+The application object/archive and matching static library are provided for
+each target. See RELINK.md for instructions to modify the library and relink.
+The LGPL permits modification for your own use and reverse engineering for
+debugging those modifications. Upstream copyright notices are retained in
+the accompanying source files.

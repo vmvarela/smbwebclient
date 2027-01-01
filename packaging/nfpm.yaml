@@ -9,7 +9,7 @@
 #                arm7  → armv7 binaries   (deb: armhf,  rpm: armv7hl)
 #                386   → x86 binaries     (deb: i386,   rpm: i686)
 # The staging directory contains ./smbwebclient, ./LICENSE and
-# ./LICENCE-LGPL-2.1.txt.
+# ./LICENCE-LGPL-2.1.txt, and the lgpl/ companion directory.
 #
 # Invocation (from the staging directory):
 #   VERSION=4.0.0 GOARCH=amd64 nfpm package -p deb -f packaging/nfpm.yaml -t dist/
@@ -22,7 +22,7 @@ version: "${VERSION}"
 maintainer: vmvarela <vmvarela@gmail.com>
 description: Web-based SMB/CIFS file browser on loopback (single binary Zig)
 homepage: https://github.com/vmvarela/smbwebclient
-license: MIT
+license: MIT AND LGPL-2.1-or-later
 
 contents:
   - src: ./smbwebclient
@@ -63,3 +63,8 @@ contents:
   - src: ./LICENCE-LGPL-2.1.txt
     dst: /usr/share/licenses/smbwebclient/LICENCE-LGPL-2.1.txt
     packager: apk
+
+  # Corresponding source, prominent notice, and target-specific relink objects.
+  - src: ./lgpl/
+    dst: /usr/share/doc/smbwebclient/
+    type: tree

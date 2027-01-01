@@ -23,15 +23,17 @@ targets:
 Stable releases additionally include `.deb`, `.rpm` and `.apk` packages for
 `amd64`/`x86_64` and `arm64`/`aarch64`.
 
-The full release layout (31 files) also includes the application objects
+The full release layout (34 files) also includes the application objects
 `smbwebclient-<arch>-<os>.o` (`.a` on Windows), the static libraries `libsmb2-<arch>-<os>.a`,
-`LICENSE`, `LICENCE-LGPL-2.1.txt`, the gzipped man page `smbwebclient.1.gz`
+`LICENSE`, `LICENCE-LGPL-2.1.txt`, `NOTICE-LGPL.txt`, `RELINK.md`,
+`libsmb2-source.tar.gz`, the gzipped man page `smbwebclient.1.gz`
 (generated from `man/smbwebclient.1.scd` with `scdoc`) and `sha256sums.txt`
 (checksums of the staged files, not of the distribution packages).
 
 ```bash
 # Verify the staged files (macOS / Linux)
-shasum -a 256 -c sha256sums.txt    # or: sha256sum -c sha256sums.txt
+grep '  smbwebclient-x86_64-linux$' sha256sums.txt | sha256sum -c -
+# macOS: use shasum -a 256 -c - and the matching filename
 ```
 
 ## Usage
@@ -225,8 +227,9 @@ steps and the relink recipe.
 The binaries statically link libsmb2 (LGPL-2.1). Releases publish the
 application object `smbwebclient-<arch>-<os>.o` (`.a` on Windows) and the static library
 `libsmb2-<arch>-<os>.a` so libsmb2 can be replaced and the binary relinked
-without rebuilding the application. The recipe and flags are in
-[docs/release.md](docs/release.md); `test/relink-lgpl.sh` is the executable
+without rebuilding the application. The corresponding source archive includes
+the pinned library and build configuration. The recipe and flags are in
+[packaging/RELINK.md](packaging/RELINK.md); `test/relink-lgpl.sh` is the executable
 example.
 
 ## Limitations

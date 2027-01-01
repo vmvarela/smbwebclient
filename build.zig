@@ -129,6 +129,7 @@ pub fn build(b: *std.Build) void {
         .h_dir = .disabled,
     });
     objects_step.dependOn(&install_lib.step);
+    b.step("libsmb2", "Build the static libsmb2 library only").dependOn(&install_lib.step);
     // Clone of exe_mod, mirroring exe_mod; keep in sync (same root, wasm anonymous import + build_options)
     // without linkLibrary(lib): with linkLibrary the emitted object also
     // contains libsmb2 symbols, which breaks relinking against libsmb2.a
@@ -156,6 +157,15 @@ pub fn build(b: *std.Build) void {
     objects_step.dependOn(&install_obj.step);
     const install_licence = b.addInstallFileWithDir(dep.path("LICENCE-LGPL-2.1.txt"), .lib, "LICENCE-LGPL-2.1.txt");
     objects_step.dependOn(&install_licence.step);
+
+    // Export the exact, hash-verified dependency used by this build.
+    const sources_step = b.step("lgpl-source", "Install the pinned libsmb2 source tree");
+    const install_sources = b.addInstallDirectory(.{
+        .source_dir = dep.path("."),
+        .install_dir = .prefix,
+        .install_subdir = "libsmb2",
+    });
+    sources_step.dependOn(&install_sources.step);
 
     // Man page from scdoc source into zig-out/share/man/man1/smbwebclient.1.gz.
     const man_step = b.step("man", "Generate gzipped man page from man/smbwebclient.1.scd (needs scdoc)");

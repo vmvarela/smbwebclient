@@ -190,6 +190,7 @@ jobs:
           cp LICENSE dist/LICENSE
           cp zig-out/lib/LICENCE-LGPL-2.1.txt dist/LICENCE-LGPL-2.1.txt
           cp zig-out/share/man/man1/smbwebclient.1.gz dist/smbwebclient.1.gz
+          bash packaging/stage-lgpl.sh dist
 
       - name: Generate sha256sums.txt
         run: |
@@ -209,11 +210,14 @@ jobs:
           expected="$(cat <<'EOF'
           LICENCE-LGPL-2.1.txt
           LICENSE
+          NOTICE-LGPL.txt
+          RELINK.md
           libsmb2-aarch64-freebsd.a
           libsmb2-aarch64-linux.a
           libsmb2-aarch64-macos.a
           libsmb2-aarch64-windows.a
           libsmb2-riscv64-linux.a
+          libsmb2-source.tar.gz
           libsmb2-x86_64-freebsd.a
           libsmb2-x86_64-linux.a
           libsmb2-x86_64-macos.a
@@ -242,7 +246,7 @@ jobs:
           )"
           actual="$(find dist -maxdepth 1 -type f | sed 's|^dist/||' | LC_ALL=C sort)"
           if [ "$actual" != "$expected" ]; then
-            echo "error: staged dist/ does not match expected 31-file layout" >&2
+            echo "error: staged dist/ does not match expected 34-file layout" >&2
             diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
             exit 1
           fi
@@ -357,6 +361,9 @@ jobs:
             cp "dist/smbwebclient-${asset}" "$work/smbwebclient"
             chmod +x "$work/smbwebclient"
             cp dist/LICENSE dist/LICENCE-LGPL-2.1.txt dist/smbwebclient.1.gz "$work/"
+            mkdir "$work/lgpl"
+            cp dist/NOTICE-LGPL.txt dist/RELINK.md dist/libsmb2-source.tar.gz \
+              "dist/smbwebclient-${asset}.o" "dist/libsmb2-${asset}.a" "$work/lgpl/"
             (cd "$work" && VERSION="$VERSION" GOARCH="$goarch" \
               nfpm package -p "$format" \
                 -f "$GITHUB_WORKSPACE/packaging/nfpm.yaml" \
@@ -384,6 +391,9 @@ jobs:
             echo "deb=$deb arch=$arch staged=$want packaged=$got"
             [ "$arch" = "$goarch" ]
             [ "$want" = "$got" ]
+            for name in NOTICE-LGPL.txt RELINK.md libsmb2-source.tar.gz "smbwebclient-${asset}.o" "libsmb2-${asset}.a"; do
+              cmp "dist/$name" "$verify_dir/usr/share/doc/smbwebclient/$name"
+            done
             rm -rf "$verify_dir"
           done
 
@@ -455,6 +465,9 @@ jobs:
             done
             echo LICENCE-LGPL-2.1.txt
             echo LICENSE
+            echo NOTICE-LGPL.txt
+            echo RELINK.md
+            echo libsmb2-source.tar.gz
             echo smbwebclient.1.gz
             echo sha256sums.txt
             if [ "$pkg" != "0" ]; then

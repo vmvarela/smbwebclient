@@ -46,9 +46,14 @@ jobs:
           cd "$work"
           printf '%s\n' '${VERSION}' > smbwebclient
           touch LICENSE LICENCE-LGPL-2.1.txt smbwebclient.1.gz
+          mkdir lgpl
+          for name in NOTICE-LGPL.txt RELINK.md libsmb2-source.tar.gz smbwebclient-x86_64-linux.o libsmb2-x86_64-linux.a; do
+            printf '%s\n' "$name" > "lgpl/$name"
+          done
           VERSION=0.0.0 GOARCH=amd64 "$RUNNER_TEMP/nfpm" package -p deb -f "$GITHUB_WORKSPACE/packaging/nfpm.yaml" -t smoke.deb
           dpkg-deb -x smoke.deb extracted
           cmp smbwebclient extracted/usr/bin/smbwebclient
+          for file in lgpl/*; do cmp "$file" "extracted/usr/share/doc/smbwebclient/${file##*/}"; done
 
       - name: Set up Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -67,6 +72,11 @@ jobs:
 
       - name: Build release
         run: zig build -Doptimize=ReleaseSafe
+
+      - name: Rebuild LGPL source bundle
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: bash test/lgpl-source.sh
 
       - name: CLI smoke (--help / --version)
         shell: bash
