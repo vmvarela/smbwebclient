@@ -423,6 +423,13 @@ s0_regression() {
   injector=$!
   code=$(curl -sS --noproxy '*' --max-time 15 --limit-rate 1M -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" --data-binary "@$TMP/s0-collision.bin" "$BASE/api/upload?share=src&path=&name=s0-collision.bin")
   wait "$injector" && [ "$code" = 409 ] && container_sh 'test "$(cat /shares/src/s0-collision.bin)" = keep && test -z "$(find /shares/src -maxdepth 1 -name ".smbwebclient-tmp-*" -print -quit)"' || { fail S0 "upload conflict changed destination or left staging"; return; }
+  container_sh 'printf keep > "/shares/src/valid-�.txt"' || { fail S0 "Unicode replacement fixture failed"; return; }
+  call GET '/api/list?share=src&path=' "$TOKEN"
+  [ "$HTTP_CODE" = 200 ] && api_list_has_name "$HTTP_BODY" "valid-�.txt" || { fail S0 "valid Unicode name not preserved"; return; }
+  download src 'valid-%FF.txt' "$dl"
+  [ "$HTTP_CODE" = 400 ] || { fail S0 "invalid UTF-8 path accepted"; return; }
+  download src 'valid-%EF%BF%BD.txt' "$dl"
+  [ "$HTTP_CODE" = 200 ] && [ "$(cat "$dl")" = keep ] || { fail S0 "valid replacement name inaccessible"; return; }
   call POST /api/logout "$TOKEN" '{}'
   if [ "$HTTP_CODE" != "200" ]; then
     fail S0 "logout HTTP $HTTP_CODE"
@@ -675,6 +682,9 @@ s3_cancel_dir() {
   start_copy src s3-limit dst s3-limit
   [ "$COPY_CODE" = "202" ] && [ -n "$COPY_ID" ] && wait_job "$TOKEN" "$COPY_ID" 120 && [ "$JOB_STATE" = "error" ] && printf '%s' "$JOB_BODY" | grep -q 'directory copy exceeds 10000 entries' || { fail S3 "directory limit not enforced"; return; }
   [ -z "$(container_staging dst)" ] && container_sh 'test ! -e /shares/dst/s3-limit' || { fail S3 "directory limit created a stage"; return; }
+  container_sh 'cd /shares/src/s3-limit && seq 10001 20001 | xargs touch' || { fail S3 "listing limit fixture failed"; return; }
+  call GET '/api/list?share=src&path=s3-limit' "$TOKEN"
+  [ "$HTTP_CODE" = 409 ] && printf '%s' "$HTTP_BODY" | grep -q 'directory listing exceeds 20000' || { fail S3 "listing limit did not reject oversized directory"; return; }
   pass S3
 }
 

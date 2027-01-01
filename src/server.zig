@@ -514,7 +514,9 @@ fn jobErrString(err: smb.Error) []const u8 {
         error.DirectoryRestoreIncomplete => "restoration may have published the destination; inspect it before retrying",
         error.CopyPublicationIncomplete => "copy publication could not be verified; inspect the destination and staging before retrying",
         error.DirectoryStagingPresent => "directory contains hidden staging; inspect it on the SMB server after operations finish",
-        error.DirectoryTooLarge => "directory copy exceeds 10000 entries including directories",
+        error.DirectoryTooLarge => "directory copy exceeds 10000 entries including directories or the name budget",
+        error.DirectoryListingTooLarge => "directory listing exceeds 20000 entries or the 4 MiB name budget",
+        error.InvalidRemoteName => "server returned a filename or share name that cannot be represented safely",
         error.Unavailable, error.OutOfMemory => "bad gateway",
         error.Cancelled => "bad gateway",
     };
@@ -888,7 +890,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.UnsupportedStreams => return respondError(req, alloc, .conflict, "alternate data streams cannot be safely preserved"),
         error.StreamCheckFailed => return respondError(req, alloc, .bad_gateway, "could not verify SMB data streams"),
         error.UnsafeDirectoryServer => return respondError(req, alloc, .conflict, "server cannot safely identify links; see legacy share configuration"),
-        error.DirectoryDeleteIncomplete, error.DirectoryRestoreIncomplete, error.CopyPublicationIncomplete, error.DirectoryStagingPresent, error.DirectoryTooLarge => return respondError(req, alloc, .conflict, jobErrString(err)),
+        error.DirectoryDeleteIncomplete, error.DirectoryRestoreIncomplete, error.CopyPublicationIncomplete, error.DirectoryStagingPresent, error.DirectoryTooLarge, error.DirectoryListingTooLarge, error.InvalidRemoteName => return respondError(req, alloc, .conflict, jobErrString(err)),
         error.OutOfMemory, error.Unavailable, error.Cancelled => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }

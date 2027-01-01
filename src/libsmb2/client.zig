@@ -91,6 +91,10 @@ pub extern "c" fn smb2_set_sign(ctx: *Context, required: c_int) void;
 pub extern "c" fn smbwebclient_capture_open(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh, directory: c_int, want_delete: c_int) c_int;
 pub const CaptureDirent = extern struct { inode: u64, attributes: u32, name: [4097]u8 };
 pub extern "c" fn smbwebclient_capture_next(ctx: *?*Context, dir: *Fh, entry: *CaptureDirent, restart: c_int) c_int;
+pub const DirectoryVisit = *const fn (*anyopaque, [*:0]const u8, u64, u64, u32, u32) callconv(.c) c_int;
+pub extern "c" fn smbwebclient_list_open(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh) c_int;
+pub extern "c" fn smbwebclient_list_batch(ctx: *?*Context, dir: *Fh, visit: DirectoryVisit, opaque_data: *anyopaque, restart: c_int) c_int;
+pub extern "c" fn smbwebclient_valid_utf16_name(name: [*]const u8, len: usize) c_int;
 pub extern "c" fn smbwebclient_restore_create(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh, directory: c_int) c_int;
 pub extern "c" fn smbwebclient_publish_parent(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh) c_int;
 pub extern "c" fn smbwebclient_restore_rename(ctx: *?*Context, fh: *Fh, path: [*:0]const u8, sharing_violation: ?*c_int) c_int;
@@ -159,7 +163,7 @@ pub fn hasControl(s: []const u8) bool {
 }
 
 pub fn validShareName(share: []const u8) bool {
-    if (share.len == 0 or share.len > 255 or hasControl(share)) return false;
+    if (share.len == 0 or share.len > 255 or hasControl(share) or !std.unicode.utf8ValidateSlice(share)) return false;
     return std.mem.indexOfAny(u8, share, "/\\") == null;
 }
 
