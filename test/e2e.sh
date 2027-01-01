@@ -1056,11 +1056,24 @@ s9_transport() {
   if docker exec "$CID" smbclient //127.0.0.1/sealed -U "$E2E_USER%$E2E_PASS" -m SMB2_10 -c ls >"$TMP/s9-sealed-smb2.log" 2>&1; then
     fail S9 "encrypted share accepted SMB2 without encryption"; return
   fi
-  # The first rejected guest login above also counts; successes do not reset it.
-  for n in 1 2 3 4; do
-    call POST /api/login "" "{\"server\":\"$SMB_SERVER\",\"user\":\"unknown-s9\",\"password\":\"wrong\"}"
-    [ "$HTTP_CODE" = "403" ] || { fail S9 "guest failure budget mismatch ($HTTP_CODE)"; return; }
-  done
+  # One failure is already counted. Hold Samba so only four concurrent
+  # attempts can enter it; the other eight must return 429 before unpausing.
+  if (
+    docker pause "$CID" >/dev/null || exit 1
+    trap 'docker unpause "$CID" >/dev/null' EXIT
+    for n in {1..12}; do
+      curl -sS --noproxy '*' --max-time 20 -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' --data-binary "{\"server\":\"$SMB_SERVER\",\"user\":\"unknown-s9\",\"password\":\"wrong\"}" "$BASE/api/login" >"$TMP/s9-login-$n" &
+    done
+    for _ in {1..50}; do
+      [ "$(grep -l '^429$' "$TMP"/s9-login-* | wc -l)" = 8 ] && break
+      sleep 0.1
+    done
+    [ "$(grep -l '^429$' "$TMP"/s9-login-* | wc -l)" = 8 ] || exit 1
+    docker unpause "$CID" >/dev/null || exit 1
+    trap - EXIT
+    wait
+    [ "$(grep -l '^403$' "$TMP"/s9-login-* | wc -l)" = 4 ]
+  ); then :; else fail S9 "concurrent guest failure budget exceeded"; return; fi
   if do_login || [ "$HTTP_CODE" != "429" ]; then
     fail S9 "five guest failures did not trigger login lockout"; return
   fi
