@@ -7,7 +7,7 @@ const builtin = @import("builtin");
 const trash_store = @import("trash_store.zig");
 const lib = @import("libsmb2/client.zig");
 
-pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete, CopyPublicationIncomplete, DirectoryStagingPresent, DirectoryTooLarge, DirectoryListingTooLarge, InvalidRemoteName };
+pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete, CopyPublicationIncomplete, DirectoryStagingPresent, DirectoryTooLarge, DirectoryListingTooLarge, InvalidRemoteName, TrashFileTooLarge };
 pub const Creds = lib.Creds;
 pub const validShareName = lib.validShareName;
 
@@ -702,7 +702,7 @@ const LockedTree = struct {
         try tree.nodes.append(tree.arena, node);
         retained = true;
         if (!is_dir) {
-            if (st.smb2_size > tree.max_file_bytes or st.smb2_size > std.math.maxInt(i64)) return error.Unavailable;
+            if (st.smb2_size > tree.max_file_bytes or st.smb2_size > std.math.maxInt(i64)) return error.TrashFileTooLarge;
             tree.total_bytes = std.math.add(i64, tree.total_bytes, @intCast(st.smb2_size)) catch return error.Unavailable;
             tree.total_files += 1;
             return;
