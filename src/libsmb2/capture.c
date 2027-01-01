@@ -135,12 +135,12 @@ static int exchange(struct smb2_context **ctx, struct smb2_pdu *pdu, struct repl
     return -nterror_to_errno((uint32_t)r->status);
 }
 
-static int open_node(struct smb2_context **ctx, const char *path, struct smb2fh **file, int directory, int want_delete, int create) {
+static int open_node(struct smb2_context **ctx, const char *path, struct smb2fh **file, int directory, int want_delete, int create, uint32_t share_access) {
     struct reply r = {0};
     struct smb2_create_request req = {0};
     req.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
     req.desired_access = SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES | (want_delete ? SMB2_DELETE : 0) | (create ? SMB2_FILE_WRITE_DATA : 0);
-    req.share_access = SMB2_FILE_SHARE_READ;
+    req.share_access = share_access;
     req.create_disposition = create ? SMB2_FILE_CREATE : SMB2_FILE_OPEN;
     req.create_options = (directory ? SMB2_FILE_DIRECTORY_FILE : SMB2_FILE_NON_DIRECTORY_FILE) | SMB2_FILE_OPEN_REPARSE_POINT;
     req.name = path;
@@ -161,14 +161,18 @@ static int open_node(struct smb2_context **ctx, const char *path, struct smb2fh 
 }
 
 int smbwebclient_capture_open(struct smb2_context **ctx, const char *path, struct smb2fh **file, int directory, int want_delete) {
-    return open_node(ctx, path, file, directory, want_delete, 0);
+    return open_node(ctx, path, file, directory, want_delete, 0, SMB2_FILE_SHARE_READ);
 }
 
 int smbwebclient_restore_create(struct smb2_context **ctx, const char *path, struct smb2fh **file, int directory) {
-    return open_node(ctx, path, file, directory, 1, 1);
+    return open_node(ctx, path, file, directory, 1, 1, SMB2_FILE_SHARE_READ);
 }
 
-int smbwebclient_restore_rename(struct smb2_context **ctx, struct smb2fh *file, const char *path) {
+int smbwebclient_publish_parent(struct smb2_context **ctx, const char *path, struct smb2fh **file) {
+    return open_node(ctx, path, file, 1, 0, 0, SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE);
+}
+
+int smbwebclient_restore_rename(struct smb2_context **ctx, struct smb2fh *file, const char *path, int *sharing_violation) {
     struct reply r = {0};
     struct smb2_file_rename_info name = { .replace_if_exist = 0, .file_name = (const uint8_t *)path };
     struct smb2_set_info_request req = {0};
@@ -176,7 +180,9 @@ int smbwebclient_restore_rename(struct smb2_context **ctx, struct smb2fh *file, 
     req.file_info_class = SMB2_FILE_RENAME_INFORMATION;
     memcpy(req.file_id, *smb2_get_file_id(file), sizeof(req.file_id));
     req.input_data = &name;
-    return exchange(ctx, smb2_cmd_set_info_async(*ctx, &req, complete, &r), &r);
+    int rc = exchange(ctx, smb2_cmd_set_info_async(*ctx, &req, complete, &r), &r);
+    if (sharing_violation) *sharing_violation = r.done && (uint32_t)r.status == SMB2_STATUS_SHARING_VIOLATION;
+    return rc;
 }
 
 int smbwebclient_supports_reparse(struct smb2_context **ctx, struct smb2fh *file) {

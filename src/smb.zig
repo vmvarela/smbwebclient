@@ -403,7 +403,7 @@ pub const UploadFile = struct {
             lib.smb2_fstat(ctx, fh, &st) < 0 or st.smb2_type == lib.SMB2_TYPE_DIRECTORY or
             st.smb2_size != expected_size) return error.Unavailable;
         publication_attempted = true;
-        const rc = lib.smbwebclient_restore_rename(&self.ctx, fh, self.dest_z.ptr);
+        const rc = lib.smbwebclient_restore_rename(&self.ctx, fh, self.dest_z.ptr, null);
         if (rc < 0) return if (self.ctx) |c| lib.mapStatus(rc, c) else error.Unavailable;
         if (expected_digest) |digest| {
             var expected: [32]u8 = undefined;
@@ -621,6 +621,31 @@ const LockedTree = struct {
             if (end == 0 and !legacy_trusted and lib.smbwebclient_supports_reparse(tree.ctx, fh.?) != 1) return error.UnsafeDirectoryServer;
             end = std.mem.indexOfScalarPos(u8, cp, end + @as(usize, @intFromBool(end != 0)), '\\') orelse break;
         }
+    }
+
+    fn allowParentWrite(tree: *LockedTree, cp: []const u8) Error!void {
+        const last = &tree.ancestors.items[tree.ancestors.items.len - 1];
+        const old = last.*;
+        // MS-FSA FileRenameInformation opens the destination parent for
+        // FILE_ADD_SUBDIRECTORY. Keep a no-share-delete handle throughout the
+        // handoff. The already-held staging root keeps the parent nonempty, so
+        // a conforming reparse-capable server cannot turn it into a reparse point.
+        if (lib.smbwebclient_supports_reparse(tree.ctx, old) != 1) return error.UnsafeDirectoryServer;
+        var before: lib.Stat64 = undefined;
+        if (lib.smb2_fstat(tree.ctx.*.?, old, &before) < 0 or before.smb2_reparse_tag != 0 or before.smb2_ino == 0) return error.Unavailable;
+        const path = try lib.dupZ(tree.arena, parentDir(cp));
+        var replacement: ?*lib.Fh = null;
+        if (lib.smbwebclient_publish_parent(tree.ctx, path.ptr, &replacement) < 0 or replacement == null) return error.Unavailable;
+        const fh = replacement.?;
+        var retained = false;
+        defer if (!retained) {
+            if (tree.ctx.*) |ctx| _ = lib.smb2_close(ctx, fh);
+        };
+        var after: lib.Stat64 = undefined;
+        if (lib.smb2_fstat(tree.ctx.*.?, fh, &after) < 0 or after.smb2_reparse_tag != 0 or after.smb2_ino != before.smb2_ino) return error.Unavailable;
+        last.* = fh;
+        retained = true;
+        if (lib.smb2_close(tree.ctx.*.?, old) < 0) return error.Unavailable;
     }
 
     fn lock(tree: *LockedTree, cp: []const u8, relative: []const u8, is_dir: bool, expected_inode: ?u64, depth: u32) Error!void {
@@ -947,7 +972,12 @@ pub fn restoreDirectory(allocator: std.mem.Allocator, io: std.Io, creds: Creds, 
     // root handle, close verified children and never recursively delete by path.
     try closeStagedChildren(ctx.?, nodes.items);
     publication_attempted = true;
-    const rename_rc = lib.smbwebclient_restore_rename(&ctx, nodes.items[0].fh.?, dest_z.ptr);
+    var sharing_violation: c_int = 0;
+    var rename_rc = lib.smbwebclient_restore_rename(&ctx, nodes.items[0].fh.?, dest_z.ptr, &sharing_violation);
+    if (rename_rc < 0 and sharing_violation != 0 and ctx != null) {
+        ancestors.allowParentWrite(cp) catch return error.DirectoryRestoreIncomplete;
+        rename_rc = lib.smbwebclient_restore_rename(&ctx, nodes.items[0].fh.?, dest_z.ptr, null);
+    }
     if (rename_rc < 0) {
         if (ctx) |c| if (lib.mapStatus(rename_rc, c) == error.Conflict) return error.Conflict;
         return error.DirectoryRestoreIncomplete;
@@ -1208,7 +1238,7 @@ pub fn copyJob(
     try checkCancel(cancel);
     const final_z = try lib.dupZ(arena, to_path_cp);
     publication_attempted = true;
-    const rc = lib.smbwebclient_restore_rename(&dst_ctx, nodes.items[0].fh.?, final_z.ptr);
+    const rc = lib.smbwebclient_restore_rename(&dst_ctx, nodes.items[0].fh.?, final_z.ptr, null);
     if (rc < 0) return if (dst_ctx) |c| lib.mapStatus(rc, c) else error.Unavailable;
     const crc = lib.smb2_close(dst_ctx.?, nodes.items[0].fh.?);
     nodes.items[0].fh = null;

@@ -92,7 +92,8 @@ pub extern "c" fn smbwebclient_capture_open(ctx: *?*Context, path: [*:0]const u8
 pub const CaptureDirent = extern struct { inode: u64, attributes: u32, name: [4097]u8 };
 pub extern "c" fn smbwebclient_capture_next(ctx: *?*Context, dir: *Fh, entry: *CaptureDirent, restart: c_int) c_int;
 pub extern "c" fn smbwebclient_restore_create(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh, directory: c_int) c_int;
-pub extern "c" fn smbwebclient_restore_rename(ctx: *?*Context, fh: *Fh, path: [*:0]const u8) c_int;
+pub extern "c" fn smbwebclient_publish_parent(ctx: *?*Context, path: [*:0]const u8, fh: *?*Fh) c_int;
+pub extern "c" fn smbwebclient_restore_rename(ctx: *?*Context, fh: *Fh, path: [*:0]const u8, sharing_violation: ?*c_int) c_int;
 pub extern "c" fn smbwebclient_supports_reparse(ctx: *?*Context, fh: *Fh) c_int;
 pub extern "c" fn smbwebclient_capture_check_streams(ctx: *?*Context, fh: *Fh, directory: c_int) c_int;
 pub extern "c" fn smbwebclient_capture_delete(ctx: *?*Context, fh: *Fh, rejected: *c_int) c_int;

@@ -180,7 +180,15 @@ try {
     AssertHash "$data/tree/keep.bin" $hash
     $null = Api POST rename 200 @{ share = $share; from = 'copied-tree'; to = 'renamed-tree' }
     AssertHash "$data/renamed-tree/keep.bin" $hash
-    Write-Host 'PASS directory copy and rename'
+    $null = Api POST mkdir 200 @{ share = $share; path = 'holder' }
+    $null = Api POST rename 200 @{ share = $share; from = 'renamed-tree'; to = 'holder/renamed-tree' }
+    WaitState (Api POST delete 202 @{ share = $share; path = 'holder/renamed-tree'; is_dir = $true }).job_id done
+    $nested = (Api GET "trash?share=$share").entries | Where-Object original_path -eq 'holder/renamed-tree'
+    Require ($nested.is_dir -and $nested.id) 'Nested tree missing from trash'
+    WaitState (Api POST trash/restore 202 @{ share = $share; id = $nested.id; is_dir = $true }).job_id done
+    AssertHash "$data/holder/renamed-tree/keep.bin" $hash
+    Require (Test-Path "$data/holder/renamed-tree/empty" -PathType Container) 'Nested empty directory lost'
+    Write-Host 'PASS directory copy, rename and nested restore'
 
     New-Item -ItemType Directory -Path "$data/private" | Out-Null
     SetPrivateAcl "$data/private" @($accounts[0])
