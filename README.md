@@ -124,6 +124,8 @@ copies or restores clean up only objects whose original creation handles are
 still open. If cleanup cannot be proved safe, a hidden
 `.smbwebclient-copy-*` or `.smbwebclient-tmp-*` entry may remain for an
 administrator to inspect and remove manually while no operation is active.
+A recoverable deletion of a directory containing such staging reports a conflict
+rather than silently omitting that content.
 Servers must report reparse-point support. For older Samba with link traversal
 disabled, the administrator can explicitly list trusted shares in
 `SMBWEBCLIENT_LEGACY_SAFE_SHARES` (comma-separated `server[:port]/share`, exact

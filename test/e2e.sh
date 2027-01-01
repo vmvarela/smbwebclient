@@ -416,6 +416,13 @@ s0_regression() {
     fail S0 "entrada sigue en papelera tras purge"
     return
   fi
+  # A late upload collision must remove only the owned temporary file.
+  truncate -s 2M "$TMP/s0-collision.bin"
+  local injector code
+  container_sh 'for n in $(seq 1 300); do stage=$(find /shares/src -maxdepth 1 -type f -name ".smbwebclient-tmp-*" -print -quit); if [ -n "$stage" ]; then printf keep > /shares/src/s0-collision.bin; exit; fi; sleep 0.02; done; exit 1' &
+  injector=$!
+  code=$(curl -sS --noproxy '*' --max-time 15 --limit-rate 1M -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" --data-binary "@$TMP/s0-collision.bin" "$BASE/api/upload?share=src&path=&name=s0-collision.bin")
+  wait "$injector" && [ "$code" = 409 ] && container_sh 'test "$(cat /shares/src/s0-collision.bin)" = keep && test -z "$(find /shares/src -maxdepth 1 -name ".smbwebclient-tmp-*" -print -quit)"' || { fail S0 "upload conflict changed destination or left staging"; return; }
   call POST /api/logout "$TOKEN" '{}'
   if [ "$HTTP_CODE" != "200" ]; then
     fail S0 "logout HTTP $HTTP_CODE"
@@ -459,6 +466,13 @@ s1_copy_file() {
     fail S1 "hash destino distinto o download HTTP $HTTP_CODE"
     return
   fi
+  # A single-file publication collision is rejected and its owned staging file removed.
+  container_sh 'truncate -s 64M /shares/src/s1-large.bin' || { fail S1 "large conflict fixture failed"; return; }
+  local injector
+  container_sh 'for n in $(seq 1 300); do stage=$(find /shares/dst -maxdepth 1 -type f -name ".smbwebclient-copy-*" -print -quit); if [ -n "$stage" ]; then printf keep > /shares/dst/s1-collision.bin; exit; fi; sleep 0.02; done; exit 1' &
+  injector=$!
+  start_copy src s1-large.bin dst s1-collision.bin
+  [ "$COPY_CODE" = "202" ] && wait "$injector" && wait_job "$TOKEN" "$COPY_ID" && [ "$JOB_STATE" = error ] && printf '%s' "$JOB_BODY" | grep -q '"error":"conflict"' && [ -z "$(container_staging dst)" ] && container_sh 'test "$(cat /shares/dst/s1-collision.bin)" = keep' || { fail S1 "file conflict changed destination or left staging"; return; }
   pass S1
 }
 
@@ -655,7 +669,7 @@ s3_cancel_dir() {
   start_copy src s3-src dst s3-collision
   [ "$COPY_CODE" = "202" ] && [ -n "$COPY_ID" ] && wait "$injector" || { fail S3 "publication conflict fixture failed"; return; }
   wait_job "$TOKEN" "$COPY_ID" 120 && [ "$JOB_STATE" = "error" ] && printf '%s' "$JOB_BODY" | grep -q '"error":"conflict"' || { fail S3 "definitive publication conflict not reported"; return; }
-  container_sh 'test "$(cat /shares/dst/s3-collision/keep)" = keep && test ! -e /shares/dst/s3-collision/f01.bin && test -f /shares/src/s3-src/f01.bin && stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit) && { [ -z "$stage" ] || rm -rf -- "$stage"; }' || { fail S3 "conflicting destination or source changed"; return; }
+  container_sh 'test "$(cat /shares/dst/s3-collision/keep)" = keep && test ! -e /shares/dst/s3-collision/f01.bin && test -f /shares/src/s3-src/f01.bin' && [ -z "$(container_staging dst)" ] || { fail S3 "conflict changed data or left staging"; return; }
   # The limit is checked before any staging object is created (root + 10,000 files).
   container_sh 'mkdir /shares/src/s3-limit && cd /shares/src/s3-limit && seq 1 10000 | xargs touch' || { fail S3 "directory limit fixture failed"; return; }
   start_copy src s3-limit dst s3-limit
@@ -815,15 +829,15 @@ s5_directory_capture() {
   job=$(json_string job_id "$HTTP_BODY")
   [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "error" ] && [ -f "$archive" ] || { fail S5 "invalid directory metadata accepted"; return; }
   cp "$TMP/s5-metadata.json" "$meta" || { fail S5 "metadata recovery failed"; return; }
-  # Restore must not overwrite an existing destination, and must retain the archive.
-  api_mkdir dst s5-tree
-  [ "$HTTP_CODE" = "200" ] || { fail S5 "restore conflict fixture failed"; return; }
+  # A destination created during restoration must not consume the archive or leave staging.
+  local injector
+  container_sh 'for n in $(seq 1 300); do stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit); if [ -n "$stage" ]; then mkdir /shares/dst/s5-tree; exit; fi; sleep 0.02; done; exit 1' &
+  injector=$!
   call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true}"
   job=$(json_string job_id "$HTTP_BODY")
-  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = "error" ] && [ -f "$archive" ] || { fail S5 "restore conflict consumed archive"; return; }
+  [ "$HTTP_CODE" = "202" ] && wait "$injector" && wait_job "$TOKEN" "$job" 120 && [ "$JOB_STATE" = "error" ] && printf '%s' "$JOB_BODY" | grep -q '"error":"conflict"' && [ -f "$archive" ] && [ -z "$(container_staging dst)" ] || { fail S5 "restore conflict consumed archive or left staging"; return; }
   container_sh 'rmdir /shares/dst/s5-tree' || { fail S5 "remove conflict fixture failed"; return; }
   # Inject an unexpected child while the large tree is being restored.
-  local injector
   container_sh 'for n in $(seq 1 300); do stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit); if [ -n "$stage" ]; then printf foreign > "$stage/foreign.txt"; exit; fi; sleep 0.02; done; exit 1' &
   injector=$!
   call POST /api/trash/restore "$TOKEN" "{\"share\":\"dst\",\"id\":\"$id\",\"is_dir\":true}"
@@ -838,6 +852,11 @@ s5_directory_capture() {
   download dst s5-tree%2Fkeep.txt "$TMP/s5-restore"
   [ "$HTTP_CODE" = "200" ] && cmp -s "$f" "$TMP/s5-restore" || { fail S5 "restored file differs"; return; }
   container_sh 'test -d /shares/dst/s5-tree/empty && test "$(find /shares/dst/s5-tree/bulk -type f | wc -l)" = 1000 && test "$(cat /shares/dst/s5-tree/ñ-文件.txt)" = unicode' && [ ! -e "$archive" ] || { fail S5 "restore lost empty folder or retained archive"; return; }
+  # Retained hidden staging must block capture with an actionable error, without deletion.
+  container_sh 'mkdir -p /shares/dst/s5-staging/.smbwebclient-copy-0123456789abcdef0123456789abcdef && chmod -R 0777 /shares/dst/s5-staging && printf keep > /shares/dst/s5-staging/.smbwebclient-copy-0123456789abcdef0123456789abcdef/keep' || { fail S5 "retained staging fixture failed"; return; }
+  call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-staging","is_dir":true}'
+  job=$(json_string job_id "$HTTP_BODY")
+  [ "$HTTP_CODE" = "202" ] && wait_job "$TOKEN" "$job" && [ "$JOB_STATE" = error ] && printf '%s' "$JOB_BODY" | grep -q 'directory contains hidden staging' && container_sh 'test "$(cat /shares/dst/s5-staging/.smbwebclient-copy-0123456789abcdef0123456789abcdef/keep)" = keep && rm /shares/dst/s5-staging/.smbwebclient-copy-0123456789abcdef0123456789abcdef/keep && rmdir /shares/dst/s5-staging/.smbwebclient-copy-0123456789abcdef0123456789abcdef /shares/dst/s5-staging' || { fail S5 "retained staging not safely reported"; return; }
   # A server-side symlink may be hidden by follow symlinks=no; the target must survive.
   container_sh 'mkdir /shares/dst/s5-links /shares/dst/s5-important && chmod 0777 /shares/dst/s5-links /shares/dst/s5-important && printf keep > /shares/dst/s5-important/keep && ln -s ../s5-important /shares/dst/s5-links/link' || { fail S5 "directory symlink fixture failed"; return; }
   call POST /api/delete "$TOKEN" '{"share":"dst","path":"s5-links","is_dir":true}'
