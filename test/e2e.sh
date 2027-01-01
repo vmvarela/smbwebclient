@@ -988,6 +988,29 @@ s9_transport() {
   pass S9 "unsigned guest rejected; encrypted share verified; lockout enforced"
 }
 
+s10_discover_intent() {
+  local args=(-sS --noproxy '*' --max-time 10 -w '%{http_code}' "$BASE/api/discover")
+  local intent=(-H 'X-SMBWebClient-Discover: 1')
+  [ "$(curl "${args[@]}" -o /dev/null)" = 403 ] &&
+    [ "$(curl "${args[@]}" -o /dev/null -H 'X-SMBWebClient-Discover: 0')" = 403 ] &&
+    [ "$(curl "${args[@]}" -o /dev/null "${intent[@]}" -H 'Origin: https://example.invalid')" = 403 ] &&
+    [ "$(curl "${args[@]}" -o /dev/null "${intent[@]}" -H 'Host: example.invalid')" = 403 ] &&
+    [ "$(curl "${args[@]}" -o /dev/null -X OPTIONS -H 'Origin: https://example.invalid' -H 'Access-Control-Request-Method: GET' -H 'Access-Control-Request-Headers: x-smbwebclient-discover')" = 403 ] ||
+    { fail S10 "discovery request without local intent accepted"; return; }
+  # Both requests start inside the cooldown; exactly one may discover.
+  curl "${args[@]}" "${intent[@]}" -o "$TMP/discover-a" >"$TMP/discover-code-a" &
+  local first=$! second
+  curl "${args[@]}" "${intent[@]}" -o "$TMP/discover-b" >"$TMP/discover-code-b" &
+  second=$!
+  wait "$first" && wait "$second" || { fail S10 "local discovery failed"; return; }
+  case "$(cat "$TMP/discover-code-a") $(cat "$TMP/discover-code-b")" in
+    "200 429") grep -q '"servers":\[' "$TMP/discover-a" || { fail S10 "invalid discovery result"; return; } ;;
+    "429 200") grep -q '"servers":\[' "$TMP/discover-b" || { fail S10 "invalid discovery result"; return; } ;;
+    *) fail S10 "local discovery or cooldown failed"; return ;;
+  esac
+  pass S10 "discovery intent, origin, host and cooldown"
+}
+
 s8_slow_idle() {
   if [ "${SMBWEBCLIENT_E2E_SLOW:-0}" != "1" ]; then
     skip S8 "definir SMBWEBCLIENT_E2E_SLOW=1 para ejecutar"
@@ -1033,6 +1056,7 @@ s6_trash_isolation
 s7_legacy_trash_preserved
 s8_slow_idle
 s9_transport
+s10_discover_intent
 
 echo "SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
 if [ "$FAIL_COUNT" != "0" ]; then

@@ -1085,8 +1085,8 @@ fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
 
 fn handleDiscover(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator) !void {
     if (req.head.method != .GET) return respondError(req, alloc, .bad_request, "bad request");
-    // Unauthenticated like /api/login, but behind the same Host/Origin gate in
-    // route(); the cooldown keeps a local caller from scanning non-stop.
+    if (!std.mem.eql(u8, requestHeader(req, "x-smbwebclient-discover") orelse "", "1"))
+        return respondError(req, alloc, .forbidden, "forbidden");
     if (!tryClaimDiscover(io)) return respondError(req, alloc, .too_many_requests, "too many requests");
     const servers = discover.discover(alloc, io, 4_000) catch
         return respondError(req, alloc, .bad_gateway, "request failed");

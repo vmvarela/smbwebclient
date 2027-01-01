@@ -2633,7 +2633,7 @@
     discoverErrorText = '';
     renderDiscover();
     try {
-      const data = await fetchJson('/api/discover');
+      const data = await fetchJson('/api/discover', { headers: { 'X-SMBWebClient-Discover': '1' } });
       discoveredServers = (data && Array.isArray(data.servers) ? data.servers : [])
         .filter((s) => s && typeof s.address === 'string' && s.address.trim())
         .map((s) => ({
