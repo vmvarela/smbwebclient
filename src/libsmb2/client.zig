@@ -23,7 +23,6 @@ pub fn deinitNetwork() void {
 // Manual bindings for the pinned libsmb2 sync API (mirrors include/smb2/*.h).
 pub const Context = opaque {};
 pub const Fh = opaque {};
-const Dir = opaque {};
 
 pub const Stat64 = extern struct {
     smb2_type: u32,
@@ -40,11 +39,6 @@ pub const Stat64 = extern struct {
     smb2_btime_nsec: u64,
     smb2_attributes: u32,
     smb2_reparse_tag: u32,
-};
-
-const DirEnt = extern struct {
-    name: [*:0]const u8,
-    st: Stat64,
 };
 
 const ShareInfo1 = extern struct {
@@ -72,9 +66,6 @@ pub extern "c" fn smb2_connect_share(ctx: *Context, server: [*:0]const u8, share
 pub extern "c" fn smb2_disconnect_share(ctx: *Context) c_int;
 pub extern "c" fn smb2_share_enum_sync(ctx: *Context, level: c_int) ?*ShareEnumReply;
 pub extern "c" fn smb2_free_data(ctx: *Context, ptr: *anyopaque) void;
-pub extern "c" fn smb2_opendir(ctx: *Context, path: [*:0]const u8) ?*Dir;
-pub extern "c" fn smb2_readdir(ctx: *Context, dir: *Dir) ?*DirEnt;
-pub extern "c" fn smb2_closedir(ctx: *Context, dir: *Dir) void;
 pub extern "c" fn smb2_open(ctx: *Context, path: [*:0]const u8, flags: c_int) ?*Fh;
 pub extern "c" fn smb2_close(ctx: *Context, fh: *Fh) c_int;
 pub extern "c" fn smb2_fsync(ctx: *Context, fh: *Fh) c_int;

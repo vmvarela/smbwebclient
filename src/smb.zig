@@ -217,12 +217,12 @@ const DirectoryBudget = struct {
     entries: usize,
     names: usize = 4 * 1024 * 1024,
 };
-const RemoteEntry = struct { value: Entry, reparse: bool };
-
 const DirectoryReader = struct {
     allocator: std.mem.Allocator,
     budget: *DirectoryBudget,
-    entries: std.ArrayList(RemoteEntry) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
+    progress: ?*Progress = null,
+    root: bool = false,
     err: ?Error = null,
     dot: bool = false,
     dotdot: bool = false,
@@ -248,15 +248,17 @@ const DirectoryReader = struct {
         self.budget.entries -= 1;
         self.budget.names -= name.len;
         const reparse = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (self.root and std.ascii.eqlIgnoreCase(name, trash_dir)) return;
+        if (isTempName(name) or isCopyTempName(name) or (self.progress != null and reparse)) {
+            if (self.progress) |p| _ = p.files_skipped.fetchAdd(1, .monotonic);
+            return;
+        }
         const directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 and !(reparse and (tag == 0 or (tag & 0x20000000) != 0));
-        try self.entries.append(self.allocator, .{
-            .value = .{ .name = try self.allocator.dupe(u8, name), .is_dir = directory, .size = size, .mtime = saturateMtime(mtime) },
-            .reparse = reparse,
-        });
+        try self.entries.append(self.allocator, .{ .name = try self.allocator.dupe(u8, name), .is_dir = directory, .size = size, .mtime = saturateMtime(mtime) });
     }
 };
 
-fn readDirectory(ctx: *?*lib.Context, allocator: std.mem.Allocator, path: []const u8, budget: *DirectoryBudget, cancel: ?*const std.atomic.Value(bool)) Error![]RemoteEntry {
+fn readDirectory(ctx: *?*lib.Context, allocator: std.mem.Allocator, path: []const u8, budget: *DirectoryBudget, cancel: ?*const std.atomic.Value(bool), progress: ?*Progress) Error![]Entry {
     const z = try lib.dupZ(allocator, path);
     var fh: ?*lib.Fh = null;
     const opened = lib.smbwebclient_list_open(ctx, z.ptr, &fh);
@@ -264,7 +266,7 @@ fn readDirectory(ctx: *?*lib.Context, allocator: std.mem.Allocator, path: []cons
     defer if (ctx.*) |c| {
         _ = lib.smb2_close(c, fh.?);
     };
-    var reader: DirectoryReader = .{ .allocator = allocator, .budget = budget };
+    var reader: DirectoryReader = .{ .allocator = allocator, .budget = budget, .progress = progress, .root = path.len == 0 };
     errdefer reader.entries.deinit(allocator);
     var first = true;
     while (true) {
@@ -286,16 +288,7 @@ pub fn list(allocator: std.mem.Allocator, creds: Creds, share: []const u8, path:
     var ctx: ?*lib.Context = conn.ctx;
     defer closeContext(ctx);
     var budget: DirectoryBudget = .{ .entries = MAX_LIST_ENTRIES };
-    const children = try readDirectory(&ctx, allocator, cpath, &budget, null);
-    var entries: std.ArrayList(Entry) = .empty;
-    errdefer entries.deinit(allocator);
-    for (children) |child| {
-        const name = child.value.name;
-        if (isTempName(name) or isCopyTempName(name)) continue;
-        if (cpath.len == 0 and std.ascii.eqlIgnoreCase(name, trash_dir)) continue;
-        try entries.append(allocator, child.value);
-    }
-    return entries.toOwnedSlice(allocator);
+    return readDirectory(&ctx, allocator, cpath, &budget, null, null);
 }
 
 pub const DownloadFile = struct {
@@ -1175,22 +1168,11 @@ const TreeWalk = struct {
 
         if (info.is_dir) {
             try self.plan.append(self.arena, .{ .kind = .dir, .src = src_cp, .dst = dst_cp });
-            const children = readDirectory(self.src, self.arena, src_cp, &self.budget, self.cancel) catch |err|
+            const children = readDirectory(self.src, self.arena, src_cp, &self.budget, self.cancel, self.progress) catch |err|
                 return if (err == error.DirectoryListingTooLarge) error.DirectoryTooLarge else err;
             for (children) |child| {
                 try checkCancel(self.cancel);
-                const name = child.value.name;
-                if (src_cp.len == 0 and std.ascii.eqlIgnoreCase(name, trash_dir)) continue;
-                if (isTempName(name) or isCopyTempName(name)) {
-                    _ = self.progress.files_skipped.fetchAdd(1, .monotonic);
-                    continue;
-                }
-                // Reparse points are skipped without stat/opendir (some
-                // servers fail path stat with STATUS_PATH_NOT_COVERED).
-                if (child.reparse) {
-                    _ = self.progress.files_skipped.fetchAdd(1, .monotonic);
-                    continue;
-                }
+                const name = child.name;
                 if (!validNewName(name)) return error.InvalidPath;
                 const child_src = try joinRel(self.arena, src_cp, name);
                 const child_dst = try joinRel(self.arena, dst_cp, name);
