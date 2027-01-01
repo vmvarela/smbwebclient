@@ -499,9 +499,9 @@ jobs:
           TAG: ${{ needs.assemble.outputs.tag }}
         run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
 
-  # ── Distribution channels (stable tags only) ────────────────────────
-  # Every job below skips with a notice on prerelease tags and when its
-  # secret/variable is absent; it never fails for a missing secret.
+  # ── Stable-only distribution channels ────────────────────────
+  # These jobs skip with a notice on prerelease tags and when their
+  # secret/variable is absent; they never fail for a missing secret.
 
   update-homebrew:
     name: Update Homebrew tap
@@ -789,7 +789,7 @@ jobs:
       # Requires catalog/smbwebclient.json in vmvarela/package-distribution.
       # Bump the pin below to the merge commit that adds that catalog entry
       # before enabling NPM_TRUSTED_PUBLISHING.
-      - uses: vmvarela/package-distribution/.github/actions/prepare-native@3fbbc316067e4270384212991b9024375c2ddc69
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@b88ea751dad53e82dac24a47f1b062ace0a37413
         if: steps.gate.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1032,7 +1032,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: vmvarela/package-distribution/.github/actions/prepare-native@3fbbc316067e4270384212991b9024375c2ddc69
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@b88ea751dad53e82dac24a47f1b062ace0a37413
         if: steps.gate.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1067,7 +1067,7 @@ jobs:
 
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
-  # ── OCI image on GHCR (stable tags, opt-in) ───────────────────────────
+  # ── OCI image on GHCR (stable/testing, opt-in) ───────────────────────────
   # The image entrypoint is the binary itself with no arguments, which
   # serves on loopback inside the container: run it with host networking
   # (`docker run --network host`) until the binary gains an explicit bind
@@ -1075,7 +1075,7 @@ jobs:
   publish-oci:
     name: Publish OCI image (amd64/arm64)
     needs: [assemble, publish]
-    if: ${{ github.event_name == 'push' && needs.assemble.outputs.skip == 'false' && needs.assemble.outputs.prerelease != 'true' && vars.OCI_PUBLISHING == 'true' }}
+    if: ${{ github.event_name == 'push' && needs.assemble.outputs.skip == 'false' && vars.OCI_PUBLISHING == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1085,12 +1085,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: vmvarela/package-distribution/.github/actions/prepare-native@3fbbc316067e4270384212991b9024375c2ddc69
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@b88ea751dad53e82dac24a47f1b062ace0a37413
         env:
           GH_TOKEN: ${{ github.token }}
         with:
           project: smbwebclient
           channel: oci
-          version: ${{ github.ref_name }}
+          version: ${{ needs.assemble.outputs.tag }}
           out: oci-context
           publish-oci: 'true'

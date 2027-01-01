@@ -39,7 +39,8 @@ Workflow: [Zig Release](../.github/workflows/release.yml).
    tag. The checksums job regenerates the manifest over all assets.
    Publish checks the exact asset names and SHA-256 hashes before
    making the draft public.
-4. Distribution runs after the stable release is public. Re-running a
+4. Distribution runs after the GitHub release is public. Only OCI accepts
+   the testing track; other channels remain stable-only. Re-running a
    failed draft is allowed; an already published version or a tag
    pointing to a different commit is never overwritten.
 
@@ -61,8 +62,9 @@ or disabled variables skip the corresponding publisher.
 The shared `package-distribution` actions read the catalog at a pinned
 commit. Update the pin only after reviewing the catalog and successful
 shared CI. Native package generation must verify all configured release
-assets. OCI runs the loopback server and requires host networking; it
-does not expose a listening interface automatically.
+assets. The shared catalog enables OCI testing releases with their exact
+version tag; only a stable release can update `latest`. OCI requires host
+networking because the server listens on loopback.
 
 ## Verifying a download
 
