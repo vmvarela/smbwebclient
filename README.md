@@ -28,10 +28,11 @@ The full release layout (34 files) also includes the application objects
 `LICENSE`, `LICENCE-LGPL-2.1.txt`, `NOTICE-LGPL.txt`, `RELINK.md`,
 `libsmb2-source.tar.gz`, the gzipped man page `smbwebclient.1.gz`
 (generated from `man/smbwebclient.1.scd` with `scdoc`) and `sha256sums.txt`
-(checksums of the staged files, not of the distribution packages).
+(checksums of all published release assets, including stable Linux packages,
+except the checksum file itself).
 
 ```bash
-# Verify the staged files (macOS / Linux)
+# Verify the downloaded executable (Linux)
 grep '  smbwebclient-x86_64-linux$' sha256sums.txt | sha256sum -c -
 # macOS: use shasum -a 256 -c - and the matching filename
 ```

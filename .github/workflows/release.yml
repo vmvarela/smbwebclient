@@ -789,7 +789,7 @@ jobs:
       # Requires catalog/smbwebclient.json in vmvarela/package-distribution.
       # Bump the pin below to the merge commit that adds that catalog entry
       # before enabling NPM_TRUSTED_PUBLISHING.
-      - uses: vmvarela/package-distribution/.github/actions/prepare-native@5a83c2999214a763cd70ce95457840f8ab261647
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@3fbbc316067e4270384212991b9024375c2ddc69
         if: steps.gate.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1032,7 +1032,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: vmvarela/package-distribution/.github/actions/prepare-native@5a83c2999214a763cd70ce95457840f8ab261647
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@3fbbc316067e4270384212991b9024375c2ddc69
         if: steps.gate.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1085,7 +1085,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: vmvarela/package-distribution/.github/actions/prepare-native@5a83c2999214a763cd70ce95457840f8ab261647
+      - uses: vmvarela/package-distribution/.github/actions/prepare-native@3fbbc316067e4270384212991b9024375c2ddc69
         env:
           GH_TOKEN: ${{ github.token }}
         with:

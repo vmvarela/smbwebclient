@@ -102,7 +102,7 @@ jobs:
       # changes; the pinned catalog is read from that repository, not this
       # checkout.
       - name: Test PyPI wheel installation
-        uses: vmvarela/package-distribution/.github/actions/smoke-wheel@5a83c2999214a763cd70ce95457840f8ab261647
+        uses: vmvarela/package-distribution/.github/actions/smoke-wheel@3fbbc316067e4270384212991b9024375c2ddc69
         with:
           project: smbwebclient
           binary: ${{ runner.os == 'Windows' && 'zig-out/bin/smbwebclient.exe' || 'zig-out/bin/smbwebclient' }}
