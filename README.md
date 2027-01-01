@@ -78,6 +78,29 @@ libsmb2 automatically uses SMB3 encryption when the server or share requires it.
 For confidentiality, configure the SMB server/share to require encryption;
 smbwebclient does not expose a client-side mandatory-encryption switch.
 
+### Browsing shares
+
+Use **+** to open the current folder in another tab. Right-click a folder to
+open it in a new tab or pin it to Quick access. Tabs keep separate navigation
+histories and search filters. Tabs and pins are cleared on logout or reload.
+The browser remembers the choice of Details or Large icons.
+
+Click the empty area of the address bar to edit a path. Enter a path from
+the share root or a UNC path such as `\\NAS.local\Projects\Design` on the
+connected server. Search filters only the current listing.
+
+| Shortcut | Action |
+| --- | --- |
+| Alt + Left / Right / Up | Go back, forward or up one level |
+| Alt + D | Edit the address |
+| F3 or Ctrl + F | Search the current listing |
+| F5 | Refresh the listing |
+| Arrows, Home, End | Move within the listing. Hold Shift to extend selection |
+| F2 | Rename the selected item. Enter confirms and Escape cancels |
+| Ctrl + Shift + N | Create a folder |
+
+Some browsers reserve shortcuts for their own controls.
+
 Downloads use the browser’s native download manager without buffering the
 whole file in JavaScript. Cancel downloads there; download errors open in a
 separate tab rather than replacing the file browser.
@@ -159,6 +182,7 @@ Tests and release tooling:
 
 ```bash
 zig build test --summary all       # unit tests
+python3 test/explorer.py           # offline UI test (Python Playwright + Chromium)
 ./packaging/release-local.sh       # local multi-target release build into dist/
 ./test/relink-lgpl.sh              # LGPL relink check (needs dist/ from above)
 ./test/e2e.sh                      # end-to-end suite (needs Docker for Samba)
