@@ -3,6 +3,23 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+extern "c" fn smbwebclient_winsock_init() c_int;
+extern "c" fn smbwebclient_winsock_cleanup() void;
+
+pub fn initNetwork() !void {
+    if (builtin.os.tag == .windows) {
+        const rc = smbwebclient_winsock_init();
+        if (rc != 0) {
+            std.debug.print("Winsock initialization failed: {d}\n", .{rc});
+            return error.WinsockUnavailable;
+        }
+    }
+}
+
+pub fn deinitNetwork() void {
+    if (builtin.os.tag == .windows) smbwebclient_winsock_cleanup();
+}
+
 // Manual bindings for the pinned libsmb2 sync API (mirrors include/smb2/*.h).
 pub const Context = opaque {};
 pub const Fh = opaque {};

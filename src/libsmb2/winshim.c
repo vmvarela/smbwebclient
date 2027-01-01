@@ -11,9 +11,24 @@
 #include <stddef.h>
 
 struct iovec {
+    unsigned long iov_len;
     void *iov_base;
-    size_t iov_len;
 };
+
+int smbwebclient_winsock_init(void) {
+    WSADATA data;
+    int rc = WSAStartup(MAKEWORD(2, 2), &data);
+    if (rc != 0) return rc;
+    if (data.wVersion != MAKEWORD(2, 2)) {
+        WSACleanup();
+        return WSAVERNOTSUPPORTED;
+    }
+    return 0;
+}
+
+void smbwebclient_winsock_cleanup(void) {
+    WSACleanup();
+}
 
 void smbwebclient_random_buf(void *buf, size_t len) {
     if (len == 0) return;
