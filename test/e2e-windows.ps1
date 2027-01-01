@@ -7,7 +7,7 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'
 $tag = [guid]::NewGuid().ToString('N').Substring(0, 10)
 $root = Join-Path $env:RUNNER_TEMP "smb-e2e-$tag"
 $data = Join-Path $root 'share'
-$outside = Join-Path $root 'outside'
+$outside = Join-Path $data 'important'
 $share = "sw$tag"
 $alice = "swa$tag"
 $bob = "swb$tag"
@@ -17,7 +17,10 @@ $createdUsers = @()
 $firewall = "smb-e2e-$tag"
 $server = $transfer = $null
 $shared = $ruleCreated = $false
-$port = 20000 + (Get-Random -Maximum 20000)
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = $listener.LocalEndpoint.Port
+$listener.Stop()
 $base = "http://127.0.0.1:$port"
 $token = $null
 
@@ -66,10 +69,8 @@ function SetPrivateAcl($Path, $Users) {
 try {
     # Never open an inbound firewall exception. Block non-loopback SMB for
     # the test, even if the runner image has an existing allow rule.
-    $interfaces = @(Get-NetAdapter | Select-Object -ExpandProperty Name)
-    Require ($interfaces.Count -gt 0) 'No network adapters found'
     $rule = @{ Name = $firewall; DisplayName = $firewall; Direction = 'Inbound'; Action = 'Block'
-        Protocol = 'TCP'; LocalPort = @(139,445); InterfaceAlias = $interfaces }
+        Protocol = 'TCP'; LocalPort = @(139,445) }
     New-NetFirewallRule @rule | Out-Null
     $ruleCreated = $true
     Start-Service LanmanServer
@@ -125,8 +126,13 @@ try {
     $transfer = Start-Process curl.exe -PassThru -ArgumentList $curlArgs -RedirectStandardOutput "$root/upload.out" -RedirectStandardError "$root/upload.err"
     $session = $null
     while (-not $transfer.HasExited) {
-        $session = Get-SmbSession | Where-Object ClientUserName -eq $accounts[0] | Select-Object -First 1
-        if ($session) { break }
+        $open = Get-SmbOpenFile | Where-Object {
+            $_.ClientUserName -eq $accounts[0] -and $_.Path -like "$data\.smbwebclient-tmp-*"
+        } | Select-Object -First 1
+        if ($open) {
+            $session = Get-SmbSession -SessionId $open.SessionId -ErrorAction SilentlyContinue
+            if ($session) { break }
+        }
         Start-Sleep -Milliseconds 100
     }
     $transfer.WaitForExit()
@@ -168,6 +174,13 @@ try {
     AssertHash "$data/tree/keep.bin" $hash
     Require (Test-Path "$data/tree/empty" -PathType Container) 'Empty directory lost'
     Write-Host 'PASS recoverable directory without legacy share override'
+    WaitState (Api POST copy 202 @{ from_share = $share; from_path = 'tree'; to_share = $share; to_path = 'copied-tree' }).job_id done
+    AssertHash "$data/copied-tree/keep.bin" $hash
+    Require (Test-Path "$data/copied-tree/empty" -PathType Container) 'Empty directory lost during copy'
+    AssertHash "$data/tree/keep.bin" $hash
+    $null = Api POST rename 200 @{ share = $share; from = 'copied-tree'; to = 'renamed-tree' }
+    AssertHash "$data/renamed-tree/keep.bin" $hash
+    Write-Host 'PASS directory copy and rename'
 
     New-Item -ItemType Directory -Path "$data/private" | Out-Null
     SetPrivateAcl "$data/private" @($accounts[0])
@@ -185,7 +198,12 @@ try {
     $null = Api POST delete 409 @{ share = $share; path = 'ads.bin' }
     AssertHash "$data/ads.bin" $hash
     Require ((Get-Content -LiteralPath "$data/ads.bin" -Stream extra -Raw) -eq 'alternate') 'Named stream lost'
+    SetPrivateAcl $outside @($accounts[0])
     Copy-Item $payload "$outside/keep.bin"
+    # The target is writable by the deleting user, within the same share but
+    # outside the tree being deleted. An ACL denial must not mask a link bug.
+    $null = Api POST mkdir 200 @{ share = $share; path = 'important/modify-proof' }
+    Require (Test-Path "$outside/modify-proof") 'Junction target is not writable'
     New-Item -ItemType Directory -Path "$data/links" | Out-Null
     New-Item -ItemType Junction -Path "$data/links/junction" -Target $outside | Out-Null
     WaitState (Api POST delete 202 @{ share = $share; path = 'links'; is_dir = $true }).job_id error
@@ -196,6 +214,18 @@ try {
     $null = Api POST logout 200 @{}
     $null = Api GET "list?share=$share" 401
     Write-Host 'PASS logout'
+} catch {
+    foreach ($log in @('server.err','upload.err')) {
+        if (Test-Path "$root/$log") {
+            $summary = Get-Content -LiteralPath "$root/$log" -Tail 30 | Out-String
+            foreach ($secret in @($password.Values) + @($token, $ownerToken)) {
+                if ($secret) { $summary = $summary.Replace($secret, '[redacted]') }
+            }
+            Write-Host "${log} diagnostics:"
+            Write-Host $summary
+        }
+    }
+    throw
 } finally {
     if ($transfer -and -not $transfer.HasExited) { Stop-Process -Id $transfer.Id -Force }
     if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
