@@ -642,6 +642,13 @@ s3_cancel_dir() {
     fi
     container_sh 'stage=$(find /shares/dst -maxdepth 1 -type d -name ".smbwebclient-copy-*" -print -quit); test ! -e /shares/dst/s3-adversarial-cancel && test ! -e /shares/dst/s3-adversarial-verify && test "$(cat /shares/dst/s3-important/keep)" = keep && test "$(cat "$stage/foreign.txt")" = foreign && test -L "$stage/foreign-link" && rm "$stage/foreign.txt" "$stage/foreign-link" && rmdir "$stage"' || { fail S3 "copy cleanup lost foreign content or retained owned files"; return; }
   done
+  # A child added after rename must not be reported as a verified copy.
+  container_sh 'for n in $(seq 1 2000); do if [ -d /shares/dst/s3-published ]; then printf foreign > /shares/dst/s3-published/foreign.txt; exit; fi; sleep 0.02; done; exit 1' &
+  injector=$!
+  start_copy src s3-src dst s3-published
+  [ "$COPY_CODE" = "202" ] && [ -n "$COPY_ID" ] && wait "$injector" || { fail S3 "publication fixture failed"; return; }
+  wait_job "$TOKEN" "$COPY_ID" 120 && [ "$JOB_STATE" = "error" ] && printf '%s' "$JOB_BODY" | grep -q 'copy publication could not be verified' || { fail S3 "unverified publication reported success"; return; }
+  container_sh 'test "$(cat /shares/dst/s3-published/foreign.txt)" = foreign && cmp /shares/src/s3-src/f01.bin /shares/dst/s3-published/f01.bin' || { fail S3 "published or source content lost"; return; }
   # The limit is checked before any staging object is created (root + 10,000 files).
   container_sh 'mkdir /shares/src/s3-limit && cd /shares/src/s3-limit && seq 1 10000 | xargs touch' || { fail S3 "directory limit fixture failed"; return; }
   start_copy src s3-limit dst s3-limit
