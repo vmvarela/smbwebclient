@@ -1057,6 +1057,7 @@ fn handleLogin(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocat
     defer if (body_req.password.len > 0) zeroize(@constCast(body_req.password));
 
     if (body_req.server.len == 0 or body_req.server.len > 1024 or hasControl(body_req.server) or
+        !std.unicode.utf8ValidateSlice(body_req.user) or !std.unicode.utf8ValidateSlice(body_req.domain) or
         std.mem.indexOfScalar(u8, body_req.user, 0) != null or
         std.mem.indexOfScalar(u8, body_req.domain, 0) != null or
         std.mem.indexOfScalar(u8, body_req.password, 0) != null)
@@ -1255,9 +1256,8 @@ fn formatIsoUtc(alloc: std.mem.Allocator, epoch_secs: i64) ![]u8 {
 }
 
 fn deletedByField(alloc: std.mem.Allocator, creds: *const Creds) ![]u8 {
-    if (creds.domain.len == 0) return smb.sanitizeUtf8(alloc, creds.user) catch error.OutOfMemory;
-    const raw = try std.fmt.allocPrint(alloc, "{s}\\{s}", .{ creds.domain, creds.user });
-    return smb.sanitizeUtf8(alloc, raw) catch error.OutOfMemory;
+    if (creds.domain.len == 0) return alloc.dupe(u8, creds.user);
+    return std.fmt.allocPrint(alloc, "{s}\\{s}", .{ creds.domain, creds.user });
 }
 
 fn handleUpload(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocator, query: []const u8) !void {
