@@ -40,7 +40,7 @@
       loading: 'Cargando…',
       ready: 'Listo',
       itemsCount: '{count} elementos',
-      downloading: 'Descargando {name}…',
+      downloadRequested: 'Descarga solicitada: {name}',
       genericError: 'Error {status}. Inténtalo de nuevo.',
       networkError: 'Sin conexión con el servidor. Comprueba tu red e inténtalo de nuevo.',
       sessionExpired: 'Tu sesión ha caducado. Vuelve a iniciar sesión.',
@@ -180,7 +180,7 @@
       loading: 'Loading…',
       ready: 'Ready',
       itemsCount: '{count} items',
-      downloading: 'Downloading {name}…',
+      downloadRequested: 'Download requested: {name}',
       genericError: 'Error {status}. Please try again.',
       networkError: 'Cannot reach the server. Check your network and try again.',
       sessionExpired: 'Your session has expired. Please sign in again.',
@@ -1188,57 +1188,29 @@
     await loadList();
   }
 
-  async function downloadEntry(entry, entryPath) {
-    if (busy) return;
-    const gen = sessionGen;
-    const genToken = token;
-    setBusy(true);
-    setStatus(t('downloading', { name: entry.name }));
-    try {
-      const qs =
-        '?share=' + encodeURIComponent(current.share) +
-        '&path=' + encodeURIComponent(entryPath);
-      let res;
-      try {
-        res = await fetch('/api/download' + qs, {
-          headers: { Authorization: 'Bearer ' + genToken }
-        });
-      } catch (e) {
-        if (gen !== sessionGen) return;
-        setStatus(t('networkError'), true);
-        return;
-      }
-      if (gen !== sessionGen) return;
-      if (!res.ok) {
-        let msg = '';
-        try {
-          const data = await res.json();
-          if (data && typeof data.error === 'string' && data.error.trim()) msg = data.error;
-        } catch (e) { /* non-JSON error body: show the generic message */ }
-        if (gen !== sessionGen) return;
-        if (res.status === 401) expireSession(msg || t('sessionExpired'));
-        else setStatus(msg || t('genericError', { status: res.status }), true);
-        return;
-      }
-      const blob = await res.blob();
-      if (gen !== sessionGen) return;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = entry.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      // Deferred revoke: revoking right after click() cancels the download in Chrome.
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      setStatus(t('ready'));
-    } finally {
-      if (gen === sessionGen) setBusy(false);
+  function downloadEntry(entry, entryPath) {
+    if (busy || !token) return;
+    // A native POST download streams to the browser's download manager.
+    const form = document.createElement('form');
+    form.method = 'POST';
+    form.action = '/api/download';
+    form.target = '_blank';
+    form.rel = 'noopener';
+    for (const [name, value] of Object.entries({ token, share: current.share, path: entryPath })) {
+      const field = document.createElement('input');
+      field.type = 'hidden';
+      field.name = name;
+      field.value = value;
+      form.appendChild(field);
     }
+    document.body.appendChild(form);
+    form.submit();
+    form.remove();
+    setStatus(t('downloadRequested', { name: entry.name }));
   }
 
   /* ── File actions & trash (pass 2) ──
-     All POSTs are JSON via postJson (Bearer added by fetchJson); 401 ->
+     File action POSTs are JSON via postJson (Bearer added by fetchJson); 401 ->
      expireSession via handleApiError, 409 -> localized copy in fetchJson. */
   const MAX_UPLOAD = 512 * 1024 * 1024;
 
