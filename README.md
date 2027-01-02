@@ -92,6 +92,16 @@ and Right to switch tabs or Delete to close it. Tabs keep separate navigation
 histories and search filters. Tabs and pins are cleared on logout or reload.
 The browser remembers the choice of Details or Large icons.
 
+Use the chevrons in the navigation pane to browse folders without changing
+the active tab. Each branch loads on demand and shows up to 100 more folders
+at a time. Use Left and Right to collapse or expand a branch and Up and Down
+to move between folders. Enter opens a folder and middle-click opens it in
+a new tab. On narrow screens, open the pane with the button next to Back.
+
+When the file list has focus, type the first letters of a name to select it.
+Repeat a single letter to cycle through matches. Going back or up to the
+parent folder selects the folder you just left.
+
 Click the empty area of the address bar to edit a path. Enter a path from
 the share root or a UNC path such as `\\NAS.local\Projects\Design` on the
 connected server. Use the same hostname or IP address as at login, including
@@ -108,7 +118,7 @@ the current listing.
 | F5 | Refresh the listing |
 | Arrows, Home, End | Move within the listing. Hold Shift to extend selection |
 | F2 | Rename the selected item. Enter confirms and Escape cancels |
-| Ctrl + Shift + N | Create a folder |
+| Ctrl + Shift + N | Name a new folder in place. Enter creates it and Escape cancels |
 
 Some browsers reserve shortcuts for their own controls.
 
