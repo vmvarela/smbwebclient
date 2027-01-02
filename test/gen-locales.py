@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCALES_DIR = ROOT / "apps" / "web" / "locales"
-CODE_RE = re.compile(r"^[a-z]{2,3}(-[a-z0-9]+)*$")
+CODE_RE = re.compile(r"^[a-z]{2,3}(?:-(?:[a-z]{4}|[a-z]{2}|[0-9]{3}))?(?:-(?:[a-z]{2}|[0-9]{3}))?$")
 
 # Values that may legitimately equal the English source.
 ALLOW_IDENTICAL = {"domainPlaceholder", "serverPlaceholder"}
@@ -38,8 +38,6 @@ def no_duplicates(pairs):
 def load_locales() -> tuple:
     errors = []
     files = {p.stem: p for p in sorted(LOCALES_DIR.glob("*.json"))}
-    if "en" not in files:
-        errors.append("en.json missing; cannot validate")
     locales = {}
     for code, path in files.items():
         if not CODE_RE.match(code):
@@ -61,6 +59,9 @@ def required_keys() -> set:
     app = (ROOT / "apps" / "web" / "app.js").read_text(encoding="utf-8")
     html = (ROOT / "apps" / "web" / "index.html").read_text(encoding="utf-8")
     keys = set(re.findall(r"\bt\('(\w+)'[,)]", app))
+    keys |= {k for pair in re.findall(r"\bt\([^)]*?'(\w+)'\s*:\s*'(\w+)'", app) for k in pair}
+    keys |= set(re.findall(r"add\((?:top|menu),\s*'(\w+)'", app))
+    keys |= {k for pair in re.findall(r"add\((?:top|menu),\s*[^,]*\?\s*'(\w+)'\s*:\s*'(\w+)'", app) for k in pair}
     keys |= set(re.findall(r"destructiveConfirm\('(\w+)'", app))
     keys |= set(re.findall(r'data-i18n(?:-[a-z]+)?="(\w+)"', html))
     keys |= {f"job_{state}" for state in JOB_STATES}

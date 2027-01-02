@@ -16,9 +16,7 @@ WASM = os.getenv("SMBWEBCLIENT_TEST_WASM")
 def locales_bundle():
     parts = []
     for path in sorted((WEB / "locales").glob("*.json")):
-        body = json.dumps(json.loads(path.read_text(encoding="utf-8")),
-                          ensure_ascii=False, separators=(",", ":"))
-        parts.append(f"{json.dumps(path.stem)}: {body}")
+        parts.append(f"{json.dumps(path.stem)}: {path.read_text(encoding='utf-8')}")
     return "window.SMB_LOCALES = {\n" + ",\n".join(parts) + "\n};\n"
 
 

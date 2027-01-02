@@ -35,13 +35,15 @@ There is no registry to update: adding a language is adding one file.
 ## Language codes and Auto detection
 
 The set of locales is open: any `<code>.json` whose code matches
-`xx`/`xxx` with optional `-subtag`s (e.g. `pt` Portugal and `pt-br`
-Brazil, `zh` Simplified and `zh-tw` Traditional, `no` Norwegian
+`xx`/`xxx` with an optional script (`zh-hant`) and/or region
+(`pt-br`, `es-419`) subtag (`pt` Portugal and `pt-br` Brazil, `zh`
+Simplified and `zh-tw` Traditional, `no` Norwegian
 Bokmål) is picked up automatically.
 
 The default **Auto** mode resolves `navigator.languages` against the
 available codes: exact match first (`pt-BR` → `pt-br`), then script
-variants (`zh-Hant`/`zh-TW` → `zh-tw`, `nb`/`nn` → `no`), then
+variants (`zh-Hans` → `zh`, `zh-Hant`/`zh-TW`/`zh-HK`/`zh-MO` →
+`zh-tw`, `nb`/`nn` → `no`), then
 progressively stripped subtags (`es-ES` → `es`), then the next browser
 language, else English. Users can override with the language selector
 in the status bar.

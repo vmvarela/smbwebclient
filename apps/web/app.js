@@ -19,13 +19,13 @@
       const parts = tag.split('-');
       // Traditional-Chinese tags (zh-Hant-TW, zh-HK) must not fall back to
       // the Simplified 'zh' primary subtag.
-      if (parts[0] === 'zh' && (parts.includes('hant') || parts.includes('tw') || parts.includes('hk')) && hasLang('zh-tw')) return 'zh-tw';
+      if (parts[0] === 'zh' && parts.includes('hans') && hasLang('zh')) return 'zh';
+      if (parts[0] === 'zh' && (parts.includes('hant') || parts.includes('tw') || parts.includes('hk') || parts.includes('mo')) && hasLang('zh-tw')) return 'zh-tw';
       if ((parts[0] === 'nb' || parts[0] === 'nn') && hasLang('no')) return 'no';
       for (let n = parts.length - 1; n >= 1; n--) {
         const cand = parts.slice(0, n).join('-');
         if (hasLang(cand)) return cand;
       }
-      if (hasLang(parts[0])) return parts[0];
     }
     return hasLang('en') ? 'en' : (LANG_CODES[0] || 'en');
   }
@@ -33,7 +33,6 @@
   function savedLangPref() {
     try {
       const v = localStorage.getItem('smbweb-lang');
-      if (v === 'auto') return v;
       return hasLang(v) ? v : null;
     } catch (e) { return null; }
   }
@@ -57,14 +56,13 @@
   function destructiveConfirm(key, vars) {
     const template = t(key);
     if (template === key) return null;
-    const supplied = vars || {};
-    for (const k of Object.keys(supplied)) {
+    for (const k of Object.keys(vars)) {
       if (!template.includes('{' + k + '}')) return null;
     }
     for (const m of template.matchAll(/\{(\w+)\}/g)) {
-      if (!Object.prototype.hasOwnProperty.call(supplied, m[1])) return null;
+      if (!Object.prototype.hasOwnProperty.call(vars, m[1])) return null;
     }
-    return t(key, supplied);
+    return window.confirm(t(key, vars));
   }
 
 
@@ -221,16 +219,8 @@
 
   function fillLanguageOptions() {
     langSelect.textContent = '';
-    const auto = document.createElement('option');
-    auto.value = 'auto';
-    auto.textContent = 'Auto';
-    langSelect.append(auto);
-    for (const code of LANG_CODES) {
-      const o = document.createElement('option');
-      o.value = code;
-      o.textContent = (DICT[code] && DICT[code]._name) || code;
-      langSelect.append(o);
-    }
+    langSelect.add(new Option('Auto', 'auto'));
+    for (const code of LANG_CODES) langSelect.add(new Option((DICT[code] && DICT[code]._name) || code, code));
   }
 
   function applyI18n() {
@@ -1736,8 +1726,7 @@
     if (!entry) return;
     const { share, path } = current;
     if (entries.length > 1) {
-      const confirmText = destructiveConfirm('deleteManyConfirm', { count: entries.length });
-      if (!confirmText || !window.confirm(confirmText)) return;
+      if (!destructiveConfirm('deleteManyConfirm', { count: entries.length })) return;
       const gen = sessionGen;
       let error = '';
       for (const item of entries) {
@@ -1750,8 +1739,7 @@
       if (error && gen === sessionGen) setStatus(error, true);
       return;
     }
-    const confirmText = destructiveConfirm('deleteConfirm', { name: entry.name });
-    if (!confirmText || !window.confirm(confirmText)) return;
+    if (!destructiveConfirm('deleteConfirm', { name: entry.name })) return;
     if (await runPost('/api/delete', { share, path: joinPath(path, entry.name), is_dir: entry.is_dir })) {
       await loadList();
     }
@@ -2001,8 +1989,7 @@
 
   async function restoreEntry(entry, share) {
     if (busy || entry.incomplete) return;
-    const confirmText = destructiveConfirm('restoreConfirm', { name: entry.original_path });
-    if (!confirmText || !window.confirm(confirmText)) return;
+    if (!destructiveConfirm('restoreConfirm', { name: entry.original_path })) return;
     if (await runPost('/api/trash/restore', { share, id: entry.id, is_dir: entry.is_dir, original_path: entry.original_path })) {
       await loadList();
       await loadTrash();
@@ -2011,8 +1998,7 @@
 
   async function purgeEntry(entry, share) {
     if (busy) return;
-    const confirmText = destructiveConfirm('purgeConfirm', { name: entry.original_path });
-    if (!confirmText || !window.confirm(confirmText)) return;
+    if (!destructiveConfirm('purgeConfirm', { name: entry.original_path })) return;
     if (await runPost('/api/trash/purge', { share, id: entry.id })) {
       await loadTrash();
     }
@@ -2079,9 +2065,9 @@
     const dot = entry.is_dir || entry.name.endsWith('.') ? -1 : entry.name.lastIndexOf('.');
     let ext = dot > 0 ? entry.name.slice(dot) : '';
     let stem = dot > 0 ? entry.name.slice(0, dot) : entry.name;
+    let suffixWord = t('copySuffix');
+    while (suffixWord && new TextEncoder().encode(suffixWord).length > 200) suffixWord = [...suffixWord].slice(0, -1).join('');
     for (let i = 1; i <= names.size + 1; i++) {
-      let suffixWord = t('copySuffix');
-      while (suffixWord && new TextEncoder().encode(suffixWord).length > 200) suffixWord = [...suffixWord].slice(0, -1).join('');
       const suffix = ' - ' + suffixWord + (i > 1 ? ' (' + i + ')' : '');
       while ((stem || ext) && new TextEncoder().encode(stem + suffix + ext).length > 255) {
         if (stem) stem = [...stem].slice(0, -1).join('');
@@ -3320,7 +3306,6 @@
     renderDiscover();
     renderJobs();
     loginBtn.textContent = loginBtn.disabled ? t('connecting') : t('login');
-    if (wasmSettled && !wasmOk) showWasmNotice();
   });
 
   /* ── Boot ── */
