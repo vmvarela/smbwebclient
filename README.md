@@ -97,6 +97,8 @@ the active tab. Each branch loads on demand and shows up to 100 more folders
 at a time. Use Left and Right to collapse or expand a branch and Up and Down
 to move between folders. Enter opens a folder and middle-click opens it in
 a new tab. On narrow screens, open the pane with the button next to Back.
+Drag files or folders onto a navigation folder to move within a share or copy
+between shares; drag local files or folders there to upload them.
 
 When the file list has focus, type the first letters of a name to select it.
 Repeat a single letter to cycle through matches. Going back or up to the

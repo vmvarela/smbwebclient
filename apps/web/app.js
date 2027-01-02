@@ -954,18 +954,7 @@
     }
   }
 
-  // The main listing reloads after local edits. Discard changed folders
-  // elsewhere in the tree, including possible case-insensitive aliases.
-  function invalidateBranch(share, path) {
-    for (const branch of expanded.values()) {
-      if (branch.share === current.share && branch.path === current.path && viewMode === 'files') continue;
-      if (branch.share.toUpperCase() === share.toUpperCase() && branch.path.toUpperCase() === path.toUpperCase()) {
-        collapseBranch(branch.share, branch.path);
-        renderFolderTree();
-      }
-    }
-  }
-
+  // Refresh open branches, including possible case-insensitive aliases.
   function refreshBranches(share, path) {
     for (const [key, branch] of expanded) {
       if (branch.share.toUpperCase() !== share.toUpperCase() || branch.path.toUpperCase() !== path.toUpperCase()) continue;
@@ -1014,7 +1003,7 @@
       if (expanded.get(key) === branch) branchContents(share, path, entries);
     } catch (err) {
       if (expanded.get(key) !== branch) return;
-      expanded.delete(key);
+      collapseBranch(share, path);
       renderFolderTree();
       handleApiError(err);
     }
@@ -1730,6 +1719,7 @@
     }
     setBusy(true);
     const failedDirs = new Set();
+    const changedParents = new Set();
     let madeDirs = 0;
     for (const dir of mkdirs) {
       const parent = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
@@ -1740,7 +1730,7 @@
       }
       try {
         await postJson('/api/mkdir', { share: destShare, path: joinPath(destPath, dir) });
-        invalidateBranch(destShare, parentDir(joinPath(destPath, dir)));
+        changedParents.add(parentDir(joinPath(destPath, dir)));
         madeDirs++;
       } catch (err) {
         if (gen !== sessionGen || err?.stale) return;
@@ -1751,6 +1741,7 @@
         if (!fileDirs.has(dir)) failCount++;
       }
     }
+    for (const parent of changedParents) refreshBranches(destShare, parent);
     let okCount = 0;
     let lastName = '';
     for (const { file, name, dir } of files) {
@@ -1860,8 +1851,8 @@
     for (const branch of expanded.values()) {
       if (matches(branch) || ambiguous(branch)) collapseBranch(branch.share, branch.path);
     }
-    invalidateBranch(share, parentDir(from));
-    if (to !== null) invalidateBranch(share, parentDir(to));
+    refreshBranches(share, parentDir(from));
+    if (to !== null && parentDir(from) !== parentDir(to)) refreshBranches(share, parentDir(to));
     const lists = [pins, jsHistory, forwardStack];
     for (const tab of tabs) {
       if (tab !== activeTab) lists.push(tab.history, tab.forward);
@@ -1971,7 +1962,7 @@
       editor.blur();
       if (creating) {
         searchInput.value = searchText = '';
-        invalidateBranch(share, basePath);
+        refreshBranches(share, basePath);
       } else {
         updateLocations(share, entryPath, to, entry.is_dir);
       }
@@ -2334,6 +2325,7 @@
     const acted = [];
     let movedCount = 0;
     let copiedCount = 0;
+    let copiedDirectory = false;
     let skipped = 0;
     let fail = 0;
     setBusy(true);
@@ -2364,7 +2356,7 @@
             });
             if (!await waitForCopy(result.job_id, gen)) { fail++; continue; }
             if (gen !== sessionGen) return completed;
-            if (entry.is_dir) invalidateBranch(destShare, destPath);
+            copiedDirectory ||= entry.is_dir;
             copiedCount++;
           }
           completed.add(entry);
@@ -2381,6 +2373,7 @@
       if (gen === sessionGen) setBusy(false);
     }
     if (gen !== sessionGen) return completed;
+    if (copiedDirectory) refreshBranches(destShare, destPath);
     if (viewMode === 'files' && current.share) {
       const currentPath = normalize(current.path);
       const currentShare = current.share.toLowerCase();

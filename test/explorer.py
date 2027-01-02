@@ -91,8 +91,11 @@ def exercise(page):
             return route.fulfill(json={})
         if url.path == "/api/copy":
             body = route.request.post_data_json
-            assert body == {"from_share": "Proyectos", "from_path": "Renamed",
-                            "to_share": "Personal", "to_path": "Docs/Renamed"}, body
+            assert body in (
+                {"from_share": "Proyectos", "from_path": name,
+                 "to_share": "Personal", "to_path": "Docs/" + name}
+                for name in ("Renamed", "Descargas")
+            ), body
             next_job_id += 1
             jobs.append({"id": str(next_job_id), "kind": "dir", "state": "running", **body})
             return route.fulfill(status=202, json={"job_id": jobs[-1]["id"]})
@@ -536,6 +539,51 @@ def exercise(page):
     page.wait_for_timeout(100)
     expect(copied).to_be_visible()
     expect(page.locator('#entries-body [data-entry-name="Renamed"]')).to_be_visible()
+
+    # Real drag and drop: moving within a share must not collapse the expanded
+    # destination even when the source parent contains that destination.
+    page.locator('.share-btn[data-share="Proyectos"]').focus()
+    page.keyboard.press("ArrowRight")
+    destination = page.locator('.folder-link[data-drop-share="Proyectos"][data-drop-path="Descargas"]')
+    destination.focus()
+    page.keyboard.press("ArrowRight")
+    expect(destination.locator("..").locator(".branch-toggle")).to_have_attribute("aria-expanded", "true")
+    with page.expect_response("**/api/rename"):
+        page.locator('#entries-body [data-entry-name="Alias"]').drag_to(destination)
+    assert renames[-1] == {"share": "Proyectos", "from": "Alias", "to": "Descargas/Alias"}
+    expect(page.locator('.folder-link[data-drop-share="Proyectos"][data-drop-path="Descargas/Alias"]')).to_be_visible()
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+
+    # Dropping onto another share copies rather than renames the source.
+    with page.expect_response("**/api/copy"):
+        page.locator('#entries-body [data-entry-name="Descargas"]').drag_to(docs)
+    tree["Personal", "Docs"].append("Descargas")
+    tree["Personal", "Docs/Descargas"] = ["Alias"]
+    tree["Personal", "Docs/Descargas/Alias"] = ["Keep.txt"]
+    jobs[-1]["state"] = "done"
+    expect(page.locator('.folder-link[data-drop-share="Personal"][data-drop-path="Docs/Descargas"]')).to_be_visible()
+    expect(page.locator('#entries-body [data-entry-name="Descargas"]')).to_be_visible()
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+
+    # A failed refresh must discard all descendant expansions before reopening.
+    folder_copy = page.locator('.folder-link[data-drop-share="Personal"][data-drop-path="Docs/Descargas"]')
+    folder_copy.focus()
+    page.keyboard.press("ArrowRight")
+    child = page.locator('.folder-link[data-drop-share="Personal"][data-drop-path="Docs/Descargas/Alias"]')
+    expect(child).to_be_visible()
+    def docs_listing(url):
+        return "/api/list?" in url and parse_qs(urlparse(url).query).get("path") == ["Docs"]
+    page.route(docs_listing, lambda route: route.fulfill(status=502, json={}))
+    jobs.append({"id": "refresh-error", "kind": "dir", "state": "done",
+                 "to_share": "Personal", "to_path": "Docs/New"})
+    page.click("#btn-jobs")
+    expect(docs.locator("..").locator(".branch-toggle")).to_have_attribute("aria-expanded", "false")
+    page.unroute(docs_listing)
+    page.click("#btn-close-jobs")
+    docs.focus()
+    page.keyboard.press("ArrowRight")
+    expect(folder_copy).to_be_visible()
+    expect(child).to_have_count(0)
     if WASM:
         expect(page.locator("#wasm-note")).to_be_empty()
     assert not unexpected, unexpected
