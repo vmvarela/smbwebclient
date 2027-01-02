@@ -1060,6 +1060,7 @@ tr.selected .icon { color: var(--accent); }
 }
 
 .status-lang select {
+  max-width: 38vw;
   background: transparent;
   border: none;
   font: inherit;

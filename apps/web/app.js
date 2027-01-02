@@ -1,334 +1,55 @@
 (() => {
   'use strict';
 
-  /* ── i18n (default: Spanish, toggle ES/EN) ── */
-  const DICT = {
-    es: {
-      appTitle: 'smbwebclient · Explorador de archivos',
-      language: 'Idioma',
-      loginTitle: 'Conectar a un servidor SMB',
-      loginSubtitle: 'Introduce los datos del servidor. Tu contraseña solo se usa para iniciar sesión.',
-      server: 'Servidor',
-      serverPlaceholder: 'NAS.local o 192.168.1.10',
-      domain: 'Dominio (opcional)',
-      domainPlaceholder: 'WORKGROUP',
-      user: 'Usuario',
-      password: 'Contraseña',
-      login: 'Entrar',
-      connecting: 'Conectando…',
-      findServers: 'Buscar en la red local',
-      searchingServers: 'Buscando…',
-      searchingServersHint: 'Buscando servidores en tu red local. Esto puede tardar unos segundos.',
-      noServersFound: 'No se encontraron servidores. Puedes escribir la dirección manualmente.',
-      oneServerFound: '1 servidor encontrado',
-      serversFound: '{count} servidores encontrados',
-      error429: 'Demasiadas solicitudes. Espera unos segundos e inténtalo de nuevo.',
-      shares: 'Recursos compartidos',
-      showHidden: 'Mostrar ocultos e IPC',
-      back: '← Atrás',
-      logout: 'Cerrar sesión',
-      name: 'Nombre',
-      size: 'Tamaño',
-      type: 'Tipo',
-      actions: 'Acción',
-      folder: 'Carpeta',
-      file: 'Fichero',
-      download: 'Descargar',
-      emptyFolder: 'Esta carpeta está vacía.',
-      noShares: 'No hay recursos visibles.',
-      noShareSelected: 'Selecciona un recurso compartido.',
-      loading: 'Cargando…',
-      ready: 'Listo',
-      newTab: 'Nueva pestaña',
-      closeTab: 'Cerrar pestaña {name}',
-      openTab: 'Abrir en una pestaña nueva',
-      quickAccess: 'Acceso rápido',
-      pin: 'Anclar al acceso rápido',
-      unpin: 'Desanclar del acceso rápido',
-      searchIn: 'Buscar en {name}',
-      fileType: 'Archivo {ext}',
-      invalidName: 'Elige un nombre válido para Windows, sin caracteres reservados ni puntos o espacios al final.',
-      invalidPath: 'Usa una ruta de este servidor y un recurso compartido disponible.',
-      itemsCount: '{count} elementos',
-      downloadRequested: 'Descarga solicitada: {name}',
-      genericError: 'Error {status}. Inténtalo de nuevo.',
-      networkError: 'Sin conexión con el servidor. Comprueba tu red e inténtalo de nuevo.',
-      sessionExpired: 'Tu sesión ha caducado. Vuelve a iniciar sesión.',
-      loggedOut: 'Has cerrado la sesión.',
-      wasmUnavailable: 'Navegación básica (sin módulo local).',
-      breadcrumb: 'Ruta',
-      fileList: 'Lista de ficheros',
-      openFolder: 'Abrir carpeta {name}',
-      downloadNamed: 'Descargar {name}',
-      unsupportedStreams: 'No se puede mover este archivo a la papelera sin perder flujos de datos adicionales.',
-      streamCheckFailed: 'No se pudieron comprobar los flujos de datos del archivo. No se ha borrado.',
-      conflict: 'Ya existe algo con ese nombre.',
-      upload: 'Subir',
-      uploading: 'Subiendo {name}…',
-      uploaded: '«{name}» subido.',
-      chooseFile: 'Elegir fichero',
-      fileTooLarge: 'El fichero supera el máximo de 512 MiB.',
-      newFolder: 'Nueva carpeta',
-      navigationPane: 'Panel de navegación',
-      expandFolder: 'Expandir {name}',
-      collapseFolder: 'Contraer {name}',
-      moreFolders: 'Mostrar más carpetas',
-      noFolders: 'Sin subcarpetas',
-      rename: 'Renombrar',
-      renameNamed: 'Renombrar {name}',
-      delete: 'Eliminar',
-      deleteNamed: 'Eliminar {name}',
-      deleteConfirm: '¿Mover «{name}» a la papelera? Podrás restaurarlo desde la Papelera.',
-      deleteManyConfirm: '¿Eliminar {count} elementos? Se moverán a la papelera.',
-      trash: 'Papelera',
-      trashTitle: 'Papelera',
-      backToFiles: 'Volver a los ficheros',
-      trashEmpty: 'La papelera está vacía.',
-      trashIncomplete: 'Entrada de papelera incompleta',
-      originalPath: 'Ruta original',
-      deletedAt: 'Eliminado el',
-      deletedBy: 'Eliminado por',
-      restore: 'Restaurar',
-      restoreNamed: 'Restaurar {name}',
-      purge: 'Eliminar definitivo',
-      purgeNamed: 'Eliminar definitivamente {name}',
-      restoreConfirm: '¿Restaurar «{name}»? El elemento heredará los permisos del directorio de destino; los originales podrían no conservarse.',
-      purgeConfirm: '¿Eliminar definitivamente «{name}»? Esta acción no se puede deshacer.',
-      forward: 'Adelante',
-      up: 'Subir un nivel',
-      refresh: 'Refrescar',
-      search: 'Buscar',
-      searchPlaceholder: 'Buscar en esta carpeta',
-      commands: 'Comandos',
-      new: 'Nuevo',
-      uploadFile: 'Subir fichero',
-    uploadFolder: 'Subir carpeta',
-      dropHere: 'Suelta los archivos para subirlos aquí',
-      uploadedMany: '{count} archivos subidos.',
-    uploadPartial: '{ok} subidos, {fail} omitidos',
-      open: 'Abrir',
-      sort: 'Ordenar',
-      sortName: 'Nombre',
-      sortSize: 'Tamaño',
-      sortDate: 'Fecha de modificación',
-      sortType: 'Tipo',
-      view: 'Vista',
-      viewDetails: 'Detalles',
-      viewIcons: 'Iconos grandes',
-      modified: 'Fecha de modificación',
-      oneItem: '1 elemento',
-      oneSelected: '1 elemento seleccionado',
-      manySelected: '{count} seleccionados',
-      noResults: 'Sin resultados para «{q}»',
-      error400: 'La solicitud no es válida. Revisa los datos e inténtalo de nuevo.',
-      error404: 'No se ha encontrado el recurso.',
-      error503: 'El servicio no está disponible ahora. Inténtalo más tarde.',
-      copy: 'Copiar',
-      copyTo: 'Copiar a…',
-      cut: 'Cortar',
-      paste: 'Pegar',
-      detailsPane: 'Panel de detalles',
-      copySuffix: 'copia',
-      movedSummary: '{count} elementos movidos a {path}',
-    movedOne: '1 elemento movido a {path}',
-      movePartial: '{ok} completados, {fail} fallidos',
-      copiedSummary: '{count} elementos copiados a {path}',
-    copiedOne: '1 elemento copiado a {path}',
-      copyTitle: 'Copiar elemento',
-      copyToShare: 'Recurso compartido de destino',
-      copyToDir: 'Carpeta de destino',
-      copyToName: 'Nombre de destino',
-      copyNoOtherShare: 'No hay ningún recurso compartido disponible.',
-      copyStarted: 'Copia iniciada.',
-      cancel: 'Cancelar',
-      jobs: 'Trabajos',
-      jobsTitle: 'Trabajos en segundo plano',
-      noJobs: 'No hay trabajos todavía.',
-      closeJobs: 'Cerrar panel de trabajos',
-      job_queued: 'En cola',
-      job_running: 'En curso',
-      job_cancelling: 'Cancelando',
-      job_done: 'Terminado',
-      job_error: 'Error',
-      job_cancelled: 'Cancelado',
-      jobBytes: '{done} de {total}',
-      jobFiles: '{done} de {total} ficheros',
-      jobSkipped: '{count} omitidos',
-      cancelJob: 'Cancelar'
-    },
-    en: {
-      appTitle: 'smbwebclient · File browser',
-      language: 'Language',
-      loginTitle: 'Connect to an SMB server',
-      loginSubtitle: 'Enter the server details. Your password is only used to sign in.',
-      server: 'Server',
-      serverPlaceholder: 'NAS.local or 192.168.1.10',
-      domain: 'Domain (optional)',
-      domainPlaceholder: 'WORKGROUP',
-      user: 'User',
-      password: 'Password',
-      login: 'Sign in',
-      connecting: 'Connecting…',
-      findServers: 'Find servers on your local network',
-      searchingServers: 'Searching…',
-      searchingServersHint: 'Searching for servers on your local network. This may take a few seconds.',
-      noServersFound: 'No servers found. You can type the address manually.',
-      oneServerFound: '1 server found',
-      serversFound: '{count} servers found',
-      error429: 'Too many requests. Wait a few seconds and try again.',
-      shares: 'Shared resources',
-      showHidden: 'Show hidden and IPC',
-      back: '← Back',
-      logout: 'Sign out',
-      name: 'Name',
-      size: 'Size',
-      type: 'Type',
-      actions: 'Action',
-      folder: 'Folder',
-      file: 'File',
-      download: 'Download',
-      emptyFolder: 'This folder is empty.',
-      noShares: 'No visible resources.',
-      noShareSelected: 'Select a shared resource.',
-      loading: 'Loading…',
-      ready: 'Ready',
-      newTab: 'New tab',
-      closeTab: 'Close tab {name}',
-      openTab: 'Open in new tab',
-      quickAccess: 'Quick access',
-      pin: 'Pin to Quick access',
-      unpin: 'Unpin from Quick access',
-      searchIn: 'Search {name}',
-      fileType: '{ext} file',
-      invalidName: 'Choose a valid Windows name without reserved characters, trailing dots or spaces.',
-      invalidPath: 'Use a path on this server with an available share.',
-      itemsCount: '{count} items',
-      downloadRequested: 'Download requested: {name}',
-      genericError: 'Error {status}. Please try again.',
-      networkError: 'Cannot reach the server. Check your network and try again.',
-      sessionExpired: 'Your session has expired. Please sign in again.',
-      loggedOut: 'You have signed out.',
-      wasmUnavailable: 'Basic navigation (no local module).',
-      breadcrumb: 'Path',
-      fileList: 'File list',
-      openFolder: 'Open folder {name}',
-      downloadNamed: 'Download {name}',
-      unsupportedStreams: 'This file cannot be moved to trash without safely preserving additional data streams.',
-      streamCheckFailed: 'The file data streams could not be verified. The file was not deleted.',
-      conflict: 'Something with that name already exists.',
-      upload: 'Upload',
-      uploading: 'Uploading {name}…',
-      uploaded: '"{name}" uploaded.',
-      chooseFile: 'Choose file',
-      fileTooLarge: 'The file exceeds the 512 MiB limit.',
-      newFolder: 'New folder',
-      navigationPane: 'Navigation pane',
-      expandFolder: 'Expand {name}',
-      collapseFolder: 'Collapse {name}',
-      moreFolders: 'Show more folders',
-      noFolders: 'No subfolders',
-      rename: 'Rename',
-      renameNamed: 'Rename {name}',
-      delete: 'Delete',
-      deleteNamed: 'Delete {name}',
-      deleteConfirm: 'Move "{name}" to the trash? You can restore it from the Trash.',
-      deleteManyConfirm: 'Delete {count} items? They will move to the trash.',
-      trash: 'Trash',
-      trashTitle: 'Trash',
-      backToFiles: 'Back to files',
-      trashEmpty: 'The trash is empty.',
-      trashIncomplete: 'Incomplete trash entry',
-      originalPath: 'Original path',
-      deletedAt: 'Deleted at',
-      deletedBy: 'Deleted by',
-      restore: 'Restore',
-      restoreNamed: 'Restore {name}',
-      purge: 'Delete forever',
-      purgeNamed: 'Delete {name} forever',
-      restoreConfirm: 'Restore \"{name}\"? The item will inherit the destination permissions; its original permissions may not be retained.',
-      purgeConfirm: 'Delete "{name}" forever? This cannot be undone.',
-      forward: 'Forward',
-      up: 'Up one level',
-      refresh: 'Refresh',
-      search: 'Search',
-      searchPlaceholder: 'Search this folder',
-      commands: 'Commands',
-      new: 'New',
-      uploadFile: 'Upload file',
-    uploadFolder: 'Upload folder',
-      dropHere: 'Drop files here to upload them',
-      uploadedMany: '{count} files uploaded.',
-    uploadPartial: '{ok} uploaded, {fail} skipped',
-      open: 'Open',
-      sort: 'Sort',
-      sortName: 'Name',
-      sortSize: 'Size',
-      sortDate: 'Date modified',
-      sortType: 'Type',
-      view: 'View',
-      viewDetails: 'Details',
-      viewIcons: 'Large icons',
-      modified: 'Date modified',
-      oneItem: '1 item',
-      oneSelected: '1 item selected',
-      manySelected: '{count} selected',
-      noResults: 'No results for "{q}"',
-      error400: 'The request is not valid. Check the details and try again.',
-      error404: 'The resource was not found.',
-      error503: 'The service is unavailable right now. Please try again later.',
-      copy: 'Copy',
-      copyTo: 'Copy to…',
-      cut: 'Cut',
-      paste: 'Paste',
-      detailsPane: 'Details pane',
-      copySuffix: 'Copy',
-      movedSummary: 'Moved {count} items to {path}',
-    movedOne: '1 item moved to {path}',
-      movePartial: '{ok} completed, {fail} failed',
-      copiedSummary: 'Copied {count} items to {path}',
-    copiedOne: '1 item copied to {path}',
-      copyTitle: 'Copy item',
-      copyToShare: 'Destination share',
-      copyToDir: 'Destination folder',
-      copyToName: 'Destination name',
-      copyNoOtherShare: 'No shared resource is available.',
-      copyStarted: 'Copy started.',
-      cancel: 'Cancel',
-      jobs: 'Jobs',
-      jobsTitle: 'Background jobs',
-      noJobs: 'No jobs yet.',
-      closeJobs: 'Close jobs panel',
-      job_queued: 'Queued',
-      job_running: 'Running',
-      job_cancelling: 'Cancelling',
-      job_done: 'Done',
-      job_error: 'Error',
-      job_cancelled: 'Cancelled',
-      jobBytes: '{done} of {total}',
-      jobFiles: '{done} of {total} files',
-      jobSkipped: '{count} skipped',
-      cancelJob: 'Cancel'
-    }
+  /* ── i18n ──
+     Dictionaries are generated into locales.js from locales/*.json by
+     test/gen-locales.py and loaded before this script. Fallback chain:
+     selected language -> en -> key. Preference: explicit choice stored in
+     localStorage ('auto' or a code); 'auto' (the default for new users)
+     resolves from navigator.languages against the available locales. */
+  const DICT = window.SMB_LOCALES || {};
+  const LANG_CODES = Object.keys(DICT).sort();
+  const LANG_NAMES = {
+    bg: 'Български', ca: 'Català', cs: 'Čeština', da: 'Dansk', de: 'Deutsch',
+    el: 'Ελληνικά', en: 'English', eo: 'Esperanto', es: 'Español', et: 'Eesti',
+    eu: 'Euskara', fi: 'Suomi', fr: 'Français', gl: 'Galego', hr: 'Hrvatski',
+    hu: 'Magyar', id: 'Bahasa Indonesia', it: 'Italiano', ja: '日本語',
+    lt: 'Lietuvių', lv: 'Latviešu', nl: 'Nederlands', no: 'Norsk', pl: 'Polski',
+    pt: 'Português (PT)', 'pt-br': 'Português (Brasil)', ro: 'Română',
+    ru: 'Русский', sk: 'Slovenčina', sl: 'Slovenščina', sr: 'Српски',
+    sv: 'Svenska', th: 'ไทย', tr: 'Türkçe', uk: 'Українська', zh: '简体中文',
+    'zh-tw': '繁體中文',
   };
 
-  function savedLang() {
+  function detectLang() {
+    for (const raw of navigator.languages || []) {
+      const tag = String(raw).toLowerCase().replace('_', '-');
+      if (DICT[tag]) return tag;
+      const base = tag.split('-')[0];
+      if (DICT[base]) return base;
+    }
+    return 'en';
+  }
+
+  function savedLangPref() {
     try {
       const v = localStorage.getItem('smbweb-lang');
-      return v === 'en' || v === 'es' ? v : 'es';
-    } catch (e) {
-      return 'es';
-    }
+      if (v === 'auto') return v;
+      return DICT[v] ? v : null;
+    } catch (e) { return null; }
   }
 
-  let lang = savedLang();
+  let langPref = savedLangPref() || 'auto';
+  let lang = langPref === 'auto' ? detectLang() : langPref;
 
   function t(key, vars) {
-    let s = (DICT[lang] && DICT[lang][key]) || DICT.es[key] || key;
+    let s2 = (DICT[lang] && DICT[lang][key]) || (DICT.en && DICT.en[key]) || key;
     if (vars) {
-      for (const k of Object.keys(vars)) s = s.split('{' + k + '}').join(String(vars[k]));
+      for (const k of Object.keys(vars)) s2 = s2.split('{' + k + '}').join(String(vars[k]));
     }
-    return s;
+    return s2;
   }
+
 
   /* ── Elements ── */
   const $ = (id) => document.getElementById(id);
@@ -481,6 +202,20 @@
     wasmNoteEl.textContent = t('wasmUnavailable');
   }
 
+  function fillLanguageOptions() {
+    langSelect.textContent = '';
+    const auto = document.createElement('option');
+    auto.value = 'auto';
+    auto.textContent = 'Auto';
+    langSelect.append(auto);
+    for (const code of LANG_CODES) {
+      const o = document.createElement('option');
+      o.value = code;
+      o.textContent = LANG_NAMES[code] || code;
+      langSelect.append(o);
+    }
+  }
+
   function applyI18n() {
     document.documentElement.lang = lang;
     document.title = t('appTitle');
@@ -496,9 +231,9 @@
     document.querySelectorAll('[data-i18n-title]').forEach((el) => {
       el.title = t(el.dataset.i18nTitle);
     });
-    langSelect.value = lang;
+    langSelect.value = langPref;
     if (wasmSettled && !wasmOk) showWasmNotice();
-    try { localStorage.setItem('smbweb-lang', lang); } catch (e) { /* storage unavailable */ }
+    try { localStorage.setItem('smbweb-lang', langPref); } catch (e) { /* storage unavailable */ }
   }
 
   /* ── WASM (/app.wasm, damas-style ABI) ──
@@ -3548,7 +3283,8 @@
   showHiddenInput.addEventListener('change', renderShares);
 
   langSelect.addEventListener('change', () => {
-    lang = langSelect.value === 'en' ? 'en' : 'es';
+    langPref = langSelect.value === 'auto' ? 'auto' : (DICT[langSelect.value] ? langSelect.value : 'auto');
+    lang = langPref === 'auto' ? detectLang() : langPref;
     applyI18n();
     renderShares();
     renderLocation();
@@ -3564,6 +3300,7 @@
     if (localStorage.getItem('smbweb-view') === 'icons') viewKind = 'icons';
   } catch { /* optional */ }
   fillIcons();
+  fillLanguageOptions();
   applyI18n();
   updateMenuMarks();
   updateSortHeaders();
