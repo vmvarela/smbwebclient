@@ -49,17 +49,22 @@
     return s2;
   }
 
-  // Destructive actions need a readable confirmation: if the template is
-  // missing (untranslated key returned as-is), lacks a required placeholder
-  // or would leave one unsubstituted, refuse instead of asking blindly.
+  // Destructive actions need a readable confirmation: refuse if the
+  // template is missing (key returned as-is), lacks a placeholder the
+  // caller supplies, or has a placeholder the caller does not supply.
+  // Check the template before substituting: a file name may itself
+  // contain braces and must never be mistaken for a placeholder.
   function destructiveConfirm(key, vars) {
     const template = t(key);
     if (template === key) return null;
-    for (const k of Object.keys(vars || {})) {
+    const supplied = vars || {};
+    for (const k of Object.keys(supplied)) {
       if (!template.includes('{' + k + '}')) return null;
     }
-    const text = t(key, vars);
-    return /\{\w+\}/.test(text) ? null : text;
+    for (const m of template.matchAll(/\{(\w+)\}/g)) {
+      if (!Object.prototype.hasOwnProperty.call(supplied, m[1])) return null;
+    }
+    return t(key, supplied);
   }
 
 

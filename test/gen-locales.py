@@ -56,10 +56,12 @@ def load_locales() -> tuple:
 
 def required_keys() -> set:
     """Keys the UI actually looks up: t('...') literals in app.js,
-    data-i18n* attributes in index.html, and the job_<state> keys."""
+    destructiveConfirm('...') keys, data-i18n* attributes in index.html,
+    and the job_<state> keys."""
     app = (ROOT / "apps" / "web" / "app.js").read_text(encoding="utf-8")
     html = (ROOT / "apps" / "web" / "index.html").read_text(encoding="utf-8")
     keys = set(re.findall(r"\bt\('(\w+)'[,)]", app))
+    keys |= set(re.findall(r"destructiveConfirm\('(\w+)'", app))
     keys |= set(re.findall(r'data-i18n(?:-[a-z]+)?="(\w+)"', html))
     keys |= {f"job_{state}" for state in JOB_STATES}
     return keys

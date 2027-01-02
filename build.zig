@@ -109,19 +109,17 @@ pub fn build(b: *std.Build) void {
             .target = b.resolveTargetQuery(.{}),
         }),
     });
-    var locales_dir = std.Io.Dir.cwd().openDir(b.graph.io, "apps/web/locales", .{ .iterate = true }) catch @panic("apps/web/locales not readable");
-    defer locales_dir.close(b.graph.io);
-    var locale_files = std.ArrayList([]const u8).empty;
-    var locales_it = locales_dir.iterate();
-    while (locales_it.next(b.graph.io) catch @panic("cannot iterate locales")) |entry| {
-        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".json"))
-            locale_files.append(b.allocator, entry.name) catch @panic("oom");
-    }
     const gen_locales_run = b.addRunArtifact(gen_locales);
     gen_locales_run.addDirectoryArg(b.path("apps/web/locales"));
     const locales_lp = gen_locales_run.addOutputFileArg("locales.js");
-    for (locale_files.items) |name| {
-        gen_locales_run.addFileArg(b.path(std.fmt.allocPrint(b.allocator, "apps/web/locales/{s}", .{name}) catch @panic("oom")));
+    // Entry.name is only valid until the next iteration, so build each
+    // tracked path here, while that entry is current.
+    var locales_dir = std.Io.Dir.cwd().openDir(b.graph.io, "apps/web/locales", .{ .iterate = true }) catch @panic("apps/web/locales not readable");
+    defer locales_dir.close(b.graph.io);
+    var locales_it = locales_dir.iterate();
+    while (locales_it.next(b.graph.io) catch @panic("cannot iterate locales")) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".json"))
+            gen_locales_run.addFileArg(b.path(std.fmt.allocPrint(b.allocator, "apps/web/locales/{s}", .{entry.name}) catch @panic("oom")));
     }
 
     // Module root is the repo root (smbwebclient_root.zig) so that
