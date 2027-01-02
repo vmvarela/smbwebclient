@@ -61,7 +61,12 @@ or disabled variables skip the corresponding publisher.
 
 The shared `package-distribution` actions read the catalog at a pinned
 commit. Update the pin only after reviewing the catalog and successful
-shared CI. Native package generation must verify all configured release
+shared CI. The APT/RPM/APK/Nix/Scoop receivers are notified with the generic
+`repository_dispatch` event type `update-package` and
+`client_payload.package=smbwebclient` plus `client_payload.version`, per
+section 4 of `docs/receivers.md` in `vmvarela/package-distribution`; there is
+no per-project `update-smbwebclient` event, and the receivers do not listen
+for one. Native package generation must verify all configured release
 assets. The shared catalog enables OCI testing releases with their exact
 version tag; only a stable release can update `latest`. OCI requires host
 networking because the server listens on loopback.
