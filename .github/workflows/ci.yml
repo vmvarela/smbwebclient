@@ -37,6 +37,10 @@ jobs:
         if: runner.os == 'Linux'
         run: bash test/release-guard.sh
 
+      - name: Locale validation
+        if: runner.os == 'Linux'
+        run: python3 test/gen-locales.py --check
+
       - name: Verify package integrity
         if: runner.os == 'Linux'
         run: |

@@ -1,5 +1,6 @@
 """Offline UI regression test. Run with Python Playwright and Chromium installed."""
 
+import json
 import os
 import shutil
 from pathlib import Path
@@ -10,6 +11,13 @@ from playwright.sync_api import expect, sync_playwright
 
 WEB = Path(__file__).resolve().parents[1] / "apps" / "web"
 WASM = os.getenv("SMBWEBCLIENT_TEST_WASM")
+
+
+def locales_bundle():
+    parts = []
+    for path in sorted((WEB / "locales").glob("*.json")):
+        parts.append(f"{json.dumps(path.stem)}: {path.read_text(encoding='utf-8')}")
+    return "window.SMB_LOCALES = {\n" + ",\n".join(parts) + "\n};\n"
 
 
 def exercise(page):
@@ -38,6 +46,8 @@ def exercise(page):
         url = urlparse(route.request.url)
         if url.path == "/app.wasm":
             return route.fulfill(path=WASM) if WASM else route.fulfill(status=404)
+        if url.path == "/locales.js":
+            return route.fulfill(body=locales_bundle(), content_type="application/javascript")
         if url.path in ("/", "/style.css", "/app.js"):
             return route.fulfill(path=WEB / (url.path[1:] or "index.html"))
         if url.path == "/api/login":
@@ -136,6 +146,9 @@ def exercise(page):
         route.fulfill(status=404, json={})
 
     page.route("**/*", respond)
+    # These scenarios assert Spanish UI strings; pin the language before
+    # any load instead of depending on the browser's own locale.
+    page.add_init_script("localStorage.setItem('smbweb-lang', 'es')")
     page.goto("http://localhost:8080/")
     rows = page.locator("#entries-body tr")
     folder = page.locator('#entries-body [data-entry-name="Documentos"]')
