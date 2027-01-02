@@ -28,7 +28,7 @@ pub fn get(path: []const u8) ?Asset {
         };
     if (std.mem.eql(u8, path, "/locales.js"))
         return .{
-            .content = @embedFile("../apps/web/locales.js"),
+            .content = @embedFile("locales_js"),
             .content_type = "application/javascript",
         };
     if (std.mem.eql(u8, path, "/app.wasm"))

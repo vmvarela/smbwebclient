@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""Generate apps/web/locales.js from apps/web/locales/*.json.
+"""Validate apps/web/locales/*.json against en.json (en.json is canonical).
 
-The JSON files are the canonical UI translations (keys/order follow
-en.json). This script validates every locale against en.json (exact key
-set and order, identical {placeholder} sets, non-empty values) and emits
-the single locales.js asset embedded in the binary.
+The embedded locales.js bundle is generated at build time by
+tools/gen_locales.zig during `zig build`; this script only validates.
+Adding a language means adding one JSON file — no registry to update.
 
 Usage:
-  python3 test/gen-locales.py           # validate + write locales.js
-  python3 test/gen-locales.py --check   # validate + verify locales.js is in sync
+  python3 test/gen-locales.py --check   # validate all locales, exit 0/1
 """
 import json
 import re
@@ -17,39 +15,54 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCALES_DIR = ROOT / "apps" / "web" / "locales"
-OUT = ROOT / "apps" / "web" / "locales.js"
-
-# The 37 locales restored from the PHP 2.9.x string table.
-EXPECTED = {
-    "bg", "ca", "cs", "da", "de", "el", "en", "eo", "es", "et", "eu", "fi",
-    "fr", "gl", "hr", "hu", "id", "it", "ja", "lt", "lv", "nl", "no", "pl",
-    "pt", "pt-br", "ro", "ru", "sk", "sl", "sr", "sv", "th", "tr", "uk",
-    "zh", "zh-tw",
-}
+CODE_RE = re.compile(r"^[a-z]{2,3}(-[a-z0-9]+)*$")
 
 # Values that may legitimately equal the English source.
 ALLOW_IDENTICAL = {"domainPlaceholder", "serverPlaceholder"}
+JOB_STATES = ("queued", "running", "cancelling", "done", "error", "cancelled")
 
 
 def placeholders(value: str) -> list:
     return sorted(re.findall(r"\{(\w+)\}", value))
 
 
+def no_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def load_locales() -> tuple:
     errors = []
     files = {p.stem: p for p in sorted(LOCALES_DIR.glob("*.json"))}
-    if set(files) != EXPECTED:
-        errors.append(
-            f"locale files mismatch: missing={sorted(EXPECTED - set(files))} "
-            f"extra={sorted(set(files) - EXPECTED)}"
-        )
+    if "en" not in files:
+        errors.append("en.json missing; cannot validate")
     locales = {}
     for code, path in files.items():
+        if not CODE_RE.match(code):
+            errors.append(f"{code}: invalid locale code (want e.g. en, pt-br, zh-tw)")
         try:
-            locales[code] = json.loads(path.read_text(encoding="utf-8"))
+            locales[code] = json.loads(
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=no_duplicates,
+            )
         except Exception as exc:  # noqa: BLE001 - report and continue
             errors.append(f"{code}: invalid JSON: {exc}")
     return locales, errors
+
+
+def required_keys() -> set:
+    """Keys the UI actually looks up: t('...') literals in app.js,
+    data-i18n* attributes in index.html, and the job_<state> keys."""
+    app = (ROOT / "apps" / "web" / "app.js").read_text(encoding="utf-8")
+    html = (ROOT / "apps" / "web" / "index.html").read_text(encoding="utf-8")
+    keys = set(re.findall(r"\bt\('(\w+)'[,)]", app))
+    keys |= set(re.findall(r'data-i18n(?:-[a-z]+)?="(\w+)"', html))
+    keys |= {f"job_{state}" for state in JOB_STATES}
+    return keys
 
 
 def validate(locales: dict) -> list:
@@ -58,11 +71,18 @@ def validate(locales: dict) -> list:
     if en is None:
         return ["en.json missing; cannot validate"]
     en_keys = list(en.keys())
+    if not en_keys or en_keys[0] != "_name":
+        errors.append("en: first key must be _name (native language name)")
+    missing = sorted(required_keys() - set(en_keys))
+    if missing:
+        errors.append(f"en.json missing keys used by the UI: {', '.join(missing)}")
     for code in sorted(locales):
         loc = locales[code]
         if list(loc.keys()) != en_keys:
             errors.append(f"{code}: keys/order differ from en.json")
             continue
+        if not str(loc.get("_name", "")).strip():
+            errors.append(f"{code}._name: empty native language name")
         for key in en_keys:
             value = loc[key]
             if not isinstance(value, str) or not value.strip():
@@ -71,6 +91,9 @@ def validate(locales: dict) -> list:
                 errors.append(f"{code}.{key}: placeholders differ from en.json")
         if "smbwebclient" not in loc.get("appTitle", ""):
             errors.append(f"{code}.appTitle: brand 'smbwebclient' missing")
+        suffix = loc.get("copySuffix", "")
+        if isinstance(suffix, str) and len(suffix.encode("utf-8")) > 64:
+            errors.append(f"{code}.copySuffix: over 64 UTF-8 bytes")
         identical = [
             k for k in en_keys
             if code != "en" and loc[k] == en[k] and k not in ALLOW_IDENTICAL
@@ -82,23 +105,7 @@ def validate(locales: dict) -> list:
     return errors
 
 
-def render(locales: dict) -> str:
-    lines = [
-        "// Generated by test/gen-locales.py from locales/*.json — do not edit.",
-        "window.SMB_LOCALES = {",
-    ]
-    codes = sorted(locales)
-    for i, code in enumerate(codes):
-        body = json.dumps(locales[code], ensure_ascii=False, separators=(",", ":"))
-        comma = "," if i < len(codes) - 1 else ""
-        lines.append(f"{json.dumps(code)}: {body}{comma}")
-    lines.append("};")
-    lines.append("")
-    return "\n".join(lines)
-
-
 def main() -> int:
-    check = "--check" in sys.argv[1:]
     locales, errors = load_locales()
     if not errors:
         errors = validate(locales)
@@ -106,17 +113,7 @@ def main() -> int:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)
         return 1
-    generated = render(locales)
-    if check:
-        if not OUT.exists() or OUT.read_text(encoding="utf-8") != generated:
-            print("error: apps/web/locales.js is not in sync with "
-                  "locales/*.json; run: python3 test/gen-locales.py",
-                  file=sys.stderr)
-            return 1
-        print(f"locales ok: {len(locales)} locales, {len(locales['en'])} keys, in sync")
-        return 0
-    OUT.write_text(generated, encoding="utf-8")
-    print(f"wrote {OUT.relative_to(ROOT)} from {len(locales)} locales")
+    print(f"locales ok: {len(locales)} locales, {len(locales['en'])} keys")
     return 0
 
 

@@ -16,5 +16,6 @@
         "src",
         "apps",
         "config",
+        "tools",
     },
 }

@@ -2,40 +2,39 @@
   'use strict';
 
   /* ── i18n ──
-     Dictionaries are generated into locales.js from locales/*.json by
-     test/gen-locales.py and loaded before this script. Fallback chain:
-     selected language -> en -> key. Preference: explicit choice stored in
-     localStorage ('auto' or a code); 'auto' (the default for new users)
-     resolves from navigator.languages against the available locales. */
+     Dictionaries are generated at build time by tools/gen_locales.zig from
+     locales/*.json (one file per language, native name in its "_name" key)
+     and loaded before this script. Fallback chain: selected language ->
+     en -> key. Preference: explicit choice stored in localStorage ('auto'
+     or a code); 'auto' (the default for new users) resolves from
+     navigator.languages against the available locales. */
   const DICT = window.SMB_LOCALES || {};
   const LANG_CODES = Object.keys(DICT).sort();
-  const LANG_NAMES = {
-    bg: 'Български', ca: 'Català', cs: 'Čeština', da: 'Dansk', de: 'Deutsch',
-    el: 'Ελληνικά', en: 'English', eo: 'Esperanto', es: 'Español', et: 'Eesti',
-    eu: 'Euskara', fi: 'Suomi', fr: 'Français', gl: 'Galego', hr: 'Hrvatski',
-    hu: 'Magyar', id: 'Bahasa Indonesia', it: 'Italiano', ja: '日本語',
-    lt: 'Lietuvių', lv: 'Latviešu', nl: 'Nederlands', no: 'Norsk', pl: 'Polski',
-    pt: 'Português (PT)', 'pt-br': 'Português (Brasil)', ro: 'Română',
-    ru: 'Русский', sk: 'Slovenčina', sl: 'Slovenščina', sr: 'Српски',
-    sv: 'Svenska', th: 'ไทย', tr: 'Türkçe', uk: 'Українська', zh: '简体中文',
-    'zh-tw': '繁體中文',
-  };
+  const hasLang = (c) => Object.prototype.hasOwnProperty.call(DICT, c);
 
   function detectLang() {
     for (const raw of navigator.languages || []) {
-      const tag = String(raw).toLowerCase().replace('_', '-');
-      if (DICT[tag]) return tag;
-      const base = tag.split('-')[0];
-      if (DICT[base]) return base;
+      const tag = String(raw).toLowerCase().replace(/_/g, '-');
+      if (hasLang(tag)) return tag;
+      const parts = tag.split('-');
+      // Traditional-Chinese tags (zh-Hant-TW, zh-HK) must not fall back to
+      // the Simplified 'zh' primary subtag.
+      if (parts[0] === 'zh' && (parts.includes('hant') || parts.includes('tw') || parts.includes('hk')) && hasLang('zh-tw')) return 'zh-tw';
+      if ((parts[0] === 'nb' || parts[0] === 'nn') && hasLang('no')) return 'no';
+      for (let n = parts.length - 1; n >= 1; n--) {
+        const cand = parts.slice(0, n).join('-');
+        if (hasLang(cand)) return cand;
+      }
+      if (hasLang(parts[0])) return parts[0];
     }
-    return 'en';
+    return hasLang('en') ? 'en' : (LANG_CODES[0] || 'en');
   }
 
   function savedLangPref() {
     try {
       const v = localStorage.getItem('smbweb-lang');
       if (v === 'auto') return v;
-      return DICT[v] ? v : null;
+      return hasLang(v) ? v : null;
     } catch (e) { return null; }
   }
 
@@ -48,6 +47,19 @@
       for (const k of Object.keys(vars)) s2 = s2.split('{' + k + '}').join(String(vars[k]));
     }
     return s2;
+  }
+
+  // Destructive actions need a readable confirmation: if the template is
+  // missing (untranslated key returned as-is), lacks a required placeholder
+  // or would leave one unsubstituted, refuse instead of asking blindly.
+  function destructiveConfirm(key, vars) {
+    const template = t(key);
+    if (template === key) return null;
+    for (const k of Object.keys(vars || {})) {
+      if (!template.includes('{' + k + '}')) return null;
+    }
+    const text = t(key, vars);
+    return /\{\w+\}/.test(text) ? null : text;
   }
 
 
@@ -211,7 +223,7 @@
     for (const code of LANG_CODES) {
       const o = document.createElement('option');
       o.value = code;
-      o.textContent = LANG_NAMES[code] || code;
+      o.textContent = (DICT[code] && DICT[code]._name) || code;
       langSelect.append(o);
     }
   }
@@ -220,6 +232,7 @@
     document.documentElement.lang = lang;
     document.title = t('appTitle');
     document.querySelectorAll('[data-i18n]').forEach((el) => {
+      if (el === statusEl && el.classList.contains('error')) return;
       el.textContent = t(el.getAttribute('data-i18n'));
     });
     document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
@@ -233,7 +246,9 @@
     });
     langSelect.value = langPref;
     if (wasmSettled && !wasmOk) showWasmNotice();
-    try { localStorage.setItem('smbweb-lang', langPref); } catch (e) { /* storage unavailable */ }
+    if (LANG_CODES.length) {
+      try { localStorage.setItem('smbweb-lang', langPref); } catch (e) { /* storage unavailable */ }
+    }
   }
 
   /* ── WASM (/app.wasm, damas-style ABI) ──
@@ -1716,7 +1731,8 @@
     if (!entry) return;
     const { share, path } = current;
     if (entries.length > 1) {
-      if (!window.confirm(t('deleteManyConfirm', { count: entries.length }))) return;
+      const confirmText = destructiveConfirm('deleteManyConfirm', { count: entries.length });
+      if (!confirmText || !window.confirm(confirmText)) return;
       const gen = sessionGen;
       let error = '';
       for (const item of entries) {
@@ -1729,7 +1745,8 @@
       if (error && gen === sessionGen) setStatus(error, true);
       return;
     }
-    if (!window.confirm(t('deleteConfirm', { name: entry.name }))) return;
+    const confirmText = destructiveConfirm('deleteConfirm', { name: entry.name });
+    if (!confirmText || !window.confirm(confirmText)) return;
     if (await runPost('/api/delete', { share, path: joinPath(path, entry.name), is_dir: entry.is_dir })) {
       await loadList();
     }
@@ -1979,7 +1996,8 @@
 
   async function restoreEntry(entry, share) {
     if (busy || entry.incomplete) return;
-    if (!window.confirm(t('restoreConfirm', { name: entry.original_path }))) return;
+    const confirmText = destructiveConfirm('restoreConfirm', { name: entry.original_path });
+    if (!confirmText || !window.confirm(confirmText)) return;
     if (await runPost('/api/trash/restore', { share, id: entry.id, is_dir: entry.is_dir, original_path: entry.original_path })) {
       await loadList();
       await loadTrash();
@@ -1988,7 +2006,8 @@
 
   async function purgeEntry(entry, share) {
     if (busy) return;
-    if (!window.confirm(t('purgeConfirm', { name: entry.original_path }))) return;
+    const confirmText = destructiveConfirm('purgeConfirm', { name: entry.original_path });
+    if (!confirmText || !window.confirm(confirmText)) return;
     if (await runPost('/api/trash/purge', { share, id: entry.id })) {
       await loadTrash();
     }
@@ -2056,8 +2075,10 @@
     let ext = dot > 0 ? entry.name.slice(dot) : '';
     let stem = dot > 0 ? entry.name.slice(0, dot) : entry.name;
     for (let i = 1; i <= names.size + 1; i++) {
-      const suffix = ' - ' + t('copySuffix') + (i > 1 ? ' (' + i + ')' : '');
-      while (new TextEncoder().encode(stem + suffix + ext).length > 255) {
+      let suffixWord = t('copySuffix');
+      while (suffixWord && new TextEncoder().encode(suffixWord).length > 200) suffixWord = [...suffixWord].slice(0, -1).join('');
+      const suffix = ' - ' + suffixWord + (i > 1 ? ' (' + i + ')' : '');
+      while ((stem || ext) && new TextEncoder().encode(stem + suffix + ext).length > 255) {
         if (stem) stem = [...stem].slice(0, -1).join('');
         else ext = [...ext].slice(0, -1).join('');
       }
@@ -3283,7 +3304,7 @@
   showHiddenInput.addEventListener('change', renderShares);
 
   langSelect.addEventListener('change', () => {
-    langPref = langSelect.value === 'auto' ? 'auto' : (DICT[langSelect.value] ? langSelect.value : 'auto');
+    langPref = langSelect.value === 'auto' ? 'auto' : (hasLang(langSelect.value) ? langSelect.value : 'auto');
     lang = langPref === 'auto' ? detectLang() : langPref;
     applyI18n();
     renderShares();
@@ -3292,6 +3313,8 @@
     renderTrash();
     renderDetails();
     renderDiscover();
+    renderJobs();
+    loginBtn.textContent = loginBtn.disabled ? t('connecting') : t('login');
     if (wasmSettled && !wasmOk) showWasmNotice();
   });
 
