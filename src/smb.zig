@@ -147,6 +147,7 @@ pub const PathInfo = struct {
     is_dir: bool,
     size: u64,
     reparse: bool,
+    inode: u64,
 };
 
 fn infoFromStat(st: lib.Stat64) PathInfo {
@@ -154,6 +155,7 @@ fn infoFromStat(st: lib.Stat64) PathInfo {
         .is_dir = st.smb2_type == lib.SMB2_TYPE_DIRECTORY,
         .size = st.smb2_size,
         .reparse = st.smb2_reparse_tag != 0,
+        .inode = st.smb2_ino,
     };
 }
 
@@ -1188,7 +1190,27 @@ const TreeWalk = struct {
     }
 };
 
-/// Cross-share copy engine used by server jobs. Exactly two contexts for the
+/// Canonical paths within the same share. The worker also compares identities
+/// to reject aliases that do not have the same spelling.
+pub fn copyIntoSelf(from_cp: []const u8, to_cp: []const u8) bool {
+    return from_cp.len == 0 or std.ascii.eqlIgnoreCase(from_cp, to_cp) or
+        (to_cp.len > from_cp.len and to_cp[from_cp.len] == '\\' and
+            std.ascii.eqlIgnoreCase(from_cp, to_cp[0..from_cp.len]));
+}
+
+fn checkCopyAncestors(ctx: *lib.Context, arena: std.mem.Allocator, from_inode: u64, to_cp: []const u8) Error!void {
+    if (from_inode == 0) return error.Unavailable;
+    var parent = parentDir(to_cp);
+    while (true) {
+        const info = try statOnCtx(ctx, arena, parent);
+        if (!info.is_dir or info.reparse or info.inode == from_inode) return error.InvalidPath;
+        if (parent.len == 0) return;
+        if (info.inode == 0) return error.Unavailable;
+        parent = parentDir(parent);
+    }
+}
+
+/// Verified copy engine used by server jobs. Exactly two contexts for the
 /// whole job; plan arena lives until this returns (before terminal transition).
 pub fn copyJob(
     backing: std.mem.Allocator,
@@ -1221,6 +1243,10 @@ pub fn copyJob(
     const buf = try arena.alloc(u8, lib.MAX_WRITE_CHUNK);
     const top = try statOnCtx(src_ctx.?, arena, from_path_cp);
     if (top.reparse) return error.InvalidPath;
+    if (top.is_dir and std.ascii.eqlIgnoreCase(from_share, to_share)) {
+        if (copyIntoSelf(from_path_cp, to_path_cp)) return error.InvalidPath;
+        try checkCopyAncestors(dst_ctx.?, arena, top.inode, to_path_cp);
+    }
     var nodes: std.ArrayList(StagedNode) = .empty;
     var publication_attempted = false;
     defer closeStagedNodes(&dst_ctx, nodes.items, !publication_attempted);
@@ -1280,6 +1306,13 @@ pub fn copyJob(
     const crc = lib.smb2_close(dst_ctx.?, nodes.items[0].fh.?);
     nodes.items[0].fh = null;
     if (crc < 0) return error.CopyPublicationIncomplete;
+}
+
+test "copy destination rejects same directory and descendants, not siblings" {
+    try std.testing.expect(copyIntoSelf("", "new"));
+    try std.testing.expect(copyIntoSelf("Docs", "DOCS"));
+    try std.testing.expect(copyIntoSelf("Docs", "docs\\nested\\copy"));
+    try std.testing.expect(!copyIntoSelf("Docs", "Docs-old\\copy"));
 }
 
 test "canonicalizePath: root and separators" {

@@ -1599,8 +1599,6 @@ fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
 
     if (!smb.validShareName(r.from_share) or !smb.validShareName(r.to_share))
         return respondError(req, alloc, .bad_request, "bad request");
-    if (std.ascii.eqlIgnoreCase(r.from_share, r.to_share))
-        return respondError(req, alloc, .bad_request, "bad request");
     const from_cp = smb.validatePublicPath(alloc, r.from_path) catch
         return respondError(req, alloc, .bad_request, "bad request");
     const to_cp = smb.validatePublicPath(alloc, r.to_path) catch
@@ -1622,7 +1620,8 @@ fn handleCopy(req: *std.http.Server.Request, io: std.Io, alloc: std.mem.Allocato
     // Step 4: SMB prechecks (advisory; worker re-stats authoritatively).
     const from_info = smb.statPath(alloc, toSmb(&creds), r.from_share, from_cp) catch |err|
         return respondSmbError(req, alloc, err);
-    if (from_info.reparse) return respondError(req, alloc, .bad_request, "bad request");
+    if (from_info.reparse or (from_info.is_dir and std.ascii.eqlIgnoreCase(r.from_share, r.to_share) and
+        smb.copyIntoSelf(from_cp, to_cp))) return respondError(req, alloc, .bad_request, "bad request");
 
     const parent = parentDirPath(to_cp);
     const parent_info = smb.statPath(alloc, toSmb(&creds), r.to_share, parent) catch |err|

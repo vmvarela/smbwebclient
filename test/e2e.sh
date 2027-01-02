@@ -473,6 +473,12 @@ s1_copy_file() {
     fail S1 "hash destino distinto o download HTTP $HTTP_CODE"
     return
   fi
+  # Same-share file copy preserves both source and destination, including conflicts.
+  start_copy src s1-src.bin src s1-duplicate.bin
+  [ "$COPY_CODE" = 202 ] && wait_job "$TOKEN" "$COPY_ID" && [ "$JOB_STATE" = done ] &&
+    container_sh 'cmp /shares/src/s1-src.bin /shares/src/s1-duplicate.bin' || { fail S1 "same-share file copy failed"; return; }
+  start_copy src s1-src.bin src s1-duplicate.bin
+  [ "$COPY_CODE" = 409 ] && container_sh 'cmp /shares/src/s1-src.bin /shares/src/s1-duplicate.bin' || { fail S1 "same-share conflict"; return; }
   # A single-file publication collision is rejected and its owned staging file removed.
   container_sh 'truncate -s 64M /shares/src/s1-large.bin' || { fail S1 "large conflict fixture failed"; return; }
   local injector
@@ -534,6 +540,11 @@ s2_copy_dir() {
     fail S2 "staging residual en destino: $residual"
     return
   fi
+  start_copy src s2-src src s2-duplicate
+  [ "$COPY_CODE" = 202 ] && wait_job "$TOKEN" "$COPY_ID" && [ "$JOB_STATE" = done ] &&
+    container_sh 'cmp /shares/src/s2-src/a.bin /shares/src/s2-duplicate/a.bin && cmp /shares/src/s2-src/sub/b.txt /shares/src/s2-duplicate/sub/b.txt' || { fail S2 "same-share directory copy"; return; }
+  start_copy src s2-src src S2-SRC/sub/inside
+  [ "$COPY_CODE" = 400 ] && container_sh 'test ! -e /shares/src/s2-src/sub/inside' && [ -z "$(container_staging src)" ] || { fail S2 "self descendant accepted"; return; }
   pass S2
 }
 
@@ -555,7 +566,7 @@ s3_cancel_dir() {
     return
   fi
 
-  start_copy src s3-src dst s3-dst
+  start_copy src s3-src src s3-dst
   if [ "$COPY_CODE" != "202" ] || [ -z "$COPY_ID" ]; then
     fail S3 "copy inicial HTTP $COPY_CODE"
     return
@@ -601,7 +612,7 @@ s3_cancel_dir() {
     return
   fi
 
-  call GET "/api/list?share=dst&path=" "$TOKEN"
+  call GET "/api/list?share=src&path=" "$TOKEN"
   api_res="$HTTP_BODY"
   if [ "$HTTP_CODE" != "200" ] || api_list_has_name "$api_res" "s3-dst"; then
     fail S3 "destino final presente tras cancel"
@@ -609,7 +620,7 @@ s3_cancel_dir() {
   fi
   deadline=$(( $(date +%s) + 5 ))
   while :; do
-    residual=$(container_staging dst)
+    residual=$(container_staging src)
     if [ -z "$residual" ] && ! api_has_copy_name "$api_res"; then
       break
     fi
@@ -619,11 +630,11 @@ s3_cancel_dir() {
       return
     fi
     sleep 0.1
-    call GET "/api/list?share=dst&path=" "$TOKEN"
+    call GET "/api/list?share=src&path=" "$TOKEN"
     api_res="$HTTP_BODY"
   done
 
-  start_copy src s3-src dst s3-dst
+  start_copy src s3-src src s3-dst
   if [ "$COPY_CODE" != "202" ] || [ -z "$COPY_ID" ]; then
     fail S3 "reintento mismo destino HTTP $COPY_CODE (esperado 202, sin 409)"
     return
@@ -639,7 +650,7 @@ s3_cancel_dir() {
   n=1
   while [ "$n" -le 16 ]; do
     name=$(printf 'f%02d.bin' "$n")
-    download dst "s3-dst/$name" "$dl"
+    download src "s3-dst/$name" "$dl"
     if [ "$HTTP_CODE" != "200" ] || [ "$(sha256_file "$dl")" != "$src_hash" ]; then
       fail S3 "hash destino distinto en $name (HTTP $HTTP_CODE)"
       return

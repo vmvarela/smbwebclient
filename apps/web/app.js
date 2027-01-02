@@ -128,7 +128,7 @@
       cut: 'Cortar',
       paste: 'Pegar',
       detailsPane: 'Panel de detalles',
-      copySameShareUnsupported: 'No se puede copiar dentro del mismo recurso compartido.',
+      copySuffix: 'copia',
       movedSummary: '{count} elementos movidos a {path}',
     movedOne: '1 elemento movido a {path}',
       movePartial: '{ok} completados, {fail} fallidos',
@@ -138,7 +138,7 @@
       copyToShare: 'Recurso compartido de destino',
       copyToDir: 'Carpeta de destino',
       copyToName: 'Nombre de destino',
-      copyNoOtherShare: 'No hay otro recurso compartido disponible.',
+      copyNoOtherShare: 'No hay ningún recurso compartido disponible.',
       copyStarted: 'Copia iniciada.',
       cancel: 'Cancelar',
       jobs: 'Trabajos',
@@ -281,7 +281,7 @@
       cut: 'Cut',
       paste: 'Paste',
       detailsPane: 'Details pane',
-      copySameShareUnsupported: 'Copying within the same share is not supported.',
+      copySuffix: 'Copy',
       movedSummary: 'Moved {count} items to {path}',
     movedOne: '1 item moved to {path}',
       movePartial: '{ok} completed, {fail} failed',
@@ -291,7 +291,7 @@
       copyToShare: 'Destination share',
       copyToDir: 'Destination folder',
       copyToName: 'Destination name',
-      copyNoOtherShare: 'No other shared resource is available.',
+      copyNoOtherShare: 'No shared resource is available.',
       copyStarted: 'Copy started.',
       cancel: 'Cancel',
       jobs: 'Jobs',
@@ -2286,10 +2286,6 @@
   async function pasteSelection(destShare = current.share, destPath = current.path) {
     if (busy || viewMode !== 'files' || !current.share || !clipboard.mode) return;
     const copyOnly = clipboard.mode === 'copy';
-    if (copyOnly && clipboard.share.toLowerCase() === destShare.toLowerCase()) {
-      setStatus(t('copySameShareUnsupported'), true);
-      return;
-    }
     const entries = clipboard.entries;
     const completed = await moveEntries(entries, destShare, destPath, copyOnly);
     if (copyOnly || clipboard.entries !== entries || !completed.size) return;
@@ -2316,12 +2312,35 @@
     }
   }
 
+  function normalizedPath(path) {
+    return path.replace(/[\\/]+/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase();
+  }
+
+  function uniqueCopyName(entry, names) {
+    const dot = entry.is_dir ? -1 : entry.name.lastIndexOf('.');
+    const ext = dot > 0 ? entry.name.slice(dot) : '';
+    let stem = dot > 0 ? entry.name.slice(0, dot) : entry.name;
+    for (let i = 1; i <= names.size + 1; i++) {
+      const suffix = ' - ' + t('copySuffix') + (i > 1 ? ' (' + i + ')' : '');
+      while (stem && new TextEncoder().encode(stem + suffix + ext).length > 255) {
+        stem = [...stem].slice(0, -1).join('');
+      }
+      const name = stem + suffix + ext;
+      if (!validWindowsName(name)) throw new Error(t('invalidName'));
+      if (!names.has(name.toUpperCase())) {
+        names.add(name.toUpperCase());
+        return name;
+      }
+    }
+    throw new Error(t('conflict'));
+  }
+
   async function moveEntries(entries, destShare, destPath, copyOnly) {
     const completed = new Set();
     if (busy || !token || !destShare || !entries.length) return completed;
     const gen = sessionGen;
-    const normalize = (path) => path.replace(/^\/+|\/+$/g, '').toLowerCase();
-    const destination = normalize(destPath);
+    const destination = normalizedPath(destPath);
+    let usedNames;
     const acted = [];
     let movedCount = 0;
     let copiedCount = 0;
@@ -2333,18 +2352,23 @@
       for (const entry of [...entries]) {
         if (gen !== sessionGen) return completed;
         const sameShare = entry.share.toLowerCase() === destShare.toLowerCase();
-        const source = normalize(entry.path);
+        const source = normalizedPath(entry.path);
         const parent = parentDir(source);
-        if (sameShare && (parent === destination ||
+        if (sameShare && ((!copyOnly && parent === destination) ||
             (entry.is_dir && (destination === source || destination.startsWith(source + '/'))))) {
           skipped++;
           continue;
         }
-        const to = joinPath(destPath, entry.name);
-        if (sameShare && copyOnly) { fail++; continue; }
         acted.push({ ...entry });
         try {
-          if (sameShare) {
+          let name = entry.name;
+          if (sameShare && copyOnly && parent === destination) {
+            usedNames ??= new Set((await listEntries(destShare, destPath)).map(item => item.name.toUpperCase()));
+            name = uniqueCopyName(entry, usedNames);
+          }
+          if (gen !== sessionGen) return completed;
+          const to = joinPath(destPath, name);
+          if (sameShare && !copyOnly) {
             const from = entry.path;
             await postJson('/api/rename', { share: entry.share, from, to });
             if (gen !== sessionGen) return completed;
@@ -2375,11 +2399,11 @@
     if (gen !== sessionGen) return completed;
     if (copiedDirectory) refreshBranches(destShare, destPath);
     if (viewMode === 'files' && current.share) {
-      const currentPath = normalize(current.path);
+      const currentPath = normalizedPath(current.path);
       const currentShare = current.share.toLowerCase();
       if ((destShare.toLowerCase() === currentShare && destination === currentPath) ||
           acted.some((entry) => entry.share.toLowerCase() === currentShare &&
-            parentDir(normalize(entry.path)) === currentPath)) {
+            parentDir(normalizedPath(entry.path)) === currentPath)) {
         await loadList();
       }
     }
@@ -2407,19 +2431,18 @@
   function openCopyPicker() {
     const entry = getSelectedEntry();
     if (!entry || busy || viewMode !== 'files' || !current.share) return;
-    copySource = { share: current.share, path: joinPath(current.path, entry.name) };
+    copySource = { name: entry.name, is_dir: entry.is_dir, share: current.share, path: joinPath(current.path, entry.name) };
     copyFromEl.textContent = copySource.share + ' · ' + copySource.path;
     copyErrorEl.hidden = true;
     copyErrorEl.textContent = '';
     copyToShareEl.textContent = '';
-    shares
-      .filter((s) => s.name !== current.share)
-      .forEach((s) => {
-        const opt = document.createElement('option');
-        opt.value = s.name;
-        opt.textContent = s.name;
-        copyToShareEl.appendChild(opt);
-      });
+    shares.forEach((s) => {
+      const opt = document.createElement('option');
+      opt.value = s.name;
+      opt.textContent = s.name;
+      copyToShareEl.appendChild(opt);
+    });
+    copyToShareEl.value = shares.find(s => s.name !== current.share)?.name || current.share;
     const none = copyToShareEl.options.length === 0;
     copyNoShareEl.hidden = !none;
     copyToDirEl.value = current.path;
@@ -2559,10 +2582,10 @@
       for (const job of jobs) {
         if (JOB_ACTIVE.includes(job.state) || previous.get(job.id) === job.state) continue;
         if (['trash_dir', 'restore_dir'].includes(job.kind)) jobsRefreshPending = true;
-        if (['dir', 'restore_dir'].includes(job.kind) && typeof job.to_share === 'string' &&
+        if (['file', 'dir', 'restore_dir'].includes(job.kind) && typeof job.to_share === 'string' &&
             typeof job.to_path === 'string') {
           const path = parentDir(job.to_path);
-          refreshBranches(job.to_share, path);
+          if (job.kind !== 'file') refreshBranches(job.to_share, path);
           if (current.share.toUpperCase() === job.to_share.toUpperCase() &&
               current.path.toUpperCase() === path.toUpperCase()) jobsRefreshPending = true;
         }
@@ -2630,14 +2653,23 @@
     if (!copySource || !copyToShareEl.value) return;
     const name = copyToNameEl.value.trim();
     if (!name) return;
-    const toPath = copyJoin(copyToDirEl.value, name);
+    const source = copySource;
+    const destShare = copyToShareEl.value;
+    const destDir = copyToDirEl.value;
+    let toPath = copyJoin(destDir, name);
     const gen = sessionGen;
     copySubmitBtn.disabled = true;
     try {
+      if (source.share.toLowerCase() === destShare.toLowerCase() &&
+          normalizedPath(source.path) === normalizedPath(toPath)) {
+        const names = new Set((await listEntries(destShare, destDir)).map(item => item.name.toUpperCase()));
+        toPath = copyJoin(destDir, uniqueCopyName(source, names));
+      }
+      if (gen !== sessionGen || copySource !== source || !copyDialog.open) return;
       await postJson('/api/copy', {
-        from_share: copySource.share,
-        from_path: copySource.path,
-        to_share: copyToShareEl.value,
+        from_share: source.share,
+        from_path: source.path,
+        to_share: destShare,
         to_path: toPath
       });
     } catch (err) {
@@ -2734,7 +2766,7 @@
     if (!selectedNames.has(entry.name)) selectEntry(entry);
     draggedEntries = selectionSnapshot();
     e.dataTransfer.setData('text/plain', draggedEntries.map((item) => item.name).join('\n'));
-    e.dataTransfer.effectAllowed = e.altKey ? 'copy' : 'move';
+    e.dataTransfer.effectAllowed = 'copyMove';
     const ghost = document.createElement('div');
     ghost.className = 'drag-ghost';
     ghost.setAttribute('aria-hidden', 'true');
@@ -2765,7 +2797,7 @@
     const target = !busy && resolveDropTarget(e);
     highlightDrop(target?.node || null);
     e.dataTransfer.dropEffect = busy || viewMode !== 'files' ? 'none' : !draggedEntries ? 'copy' : !target ? 'none' :
-      e.dataTransfer.effectAllowed === 'copy' ? 'copy' : 'move';
+      e.ctrlKey || e.altKey || draggedEntries[0].share.toLowerCase() !== target.share.toLowerCase() ? 'copy' : 'move';
   });
   window.addEventListener('dragleave', (e) => {
     if (highlightedDrop && !highlightedDrop.contains(e.relatedTarget)) highlightDrop(null);
@@ -2815,7 +2847,7 @@
     const target = resolveDropTarget(e);
     clearDrop();
     if (entries) {
-      if (target) moveEntries(entries, target.share, target.path, e.altKey || e.dataTransfer.effectAllowed === 'copy');
+      if (target) moveEntries(entries, target.share, target.path, e.ctrlKey || e.altKey);
     } else if (viewMode === 'files') {
       uploadDrop(e.dataTransfer, target || current);
     }

@@ -91,13 +91,31 @@ def exercise(page):
             return route.fulfill(json={})
         if url.path == "/api/copy":
             body = route.request.post_data_json
-            assert body in (
-                {"from_share": "Proyectos", "from_path": name,
-                 "to_share": "Personal", "to_path": "Docs/" + name}
-                for name in ("Renamed", "Descargas")
-            ), body
+            same_share = body["from_share"] == body["to_share"]
+            if same_share:
+                assert (body["from_path"], body["to_path"]) in (
+                    ("Foto.jpg", "Foto - copia.jpg"),
+                    ("Foto.jpg", "Foto - copia (2).jpg"),
+                    ("Foto.jpg", "Foto - copia (3).jpg"),
+                    ("Renamed", "Descargas/Renamed"),
+                ) and body["from_share"] == "Proyectos", body
+                share, src, dst = body["from_share"], body["from_path"], body["to_path"]
+                parent, _, name = dst.rpartition("/")
+                tree[share, parent].append(name)
+                for key in list(tree):
+                    if key[0] == share and (key[1] == src or key[1].startswith(src + "/")):
+                        tree[share, dst + key[1][len(src):]] = list(tree[key])
+                kind = "dir" if (share, src) in tree else "file"
+            else:
+                assert body in (
+                    {"from_share": "Proyectos", "from_path": name,
+                     "to_share": "Personal", "to_path": "Docs/" + name}
+                    for name in ("Renamed", "Descargas")
+                ), body
+                kind = "dir"
             next_job_id += 1
-            jobs.append({"id": str(next_job_id), "kind": "dir", "state": "running", **body})
+            jobs.append({"id": str(next_job_id), "kind": kind,
+                         "state": "done" if same_share else "running", **body})
             return route.fulfill(status=202, json={"job_id": jobs[-1]["id"]})
         if url.path == "/api/delete":
             body = route.request.post_data_json
@@ -584,6 +602,33 @@ def exercise(page):
     page.keyboard.press("ArrowRight")
     expect(folder_copy).to_be_visible()
     expect(child).to_have_count(0)
+
+    # Same-share clipboard duplication chooses distinct names and keeps the source.
+    image = page.locator('#entries-body [data-entry-name="Foto.jpg"]')
+    image.click()
+    page.keyboard.press("Control+c")
+    page.keyboard.press("Control+v")
+    expect(page.locator('#entries-body [data-entry-name="Foto - copia.jpg"]')).to_be_visible()
+    image.focus()
+    page.keyboard.press("Control+v")
+    expect(page.locator('#entries-body [data-entry-name="Foto - copia (2).jpg"]')).to_be_visible()
+    expect(image).to_be_visible()
+
+    # The copy dialog also accepts the current share, including duplicates.
+    image.click(button="right")
+    page.get_by_text("Copiar a…", exact=True).click()
+    page.select_option("#copy-to-share", "Proyectos")
+    page.click("#copy-submit")
+    expect(page.locator('#entries-body [data-entry-name="Foto - copia (3).jpg"]')).to_be_visible()
+    page.click("#btn-close-jobs")
+
+    page.locator('#entries-body [data-entry-name="Renamed"]').click()
+    page.keyboard.press("Control+c")
+    page.dblclick('#entries-body [data-entry-name="Descargas"]')
+    expect(page.locator('#entries-body [data-entry-name="Alias"]')).to_be_visible()
+    page.keyboard.press("Control+v")
+    expect(page.locator('#entries-body [data-entry-name="Renamed"]')).to_be_visible()
+    assert "Renamed" in tree["Proyectos", ""]
     if WASM:
         expect(page.locator("#wasm-note")).to_be_empty()
     assert not unexpected, unexpected
