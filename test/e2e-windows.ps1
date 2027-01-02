@@ -197,6 +197,20 @@ try {
     Require (-not ((Api GET "trash?share=$copyShare").entries.id -contains $nested.id)) 'Restored nested tree remains in trash'
     Write-Host 'PASS cross-share directory copy, rename and nested restore'
 
+    WaitState (Api POST copy 202 @{ from_share = $share; from_path = 'tree/keep.bin'; to_share = $share; to_path = 'same-file.bin' }).job_id done
+    AssertHash "$data/same-file.bin" $hash
+    WaitState (Api POST copy 202 @{ from_share = $share; from_path = 'tree'; to_share = $share; to_path = 'same-tree' }).job_id done
+    AssertHash "$data/same-tree/keep.bin" $hash
+    AssertHash "$data/tree/keep.bin" $hash
+    Require (Test-Path "$data/same-tree/empty" -PathType Container) 'Same-share copy lost empty folder'
+    $null = Api POST copy 409 @{ from_share = $share; from_path = 'tree'; to_share = $share; to_path = 'same-tree' }
+    $null = Api POST copy 400 @{ from_share = $share; from_path = 'tree'; to_share = $share; to_path = 'TREE/empty/inside' }
+    New-Item -ItemType Directory -Path "$data/Árbol" | Out-Null
+    WaitState (Api POST copy 202 @{ from_share = $share; from_path = 'Árbol'; to_share = $share; to_path = 'árbol/inside' }).job_id error
+    Require (-not (Test-Path "$data/Árbol/inside")) 'Unicode alias permitted self-copy'
+    AssertHash "$data/same-tree/keep.bin" $hash
+    Write-Host 'PASS same-share copies and self-copy rejection'
+
     New-Item -ItemType Directory -Path "$data/private" | Out-Null
     SetPrivateAcl "$data/private" @($accounts[0])
     Copy-Item $payload "$data/private/secret.bin"

@@ -98,7 +98,10 @@ at a time. Use Left and Right to collapse or expand a branch and Up and Down
 to move between folders. Enter opens a folder and middle-click opens it in
 a new tab. On narrow screens, open the pane with the button next to Back.
 Drag files or folders onto a navigation folder to move within a share or copy
-between shares; drag local files or folders there to upload them.
+between shares. Hold Ctrl (or Alt) to copy within a share; drag local files or
+folders there to upload them. Ctrl+C/Ctrl+V also copies within the same share,
+and pasting into the same folder chooses an unused copy name. Existing files are
+never overwritten by a copy.
 
 When the file list has focus, type the first letters of a name to select it.
 Repeat a single letter to cycle through matches. Going back or up to the
@@ -128,8 +131,10 @@ Downloads use the browser’s native download manager without buffering the
 whole file in JavaScript. Cancel downloads there; download errors open in a
 separate tab rather than replacing the file browser.
 
-Directory copies are limited to 10,000 entries (including directories) because
-creation handles remain open until publication. Larger trees must be split into
+Directory copies require nonzero directory file IDs; ambiguous identity matches
+across shares are rejected, even when share names differ. Directory copies are
+limited to 10,000 entries (including directories) because creation handles remain
+open until publication. Larger trees must be split into
 smaller operations; servers may impose lower handle limits.
 
 ### Recoverable trash (file phase)
