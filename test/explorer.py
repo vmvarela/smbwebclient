@@ -89,6 +89,13 @@ def exercise(page):
                 if key[0] == share and (key[1] == src or key[1].startswith(src + "/")):
                     tree[share, dst + key[1][len(src):]] = tree.pop(key)
             return route.fulfill(json={})
+        if url.path == "/api/copy":
+            body = route.request.post_data_json
+            assert body == {"from_share": "Proyectos", "from_path": "Renamed",
+                            "to_share": "Personal", "to_path": "Docs/Renamed"}, body
+            next_job_id += 1
+            jobs.append({"id": str(next_job_id), "kind": "dir", "state": "running", **body})
+            return route.fulfill(status=202, json={"job_id": jobs[-1]["id"]})
         if url.path == "/api/delete":
             body = route.request.post_data_json
             assert body == {"share": "Proyectos", "path": "Descargas/Informes", "is_dir": True}
@@ -473,6 +480,7 @@ def exercise(page):
         name = f"Carpeta {index}"
         tree["Personal", ""].append(name)
         tree["Personal", name] = []
+    page.click('#entries-body [data-entry-name="Renamed"]')
     page.click("#btn-nav")
     delayed = []
     page.route("**/api/list?*", lambda route: delayed.append(route), times=1)
@@ -483,14 +491,51 @@ def exercise(page):
     page.keyboard.press("ArrowRight")
     expect(page.locator(".folder-link")).to_have_count(100)
     delayed.pop().fulfill(json={"entries": []})
+    # The pagination button is not a file-list target for destructive shortcuts.
+    dialogs = []
+    page.on("dialog", lambda dialog: dialogs.append(dialog.message))
+    more = page.locator(".more-folders")
+    more.focus()
+    page.keyboard.press("Delete")
+    page.keyboard.press("F2")
+    assert not dialogs
+    expect(editor).to_have_count(0)
     count = len(listings)
-    page.click(".more-folders")
+    more.click()
     expect(page.locator(".folder-link")).to_have_count(102)
     expect(page.locator(".folder-link").nth(100)).to_be_focused()
     expect(docs).to_be_visible()
     assert len(listings) == count
     page.keyboard.press("Escape")
     expect(page.locator("#btn-nav")).to_be_focused()
+
+    # Publish a directory after its destination branch has been expanded.
+    # The job completion must refresh that branch, not merely the active tab.
+    page.set_viewport_size({"width": 1200, "height": 780})
+    page.locator('#entries-body [data-entry-name="Renamed"]').click(button="right")
+    page.get_by_text("Copiar a…", exact=True).click()
+    page.fill("#copy-to-dir", "Docs")
+    page.click("#copy-submit")
+    expect(page.locator(".st-running")).to_be_visible()
+    page.click("#btn-close-jobs")
+    docs.focus()
+    page.keyboard.press("ArrowRight")
+    copied = page.locator('.folder-link[data-drop-share="Personal"][data-drop-path="Docs/Renamed"]')
+    expect(page.locator('#shares-list .folder-link[data-drop-path="Docs/Nueva carpeta"]')).to_be_visible()
+    expect(copied).to_have_count(0)
+    page.keyboard.press("ArrowLeft")
+    delayed = []
+    page.route("**/api/list?*", lambda route: delayed.append(route), times=1)
+    with page.expect_request("**/api/list?*"):
+        page.keyboard.press("ArrowRight")
+    tree["Personal", "Docs"].append("Renamed")
+    tree["Personal", "Docs/Renamed"] = ["Keep.txt"]
+    jobs[-1]["state"] = "done"
+    expect(copied).to_be_visible()
+    delayed.pop().fulfill(json={"entries": []})
+    page.wait_for_timeout(100)
+    expect(copied).to_be_visible()
+    expect(page.locator('#entries-body [data-entry-name="Renamed"]')).to_be_visible()
     if WASM:
         expect(page.locator("#wasm-note")).to_be_empty()
     assert not unexpected, unexpected

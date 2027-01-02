@@ -966,6 +966,15 @@
     }
   }
 
+  function refreshBranches(share, path) {
+    for (const [key, branch] of expanded) {
+      if (branch.share.toUpperCase() !== share.toUpperCase() || branch.path.toUpperCase() !== path.toUpperCase()) continue;
+      const next = { ...branch };
+      expanded.set(key, next);
+      loadBranch(next);
+    }
+  }
+
   function branchContents(share, path, entries) {
     const key = branchKey(share, path);
     const branch = expanded.get(key);
@@ -983,7 +992,7 @@
     renderFolderTree();
   }
 
-  async function toggleBranch(share, path) {
+  function toggleBranch(share, path) {
     const key = branchKey(share, path);
     if (expanded.has(key)) {
       collapseBranch(share, path);
@@ -993,6 +1002,12 @@
     const branch = { share, path, limit: branchSize };
     expanded.set(key, branch);
     renderFolderTree();
+    loadBranch(branch);
+  }
+
+  async function loadBranch(branch) {
+    const { share, path } = branch;
+    const key = branchKey(share, path);
     try {
       const entries = await listEntries(share, path);
       // A collapse, refresh or session change can supersede this request.
@@ -1582,6 +1597,8 @@
       return;
     }
     const gen = sessionGen;
+    const key = branchKey(current.share, current.path);
+    const branch = expanded.get(key);
     setBusy(true);
     setStatus(t('loading'));
     try {
@@ -1596,7 +1613,7 @@
           selectedName = child;
         }
       }
-      branchContents(current.share, current.path, entries);
+      if (expanded.get(key) === branch) branchContents(current.share, current.path, entries);
       setStatus(t('ready'));
       renderEntries();
       if (selectedName) {
@@ -1610,8 +1627,10 @@
     } catch (err) {
       if (gen !== sessionGen || (err && err.stale)) return;
       cachedEntries = [];
-      collapseBranch(current.share, current.path);
-      renderFolderTree();
+      if (expanded.get(key) === branch) {
+        collapseBranch(current.share, current.path);
+        renderFolderTree();
+      }
       renderEntries();
       if (err.status === 401) expireSession(err.message);
       else setStatus(err.message, true);
@@ -2236,7 +2255,6 @@
     if (busy || entry.incomplete) return;
     if (!window.confirm(t('restoreConfirm', { name: entry.original_path }))) return;
     if (await runPost('/api/trash/restore', { share, id: entry.id, is_dir: entry.is_dir, original_path: entry.original_path })) {
-      if (entry.is_dir) invalidateBranch(share, parentDir(entry.original_path));
       await loadList();
       await loadTrash();
     }
@@ -2396,7 +2414,7 @@
   function openCopyPicker() {
     const entry = getSelectedEntry();
     if (!entry || busy || viewMode !== 'files' || !current.share) return;
-    copySource = { share: current.share, path: joinPath(current.path, entry.name), is_dir: entry.is_dir };
+    copySource = { share: current.share, path: joinPath(current.path, entry.name) };
     copyFromEl.textContent = copySource.share + ' · ' + copySource.path;
     copyErrorEl.hidden = true;
     copyErrorEl.textContent = '';
@@ -2545,9 +2563,16 @@
           : [];
       renderJobs();
       updateJobsBadge();
-      if (jobs.some(job => ['trash_dir', 'restore_dir'].includes(job.kind) &&
-          !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) {
-        jobsRefreshPending = true;
+      for (const job of jobs) {
+        if (JOB_ACTIVE.includes(job.state) || previous.get(job.id) === job.state) continue;
+        if (['trash_dir', 'restore_dir'].includes(job.kind)) jobsRefreshPending = true;
+        if (['dir', 'restore_dir'].includes(job.kind) && typeof job.to_share === 'string' &&
+            typeof job.to_path === 'string') {
+          const path = parentDir(job.to_path);
+          refreshBranches(job.to_share, path);
+          if (current.share.toUpperCase() === job.to_share.toUpperCase() &&
+              current.path.toUpperCase() === path.toUpperCase()) jobsRefreshPending = true;
+        }
       }
       // Only process IDs pending when the request started. An evicted job
       // has an unknown outcome: discard potentially stale path references.
@@ -2613,15 +2638,13 @@
     const name = copyToNameEl.value.trim();
     if (!name) return;
     const toPath = copyJoin(copyToDirEl.value, name);
-    const destShare = copyToShareEl.value;
-    const directory = copySource.is_dir;
     const gen = sessionGen;
     copySubmitBtn.disabled = true;
     try {
       await postJson('/api/copy', {
         from_share: copySource.share,
         from_path: copySource.path,
-        to_share: destShare,
+        to_share: copyToShareEl.value,
         to_path: toPath
       });
     } catch (err) {
@@ -2635,7 +2658,6 @@
       return;
     }
     if (gen !== sessionGen) return;
-    if (directory) invalidateBranch(destShare, parentDir(toPath));
     copyDialog.close();
     setStatus(t('copyStarted'));
     openJobsPanel();
@@ -3179,9 +3201,9 @@
     if (inInput) return;
     // The tree can have focus on a different folder from the file selection.
     const treeItem = e.target.closest('.folder-row')?.querySelector('.nav-item');
-    if (treeItem && !e.altKey) {
+    if (sharesList.contains(e.target)) {
       if (['F2', 'Delete'].includes(e.key) || ((e.ctrlKey || e.metaKey) && ['x', 'c', 'a'].includes(key))) return;
-      if ((e.ctrlKey || e.metaKey) && !treeItem.hasAttribute('aria-current')) return;
+      if ((e.ctrlKey || e.metaKey) && !treeItem?.hasAttribute('aria-current')) return;
     }
     if (!busy) {
       let action;
