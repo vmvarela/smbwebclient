@@ -529,6 +529,7 @@ fn jobErrString(err: smb.Error) []const u8 {
         error.DirectoryDeleteIncomplete => "deletion may be partial; the verified archive is retained in trash",
         error.DirectoryRestoreIncomplete => "restoration may have published the destination; inspect it before retrying",
         error.CopyPublicationIncomplete => "copy publication could not be verified; inspect the destination and staging before retrying",
+        error.CopyIdentityUnavailable => "server does not provide directory file identities required for safe copying",
         error.DirectoryStagingPresent => "directory contains hidden staging; inspect it on the SMB server after operations finish",
         error.TrashFileTooLarge => "file exceeds the 512 MiB recoverable trash limit",
         error.DirectoryTooLarge => "directory copy exceeds 10000 entries including directories or the name budget",
@@ -912,7 +913,7 @@ fn respondSmbError(req: *std.http.Server.Request, alloc: std.mem.Allocator, err:
         error.StreamCheckFailed => return respondError(req, alloc, .bad_gateway, "could not verify SMB data streams"),
         error.UnsafeDirectoryServer => return respondError(req, alloc, .conflict, "server cannot safely identify links; see legacy share configuration"),
         error.TrashFileTooLarge => return respondError(req, alloc, .payload_too_large, jobErrString(err)),
-        error.DirectoryDeleteIncomplete, error.DirectoryRestoreIncomplete, error.CopyPublicationIncomplete, error.DirectoryStagingPresent, error.DirectoryTooLarge, error.DirectoryListingTooLarge, error.InvalidRemoteName => return respondError(req, alloc, .conflict, jobErrString(err)),
+        error.DirectoryDeleteIncomplete, error.DirectoryRestoreIncomplete, error.CopyPublicationIncomplete, error.CopyIdentityUnavailable, error.DirectoryStagingPresent, error.DirectoryTooLarge, error.DirectoryListingTooLarge, error.InvalidRemoteName => return respondError(req, alloc, .conflict, jobErrString(err)),
         error.OutOfMemory, error.Unavailable, error.Cancelled => return respondError(req, alloc, .bad_gateway, "bad gateway"),
     }
 }

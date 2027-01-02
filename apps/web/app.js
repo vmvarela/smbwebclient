@@ -2317,15 +2317,16 @@
   }
 
   function uniqueCopyName(entry, names) {
-    const dot = entry.is_dir ? -1 : entry.name.lastIndexOf('.');
-    const ext = dot > 0 ? entry.name.slice(dot) : '';
+    const dot = entry.is_dir || entry.name.endsWith('.') ? -1 : entry.name.lastIndexOf('.');
+    let ext = dot > 0 ? entry.name.slice(dot) : '';
     let stem = dot > 0 ? entry.name.slice(0, dot) : entry.name;
     for (let i = 1; i <= names.size + 1; i++) {
       const suffix = ' - ' + t('copySuffix') + (i > 1 ? ' (' + i + ')' : '');
-      while (stem && new TextEncoder().encode(stem + suffix + ext).length > 255) {
-        stem = [...stem].slice(0, -1).join('');
+      while (new TextEncoder().encode(stem + suffix + ext).length > 255) {
+        if (stem) stem = [...stem].slice(0, -1).join('');
+        else ext = [...ext].slice(0, -1).join('');
       }
-      const name = stem + suffix + ext;
+      const name = stem + suffix + ext.replace(/[. ]+$/, '');
       if (!validWindowsName(name)) throw new Error(t('invalidName'));
       if (!names.has(name.toUpperCase())) {
         names.add(name.toUpperCase());

@@ -7,7 +7,7 @@ const builtin = @import("builtin");
 const trash_store = @import("trash_store.zig");
 const lib = @import("libsmb2/client.zig");
 
-pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete, CopyPublicationIncomplete, DirectoryStagingPresent, DirectoryTooLarge, DirectoryListingTooLarge, InvalidRemoteName, TrashFileTooLarge };
+pub const Error = lib.Error || error{ Cancelled, UnsafeDirectoryServer, DirectoryDeleteIncomplete, DirectoryRestoreIncomplete, CopyPublicationIncomplete, CopyIdentityUnavailable, DirectoryStagingPresent, DirectoryTooLarge, DirectoryListingTooLarge, InvalidRemoteName, TrashFileTooLarge };
 pub const Creds = lib.Creds;
 pub const validShareName = lib.validShareName;
 
@@ -148,6 +148,7 @@ pub const PathInfo = struct {
     size: u64,
     reparse: bool,
     inode: u64,
+    birth: [2]u64,
 };
 
 fn infoFromStat(st: lib.Stat64) PathInfo {
@@ -156,6 +157,7 @@ fn infoFromStat(st: lib.Stat64) PathInfo {
         .size = st.smb2_size,
         .reparse = st.smb2_reparse_tag != 0,
         .inode = st.smb2_ino,
+        .birth = .{ st.smb2_btime, st.smb2_btime_nsec },
     };
 }
 
@@ -1198,14 +1200,18 @@ pub fn copyIntoSelf(from_cp: []const u8, to_cp: []const u8) bool {
             std.ascii.eqlIgnoreCase(from_cp, to_cp[0..from_cp.len]));
 }
 
-fn checkCopyAncestors(ctx: *lib.Context, arena: std.mem.Allocator, from_inode: u64, to_cp: []const u8) Error!void {
-    if (from_inode == 0) return error.Unavailable;
+fn checkCopyAncestors(ctx: *lib.Context, arena: std.mem.Allocator, source: PathInfo, same_share: bool, to_cp: []const u8) Error!void {
+    if (source.inode == 0) return error.CopyIdentityUnavailable;
     var parent = parentDir(to_cp);
     while (true) {
         const info = try statOnCtx(ctx, arena, parent);
-        if (!info.is_dir or info.reparse or info.inode == from_inode) return error.InvalidPath;
+        if (!info.is_dir or info.reparse) return error.InvalidPath;
+        if (info.inode == 0) return error.CopyIdentityUnavailable;
+        // File indices are volume-scoped. Birth time distinguishes most
+        // cross-volume collisions; ambiguous matches are rejected safely.
+        if (info.inode == source.inode and (same_share or source.birth[0] == 0 or info.birth[0] == 0 or
+            std.mem.eql(u64, &source.birth, &info.birth))) return error.InvalidPath;
         if (parent.len == 0) return;
-        if (info.inode == 0) return error.Unavailable;
         parent = parentDir(parent);
     }
 }
@@ -1243,9 +1249,10 @@ pub fn copyJob(
     const buf = try arena.alloc(u8, lib.MAX_WRITE_CHUNK);
     const top = try statOnCtx(src_ctx.?, arena, from_path_cp);
     if (top.reparse) return error.InvalidPath;
-    if (top.is_dir and std.ascii.eqlIgnoreCase(from_share, to_share)) {
-        if (copyIntoSelf(from_path_cp, to_path_cp)) return error.InvalidPath;
-        try checkCopyAncestors(dst_ctx.?, arena, top.inode, to_path_cp);
+    const same_share = std.ascii.eqlIgnoreCase(from_share, to_share);
+    if (top.is_dir) {
+        if (same_share and copyIntoSelf(from_path_cp, to_path_cp)) return error.InvalidPath;
+        try checkCopyAncestors(dst_ctx.?, arena, top, same_share, to_path_cp);
     }
     var nodes: std.ArrayList(StagedNode) = .empty;
     var publication_attempted = false;
@@ -1277,6 +1284,8 @@ pub fn copyJob(
         try checkCancel(cancel);
         try verifyTreeEntries(&dst_ctx, nodes.items);
         try requireAbsent(dst_ctx.?, final_z);
+        // Recheck before closing children, while owned staging can be removed.
+        try checkCopyAncestors(dst_ctx.?, arena, top, same_share, to_path_cp);
         try closeStagedChildren(dst_ctx.?, nodes.items);
     } else {
         if (top.size > std.math.maxInt(i64)) return error.Unavailable;

@@ -131,8 +131,10 @@ Downloads use the browser’s native download manager without buffering the
 whole file in JavaScript. Cancel downloads there; download errors open in a
 separate tab rather than replacing the file browser.
 
-Directory copies are limited to 10,000 entries (including directories) because
-creation handles remain open until publication. Larger trees must be split into
+Directory copies require nonzero directory file IDs; ambiguous identity matches
+across shares are rejected, even when share names differ. Directory copies are
+limited to 10,000 entries (including directories) because creation handles remain
+open until publication. Larger trees must be split into
 smaller operations; servers may impose lower handle limits.
 
 ### Recoverable trash (file phase)

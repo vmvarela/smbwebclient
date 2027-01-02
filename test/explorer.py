@@ -98,6 +98,8 @@ def exercise(page):
                     ("Foto.jpg", "Foto - copia (2).jpg"),
                     ("Foto.jpg", "Foto - copia (3).jpg"),
                     ("Renamed", "Descargas/Renamed"),
+                    ("Foto.jpg", "Descargas/Foto.jpg"),
+                    ("file.", "file. - copia"),
                 ) and body["from_share"] == "Proyectos", body
                 share, src, dst = body["from_share"], body["from_path"], body["to_path"]
                 parent, _, name = dst.rpartition("/")
@@ -629,6 +631,27 @@ def exercise(page):
     page.keyboard.press("Control+v")
     expect(page.locator('#entries-body [data-entry-name="Renamed"]')).to_be_visible()
     assert "Renamed" in tree["Proyectos", ""]
+
+    # A modifier drag into another folder in the same share must copy, not move.
+    page.click("#btn-up")
+    expect(image).to_be_visible()
+    page.keyboard.down("Control")
+    try:
+        with page.expect_response("**/api/copy"):
+            image.drag_to(destination)
+    finally:
+        page.keyboard.up("Control")
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+    assert "Foto.jpg" in tree["Proyectos", "Descargas"]
+    expect(image).to_be_visible()
+
+    tree["Proyectos", ""].append("file.")
+    page.click("#btn-refresh")
+    trailing = page.locator('#entries-body [data-entry-name="file."]')
+    trailing.click()
+    page.keyboard.press("Control+c")
+    page.keyboard.press("Control+v")
+    expect(page.locator('#entries-body [data-entry-name="file. - copia"]')).to_be_visible()
     if WASM:
         expect(page.locator("#wasm-note")).to_be_empty()
     assert not unexpected, unexpected
