@@ -69,7 +69,11 @@
       chooseFile: 'Elegir fichero',
       fileTooLarge: 'El fichero supera el máximo de 512 MiB.',
       newFolder: 'Nueva carpeta',
-      newFolderPrompt: 'Nombre de la carpeta nueva:',
+      navigationPane: 'Panel de navegación',
+      expandFolder: 'Expandir {name}',
+      collapseFolder: 'Contraer {name}',
+      moreFolders: 'Mostrar más carpetas',
+      noFolders: 'Sin subcarpetas',
       rename: 'Renombrar',
       renameNamed: 'Renombrar {name}',
       delete: 'Eliminar',
@@ -218,7 +222,11 @@
       chooseFile: 'Choose file',
       fileTooLarge: 'The file exceeds the 512 MiB limit.',
       newFolder: 'New folder',
-      newFolderPrompt: 'Name of the new folder:',
+      navigationPane: 'Navigation pane',
+      expandFolder: 'Expand {name}',
+      collapseFolder: 'Collapse {name}',
+      moreFolders: 'Show more folders',
+      noFolders: 'No subfolders',
       rename: 'Rename',
       renameNamed: 'Rename {name}',
       delete: 'Delete',
@@ -804,6 +812,8 @@
     }
     token = '';
     tabs.length = pins.length = 0;
+    expanded.clear();
+    setNavOpen(false);
     activeTab = null;
     server = '';
     document.title = t('appTitle');
@@ -813,6 +823,7 @@
     cachedEntries = [];
     cachedTrash = [];
     trashShare = '';
+    prefix = '';
     selectedName = '';
     selectedNames.clear();
     clearClipboard();
@@ -882,7 +893,6 @@
     const focused = document.activeElement;
     const pinFocus = $('pinned-list').contains(focused);
     const focusedIndex = pinFocus ? [...$('pinned-list').children].indexOf(focused.closest('li')) : -1;
-    const shareFocus = sharesList.contains(focused) ? focused.dataset.share : null;
     $('pinned-list').replaceChildren();
     for (const pin of pins) {
       const li = document.createElement('li');
@@ -912,39 +922,217 @@
       const li = $('pinned-list').children[focusedIndex] || $('pinned-list').lastElementChild;
       (li?.firstElementChild || $('server-toggle')).focus({ preventScroll: true });
     }
-    sharesList.textContent = '';
-    const visible = visibleShares();
-    if (!visible.length) {
-      const li = document.createElement('li');
-      li.className = 'empty-msg';
-      li.textContent = t('noShares');
-      sharesList.appendChild(li);
+    renderFolderTree();
+  }
+
+  // Fetch only explicitly expanded branches. Keep directory names in memory
+  // for this session, and limit how many siblings we render at once.
+  const expanded = new Map();
+  const branchSize = 100;
+  const branchKey = (share, path) => JSON.stringify([share, path]);
+
+  function setNavOpen(open) {
+    $('nav-pane').classList.toggle('nav-open', open);
+    $('btn-nav').setAttribute('aria-expanded', String(open));
+  }
+
+  $('btn-nav').addEventListener('click', () => {
+    setNavOpen(!$('nav-pane').classList.contains('nav-open'));
+  });
+  document.addEventListener('pointerdown', e => {
+    if (!e.target.closest('#nav-pane, #btn-nav')) setNavOpen(false);
+  });
+  $('nav-pane').addEventListener('click', e => {
+    if (e.target.closest('.nav-item:not(#server-toggle, .more-folders)')) setNavOpen(false);
+  });
+
+  function collapseBranch(share, path) {
+    for (const [key, branch] of expanded) {
+      if (branch.share === share && (!path || branch.path === path || branch.path.startsWith(path + '/'))) {
+        expanded.delete(key);
+      }
+    }
+  }
+
+  // Refresh open branches, including possible case-insensitive aliases.
+  function refreshBranches(share, path) {
+    for (const [key, branch] of expanded) {
+      if (branch.share.toUpperCase() !== share.toUpperCase() || branch.path.toUpperCase() !== path.toUpperCase()) continue;
+      const next = { ...branch };
+      expanded.set(key, next);
+      loadBranch(next);
+    }
+  }
+
+  function branchContents(share, path, entries) {
+    const key = branchKey(share, path);
+    const branch = expanded.get(key);
+    if (!branch) return;
+    const names = entries.filter(entry => entry.is_dir).map(entry => entry.name);
+    const compare = new Intl.Collator(lang, { numeric: true, sensitivity: 'base' });
+    names.sort(compare.compare);
+    const children = new Set(names);
+    for (const child of expanded.values()) {
+      if (child.share !== share || child.path === path || (path && !child.path.startsWith(path + '/'))) continue;
+      const name = child.path.slice(path ? path.length + 1 : 0).split('/')[0];
+      if (!children.has(name)) collapseBranch(share, child.path);
+    }
+    expanded.set(key, { ...branch, names });
+    renderFolderTree();
+  }
+
+  function toggleBranch(share, path) {
+    const key = branchKey(share, path);
+    if (expanded.has(key)) {
+      collapseBranch(share, path);
+      renderFolderTree();
       return;
     }
-    visible.forEach((share) => {
+    const branch = { share, path, limit: branchSize };
+    expanded.set(key, branch);
+    renderFolderTree();
+    loadBranch(branch);
+  }
+
+  async function loadBranch(branch) {
+    const { share, path } = branch;
+    const key = branchKey(share, path);
+    try {
+      const entries = await listEntries(share, path);
+      // A collapse, refresh or session change can supersede this request.
+      if (expanded.get(key) === branch) branchContents(share, path, entries);
+    } catch (err) {
+      if (expanded.get(key) !== branch) return;
+      collapseBranch(share, path);
+      renderFolderTree();
+      handleApiError(err);
+    }
+  }
+
+  function renderFolderTree(requestFocus) {
+    const focused = document.activeElement;
+    const previous = $('nav-pane').scrollTop;
+    const focusKey = requestFocus || (sharesList.contains(focused) && focused.closest('li')?.dataset.key);
+    let focusTarget, active;
+    const fragment = document.createDocumentFragment();
+
+    function appendFolder(parent, share, path, name, depth) {
+      const key = branchKey(share.name, path);
+      const branch = expanded.get(key);
       const li = document.createElement('li');
+      li.dataset.key = key;
+      const row = document.createElement('div');
+      row.className = 'folder-row';
+      row.style.setProperty('--level', Math.min(depth, 5));
+      li.append(row);
+      parent.append(li);
+
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'branch-toggle';
+      toggle.setAttribute('aria-expanded', String(!!branch));
+      toggle.setAttribute('aria-label', t(branch ? 'collapseFolder' : 'expandFolder', { name }));
+      toggle.append(svgIcon(branch ? 'chevD' : 'chevR', 13));
+      toggle.addEventListener('click', () => toggleBranch(share.name, path));
+      if (share.type === 'disk') row.append(toggle);
+
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'nav-item share-btn' + (viewMode === 'files' && share.name === current.share ? ' active' : '');
-      btn.dataset.share = share.name;
-      btn.title = share.name;
-      if (share.hidden || share.type === 'ipc') btn.classList.add('is-hidden-share');
-      btn.setAttribute('aria-label', share.name);
-      btn.appendChild(iconSpan(shareIconName(share.type), 18));
-      const nameEl = document.createElement('span');
-      nameEl.className = 'share-name';
-      nameEl.textContent = share.name;
-      const typeEl = document.createElement('span');
-      typeEl.className = 'share-type';
-      typeEl.textContent = typeof share.type === 'string' ? share.type : '';
-      btn.appendChild(nameEl);
-      if (share.type !== 'disk') btn.appendChild(typeEl);
-      btn.addEventListener('click', () => { goTo(share.name, ''); });
-      li.appendChild(btn);
-      sharesList.appendChild(li);
-      if (shareFocus === share.name) btn.focus({ preventScroll: true });
-    });
+      btn.className = 'nav-item ' + (path ? 'folder-link' : 'share-btn');
+      if (!path) btn.dataset.share = share.name;
+      btn.dataset.dropShare = share.name;
+      btn.dataset.dropPath = path;
+      btn.title = uncPath({ share: share.name, path });
+      btn.setAttribute('aria-label', name);
+      const label = document.createElement('span');
+      label.className = 'share-name';
+      label.textContent = name;
+      btn.append(iconSpan(path ? 'folder' : shareIconName(share.type), 18), label);
+      if (!path && share.type !== 'disk') {
+        const badge = document.createElement('span');
+        badge.className = 'share-type';
+        badge.textContent = share.type;
+        btn.append(badge);
+      }
+      btn.addEventListener('click', () => goTo(share.name, path));
+      btn.addEventListener('auxclick', e => {
+        if (e.button === 1) newTab({ share: share.name, path });
+      });
+      row.append(btn);
+      if (viewMode === 'files' && share.name === current.share &&
+          (!path || path === current.path || current.path.startsWith(path + '/'))) {
+        active = row;
+        if (path === current.path) btn.setAttribute('aria-current', 'location');
+      }
+      if (key === focusKey) focusTarget = focused.matches('.branch-toggle') ? toggle : btn;
+      if (!branch) return;
+      const list = document.createElement('ul');
+      li.append(list);
+      if (!branch.names?.length) {
+        const note = document.createElement('li');
+        note.className = 'empty-msg';
+        note.textContent = t(branch.names ? 'noFolders' : 'loading');
+        list.append(note);
+        return;
+      }
+      for (const child of branch.names.slice(0, branch.limit)) {
+        appendFolder(list, share, joinPath(path, child), child, depth + 1);
+      }
+      if (branch.names.length > branch.limit) {
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'nav-item more-folders';
+        more.textContent = t('moreFolders');
+        more.addEventListener('click', () => {
+          const next = joinPath(path, branch.names[branch.limit]);
+          branch.limit += branchSize;
+          renderFolderTree(branchKey(share.name, next));
+        });
+        const item = document.createElement('li');
+        item.append(more);
+        list.append(item);
+      }
+    }
+
+    for (const share of visibleShares()) appendFolder(fragment, share, '', share.name, 0);
+    if (!fragment.childElementCount) {
+      const note = document.createElement('li');
+      note.className = 'empty-msg';
+      note.textContent = t('noShares');
+      fragment.append(note);
+    }
+    active?.classList.add('active');
+    sharesList.replaceChildren(fragment);
+    if (focusKey) (focusTarget || $('server-toggle')).focus({ preventScroll: true });
+    $('nav-pane').scrollTop = previous;
+    if (requestFocus) focusTarget?.scrollIntoView({ block: 'nearest' });
   }
+
+  sharesList.addEventListener('keydown', e => {
+    const row = e.target.closest('.folder-row');
+    if (!row || e.altKey || e.ctrlKey || e.metaKey) return;
+    const toggle = row.querySelector('.branch-toggle');
+    const open = toggle?.getAttribute('aria-expanded') === 'true';
+    const rows = [...sharesList.querySelectorAll('.folder-row')].filter(item => item.offsetHeight);
+    const index = rows.indexOf(row);
+    let next;
+    switch (e.key) {
+      case 'ArrowDown': next = rows[index + 1]; break;
+      case 'ArrowUp': next = rows[index - 1]; break;
+      case 'ArrowRight':
+        if (toggle && !toggle.offsetHeight) setNavOpen(true);
+        if (!open) toggle?.click();
+        else next = row.nextElementSibling?.querySelector('.folder-row');
+        break;
+      case 'ArrowLeft':
+        if (open) toggle.click();
+        else next = row.parentElement.parentElement.closest('li')?.firstElementChild;
+        break;
+      default: return;
+    }
+    e.preventDefault();
+    next?.querySelector('.nav-item')?.focus();
+  });
 
   function renderLocation() {
     renderTabs();
@@ -1371,7 +1559,7 @@
     }
     applyEntrySelection();
     if (editor) {
-      const row = entryNode(editor.dataset.original);
+      const row = editor.hasAttribute('data-create') ? folderDraft() : entryNode(editor.dataset.original);
       if (row) positionEditor(editor, row);
       else {
         editor.blur();
@@ -1383,7 +1571,13 @@
   }
 
   /* ── Listing & download ── */
-  async function loadList() {
+  async function listEntries(share, path) {
+    const data = await fetchJson('/api/list?' + new URLSearchParams({ share, path }));
+    return Array.isArray(data?.entries) ? data.entries.filter(e => e && typeof e.name === 'string') : [];
+  }
+
+  async function loadList(previous) {
+    prefix = '';
     selectedName = '';
     selectedNames.clear();
     if (!current.share) {
@@ -1392,23 +1586,40 @@
       return;
     }
     const gen = sessionGen;
+    const key = branchKey(current.share, current.path);
+    const branch = expanded.get(key);
     setBusy(true);
     setStatus(t('loading'));
     try {
-      const qs =
-        '?share=' + encodeURIComponent(current.share) +
-        '&path=' + encodeURIComponent(current.path);
-      const data = await fetchJson('/api/list' + qs);
+      const entries = await listEntries(current.share, current.path);
       if (gen !== sessionGen) return;
-      cachedEntries =
-        data && Array.isArray(data.entries)
-          ? data.entries.filter((e) => e && typeof e.name === 'string')
-          : [];
+      cachedEntries = entries;
+      if (previous?.share === current.share && previous.path) {
+        const child = locationName(previous);
+        if (previous.path === joinPath(current.path, child) &&
+            entries.some(item => item.name === child && item.is_dir)) {
+          selectedNames.add(child);
+          selectedName = child;
+        }
+      }
+      if (expanded.get(key) === branch) branchContents(current.share, current.path, entries);
       setStatus(t('ready'));
       renderEntries();
+      if (selectedName) {
+        const child = entryNode(selectedName);
+        child?.scrollIntoView({ block: 'nearest' });
+        if (!sharesList.contains(document.activeElement)) child?.focus({ preventScroll: true });
+      } else if (previous && document.activeElement === document.body) {
+        // Opening a folder removed the focused row. Accept typing immediately.
+        filesWrap.focus({ preventScroll: true });
+      }
     } catch (err) {
       if (gen !== sessionGen || (err && err.stale)) return;
       cachedEntries = [];
+      if (expanded.get(key) === branch) {
+        collapseBranch(current.share, current.path);
+        renderFolderTree();
+      }
       renderEntries();
       if (err.status === 401) expireSession(err.message);
       else setStatus(err.message, true);
@@ -1419,11 +1630,12 @@
 
   async function goTo(share, path, options) {
     if (busy) return;
+    const previous = current;
     showFilesView();
     navigateTo(share, path, options);
     renderShares();
     renderLocation();
-    await loadList();
+    await loadList(previous);
   }
 
   function downloadEntry(entry, entryPath) {
@@ -1507,6 +1719,7 @@
     }
     setBusy(true);
     const failedDirs = new Set();
+    const changedParents = new Set();
     let madeDirs = 0;
     for (const dir of mkdirs) {
       const parent = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
@@ -1517,6 +1730,7 @@
       }
       try {
         await postJson('/api/mkdir', { share: destShare, path: joinPath(destPath, dir) });
+        changedParents.add(parentDir(joinPath(destPath, dir)));
         madeDirs++;
       } catch (err) {
         if (gen !== sessionGen || err?.stale) return;
@@ -1527,6 +1741,7 @@
         if (!fileDirs.has(dir)) failCount++;
       }
     }
+    for (const parent of changedParents) refreshBranches(destShare, parent);
     let okCount = 0;
     let lastName = '';
     for (const { file, name, dir } of files) {
@@ -1569,15 +1784,31 @@
     uploadInput.value = '';
   }
 
-  async function createFolder() {
-    if (busy || !current.share) return;
-    const name = window.prompt(t('newFolderPrompt'));
-    if (name === null) return;
-    const seg = name.trim();
-    if (!seg) return;
-    if (await runPost('/api/mkdir', { share: current.share, path: joinPath(current.path, seg) })) {
-      await loadList();
+  // The draft is deliberately outside cachedEntries and selection/drag targets.
+  function folderDraft() {
+    const details = viewKind === 'details';
+    const node = document.createElement(details ? 'tr' : 'div');
+    node.className = 'folder-draft selected' + (details ? '' : ' item-card');
+    const cell = details ? node.insertCell() : node;
+    if (details) {
+      cell.className = 'entry-name-cell';
+      cell.colSpan = 4;
     }
+    const label = document.createElement('span');
+    if (!details) label.className = 'item-name';
+    label.textContent = t('newFolder');
+    cell.append(iconSpan('folder', details ? 18 : 64), label);
+    (details ? entriesBody : iconsGrid).prepend(node);
+    return node;
+  }
+
+  function createFolder() {
+    if (busy || !current.share || viewMode !== 'files') return;
+    const names = new Set(cachedEntries.map(item => item.name.toUpperCase()));
+    const base = t('newFolder');
+    let name = base;
+    for (let i = 2; names.has(name.toUpperCase()); ++i) name = base + ' (' + i + ')';
+    editName({ name, is_dir: true }, null, current.path, current.share);
   }
 
   function entryNodes() {
@@ -1586,6 +1817,10 @@
 
   function entryNode(name) {
     return Array.from(entryNodes()).find(node => node.dataset.entryName === name);
+  }
+
+  function parentDir(path) {
+    return path.slice(0, Math.max(0, path.lastIndexOf('/')));
   }
 
   // A move changes the path of a whole subtree. A delete removes links and
@@ -1612,6 +1847,12 @@
       }
     }
     if (!directory) return;
+    // Invalidate affected branches before old responses can populate them.
+    for (const branch of expanded.values()) {
+      if (matches(branch) || ambiguous(branch)) collapseBranch(branch.share, branch.path);
+    }
+    refreshBranches(share, parentDir(from));
+    if (to !== null && parentDir(from) !== parentDir(to)) refreshBranches(share, parentDir(to));
     const lists = [pins, jsHistory, forwardStack];
     for (const tab of tabs) {
       if (tab !== activeTab) lists.push(tab.history, tab.forward);
@@ -1627,7 +1868,7 @@
     // Duplicate tabs and their histories can share location objects.
     for (const item of locations) {
       if (ambiguous(item)) item.path = '';
-      else if (matches(item)) item.path = to === null ? from.slice(0, Math.max(0, from.lastIndexOf('/'))) :
+      else if (matches(item)) item.path = to === null ? parentDir(from) :
         to + item.path.slice(from.length);
     }
     restoreNavigation();
@@ -1649,22 +1890,33 @@
     // Place the editor beside the scroll surface, outside the draggable row/button.
     const bounds = filesWrap.getBoundingClientRect();
     const rect = label.getBoundingClientRect();
-    const width = Math.min(bounds.width, Math.max(180, rect.width + 28));
+    const card = node.matches('.item-card') && node.getBoundingClientRect();
+    const width = Math.min(bounds.width, card ? card.width : Math.max(180, rect.width + 28));
+    const left = card ? card.left : rect.left - 4;
+    node.classList.add('editing-name');
     editor.style.width = width + 'px';
-    editor.style.left = Math.max(0, Math.min(rect.left - bounds.left - 4, bounds.width - width)) + 'px';
+    editor.style.left = Math.max(0, Math.min(left - bounds.left, bounds.width - width)) + 'px';
     editor.style.top = Math.max(0, Math.min(rect.top - bounds.top - 4, bounds.height - 32)) + 'px';
   }
 
-  function renameEntry(entry, entryPath, basePath, share) {
+  function editName(entry, entryPath, basePath, share) {
     if (busy || viewMode !== 'files') return;
-    const node = entryNode(entry.name);
+    const creating = entryPath === null;
+    const previousName = selectedName;
+    if (creating) {
+      selectedNames.clear();
+      selectedName = '';
+      applyEntrySelection();
+    }
+    const node = creating ? folderDraft() : entryNode(entry.name);
     if (!node) return;
     const gen = sessionGen;
     const editor = document.createElement('input');
     editor.type = 'text';
     editor.className = 'rename-editor';
     editor.value = entry.name;
-    editor.setAttribute('aria-label', t('renameNamed', { name: entry.name }));
+    editor.setAttribute('aria-label', creating ? t('newFolder') : t('renameNamed', { name: entry.name }));
+    if (creating) editor.dataset.create = '';
     editor.dataset.original = entry.name;
     positionEditor(editor, node);
     filesWrap.append(editor);
@@ -1672,16 +1924,20 @@
     const dot = entry.name.lastIndexOf('.');
     editor.setSelectionRange(0, !entry.is_dir && dot > 0 ? dot : entry.name.length);
     editor.addEventListener('input', () => editor.setCustomValidity(''));
-    editor.addEventListener('blur', () => editor.remove());
+    editor.addEventListener('blur', () => {
+      editor.remove();
+      if (creating) filesWrap.querySelector('.folder-draft')?.remove();
+      else entryNode(entry.name)?.classList.remove('editing-name');
+    });
     editor.addEventListener('keydown', async (e) => {
       if (e.isComposing || !['Escape', 'Enter'].includes(e.key)) return;
       e.preventDefault();
       e.stopPropagation();
       if (editor.readOnly) return;
       const seg = editor.value;
-      if (e.key === 'Escape' || seg === entry.name) {
+      if (e.key === 'Escape' || (!creating && seg === entry.name)) {
         editor.blur();
-        entryNode(entry.name)?.focus();
+        entryNode(creating ? previousName : entry.name)?.focus();
         return;
       }
       if (busy || !editor.isConnected) return;
@@ -1692,7 +1948,9 @@
       }
       const to = joinPath(basePath, seg);
       editor.readOnly = true;
-      const ok = await runPost('/api/rename', { share, from: entryPath, to });
+      const ok = creating
+        ? await runPost('/api/mkdir', { share, path: to })
+        : await runPost('/api/rename', { share, from: entryPath, to });
       if (gen !== sessionGen) return;
       if (!ok) {
         if (!editor.isConnected) return;
@@ -1702,12 +1960,17 @@
         return;
       }
       editor.blur();
-      updateLocations(share, entryPath, to, entry.is_dir);
+      if (creating) {
+        searchInput.value = searchText = '';
+        refreshBranches(share, basePath);
+      } else {
+        updateLocations(share, entryPath, to, entry.is_dir);
+      }
       await loadList();
       if (gen !== sessionGen) return;
-      const renamed = entryNode(seg);
-      renamed?.focus();
-      renamed?.click();
+      const saved = entryNode(seg);
+      saved?.focus();
+      saved?.click();
     });
   }
 
@@ -1972,7 +2235,7 @@
         () => { openEntry(entry, entryPath); }
       ));
       actions.appendChild(detailsAction(t('copy'), 'copy', () => { openCopyPicker(); }));
-      actions.appendChild(detailsAction(t('rename'), 'pencil', () => { renameEntry(entry, entryPath, basePath, share); }));
+      actions.appendChild(detailsAction(t('rename'), 'pencil', () => { editName(entry, entryPath, basePath, share); }));
       actions.appendChild(detailsAction(t('delete'), 'trash', deleteEntry, true));
       detailsPane.appendChild(actions);
     }
@@ -2058,11 +2321,11 @@
     if (busy || !token || !destShare || !entries.length) return completed;
     const gen = sessionGen;
     const normalize = (path) => path.replace(/^\/+|\/+$/g, '').toLowerCase();
-    const parentDir = (path) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
     const destination = normalize(destPath);
     const acted = [];
     let movedCount = 0;
     let copiedCount = 0;
+    let copiedDirectory = false;
     let skipped = 0;
     let fail = 0;
     setBusy(true);
@@ -2093,6 +2356,7 @@
             });
             if (!await waitForCopy(result.job_id, gen)) { fail++; continue; }
             if (gen !== sessionGen) return completed;
+            copiedDirectory ||= entry.is_dir;
             copiedCount++;
           }
           completed.add(entry);
@@ -2109,6 +2373,7 @@
       if (gen === sessionGen) setBusy(false);
     }
     if (gen !== sessionGen) return completed;
+    if (copiedDirectory) refreshBranches(destShare, destPath);
     if (viewMode === 'files' && current.share) {
       const currentPath = normalize(current.path);
       const currentShare = current.share.toLowerCase();
@@ -2291,9 +2556,16 @@
           : [];
       renderJobs();
       updateJobsBadge();
-      if (jobs.some(job => ['trash_dir', 'restore_dir'].includes(job.kind) &&
-          !JOB_ACTIVE.includes(job.state) && previous.get(job.id) !== job.state)) {
-        jobsRefreshPending = true;
+      for (const job of jobs) {
+        if (JOB_ACTIVE.includes(job.state) || previous.get(job.id) === job.state) continue;
+        if (['trash_dir', 'restore_dir'].includes(job.kind)) jobsRefreshPending = true;
+        if (['dir', 'restore_dir'].includes(job.kind) && typeof job.to_share === 'string' &&
+            typeof job.to_path === 'string') {
+          const path = parentDir(job.to_path);
+          refreshBranches(job.to_share, path);
+          if (current.share.toUpperCase() === job.to_share.toUpperCase() &&
+              current.path.toUpperCase() === path.toUpperCase()) jobsRefreshPending = true;
+        }
       }
       // Only process IDs pending when the request started. An evicted job
       // has an unknown outcome: discard potentially stale path references.
@@ -2446,12 +2718,12 @@
       const entry = cachedEntries.find((item) => item.name === node.dataset.entryName);
       if (entry?.is_dir) return { node, share: current.share, path: joinPath(current.path, entry.name) };
     }
-    const crumb = e.target.closest('[data-drop-share][data-drop-path]');
+    const crumb = e.target.closest('.folder-row')?.querySelector('.nav-item') ||
+      e.target.closest('[data-drop-share][data-drop-path]');
     if (crumb) return { node: crumb, share: crumb.dataset.dropShare, path: crumb.dataset.dropPath };
     const address = e.target.closest('.address-bar');
     if (address && current.share) return { node: address, ...current };
-    const share = e.target.closest('.share-btn[data-share]');
-    return share ? { node: share, share: share.dataset.share, path: '' } : null;
+    return null;
   }
 
   filesWrap.addEventListener('dragstart', (e) => {
@@ -2675,7 +2947,7 @@
   });
   renameBtn.addEventListener('click', () => {
     const entry = getSelectedEntry();
-    if (entry) renameEntry(entry, joinPath(current.path, entry.name), current.path, current.share);
+    if (entry) editName(entry, joinPath(current.path, entry.name), current.path, current.share);
   });
   deleteCmdBtn.addEventListener('click', deleteEntry);
   downloadCmdBtn.addEventListener('click', () => {
@@ -2832,8 +3104,36 @@
   window.addEventListener('resize', closeAllMenus);
   window.visualViewport?.addEventListener('resize', closeAllMenus);
   window.addEventListener('scroll', closeEntryMenu, true);
+  let prefix = '';
+  let lastTyped = 0;
+  filesWrap.addEventListener('focusout', e => {
+    if (!filesWrap.contains(e.relatedTarget)) prefix = '';
+  });
+
   filesWrap.addEventListener('keydown', (e) => {
-    if (busy || e.altKey || e.ctrlKey || e.metaKey || e.target.closest('input, th')) return;
+    if (busy || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.target.closest('input, th')) return;
+    if (e.key.length === 1 && e.key !== ' ') {
+      e.preventDefault();
+      const letter = e.key.toLocaleLowerCase(lang);
+      const now = performance.now();
+      if (now - lastTyped > 1000 || prefix === letter) prefix = '';
+      lastTyped = now;
+      const nodes = Array.from(entryNodes());
+      const index = nodes.indexOf(e.target.closest('[data-entry-name]'));
+      const start = Math.max(0, prefix ? index : index + 1);
+      prefix += letter;
+      for (let i = 0; i < nodes.length; ++i) {
+        const node = nodes[(start + i) % nodes.length];
+        const name = node.dataset.entryName;
+        if (!name.toLocaleLowerCase(lang).startsWith(prefix)) continue;
+        node.focus({ preventScroll: true });
+        node.scrollIntoView({ block: 'nearest' });
+        selectEntry(cachedEntries.find(item => item.name === name));
+        break;
+      }
+      return;
+    }
+    prefix = '';
     const moves = ['ArrowUp', 'ArrowDown', 'Home', 'End'];
     if (viewKind === 'icons') moves.push('ArrowLeft', 'ArrowRight');
     if (!moves.includes(e.key)) return;
@@ -2854,6 +3154,11 @@
     if (e.key === 'F5' && current.share && !e.shiftKey && !e.ctrlKey) {
       e.preventDefault();
       if (!busy && !copyDialog.open) refreshBtn.click();
+      return;
+    }
+    if (e.key === 'Escape' && $('nav-pane').classList.contains('nav-open')) {
+      setNavOpen(false);
+      $('btn-nav').focus();
       return;
     }
     if (e.key === 'Escape' && e.target === searchInput) {
@@ -2887,6 +3192,12 @@
       }
     }
     if (inInput) return;
+    // The tree can have focus on a different folder from the file selection.
+    const treeItem = e.target.closest('.folder-row')?.querySelector('.nav-item');
+    if (sharesList.contains(e.target)) {
+      if (['F2', 'Delete'].includes(e.key) || ((e.ctrlKey || e.metaKey) && ['x', 'c', 'a'].includes(key))) return;
+      if ((e.ctrlKey || e.metaKey) && !treeItem?.hasAttribute('aria-current')) return;
+    }
     if (!busy) {
       let action;
       if (e.altKey && !e.ctrlKey) {
@@ -3179,11 +3490,12 @@
   btnBack.addEventListener('click', async () => {
     if (busy) return;
     if (viewMode === 'trash') return closeTrashBtn.click();
+    const previous = current;
     if (goBack()) {
       showFilesView();
       renderShares();
       renderLocation();
-      await loadList();
+      await loadList(previous);
     }
   });
 

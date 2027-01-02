@@ -25,6 +25,7 @@ def exercise(page):
         ("Personal", "Docs"): ["Privado.txt"],
     }
     renames = []
+    creations = []
     listings = []
     unexpected = []
     jobs = []
@@ -61,6 +62,16 @@ def exercise(page):
                     for name in tree[canonical]
                 ]
                 return route.fulfill(json={"entries": entries})
+        if url.path == "/api/mkdir":
+            body = route.request.post_data_json
+            creations.append(body)
+            share, path = body["share"], body["path"]
+            parent, _, name = path.rpartition("/")
+            if name in tree[share, parent]:
+                return route.fulfill(status=409, json={})
+            tree[share, parent].append(name)
+            tree[share, path] = []
+            return route.fulfill(json={})
         if url.path == "/api/rename":
             change = route.request.post_data_json
             renames.append(change)
@@ -78,6 +89,16 @@ def exercise(page):
                 if key[0] == share and (key[1] == src or key[1].startswith(src + "/")):
                     tree[share, dst + key[1][len(src):]] = tree.pop(key)
             return route.fulfill(json={})
+        if url.path == "/api/copy":
+            body = route.request.post_data_json
+            assert body in (
+                {"from_share": "Proyectos", "from_path": name,
+                 "to_share": "Personal", "to_path": "Docs/" + name}
+                for name in ("Renamed", "Descargas")
+            ), body
+            next_job_id += 1
+            jobs.append({"id": str(next_job_id), "kind": "dir", "state": "running", **body})
+            return route.fulfill(status=202, json={"job_id": jobs[-1]["id"]})
         if url.path == "/api/delete":
             body = route.request.post_data_json
             assert body == {"share": "Proyectos", "path": "Descargas/Informes", "is_dir": True}
@@ -352,6 +373,217 @@ def exercise(page):
     expect(page.locator("#search-input")).to_have_value("")
     expect(page.locator(".folder-tab")).to_have_count(1)
     expect(page.locator("#quick-access")).to_be_hidden()
+
+    # Expanding a branch must not change the listing, filter or history.
+    tree["Personal", "Docs"].append("Nueva carpeta")
+    tree["Personal", "Docs/Nueva carpeta"] = []
+    page.fill("#search-input", "Alias")
+    personal = page.locator('.share-btn[data-share="Personal"]')
+    personal.focus()
+    page.keyboard.press("ArrowRight")
+    docs = page.locator('.folder-link[data-drop-path="Docs"]')
+    expect(docs).to_be_visible()
+    assert listings[-1] == ("Personal", "")
+    expect(page.locator("#search-input")).to_have_value("Alias")
+    expect(page.locator("#btn-back")).to_be_disabled()
+    expect(rows).to_have_count(1)
+    page.keyboard.press("ArrowRight")
+    expect(docs).to_be_focused()
+    page.keyboard.press("ArrowRight")
+    expect(page.locator('.folder-link[data-drop-path="Docs/Nueva carpeta"]')).to_be_visible()
+    assert listings[-1] == ("Personal", "Docs")
+    expect(page.locator('#shares-list [data-drop-path="Docs/Privado.txt"]')).to_have_count(0)
+    page.keyboard.press("Enter")
+    expect(rows).to_have_count(2)
+    expect(docs).to_have_attribute("aria-current", "location")
+    expect(page.locator("#search-input")).to_have_value("")
+
+    # A draft is local until Enter. Use a collision-free default, validate
+    # names, and preserve the text across a refresh or a server conflict.
+    page.keyboard.press("Control+Shift+n")
+    expect(editor).to_have_value("Nueva carpeta (2)")
+    page.keyboard.press("Escape")
+    assert not creations
+    expect(page.locator(".folder-draft")).to_have_count(0)
+    page.click("#btn-new")
+    page.click("#btn-mkdir")
+    editor.fill("NUL")
+    page.keyboard.press("Enter")
+    expect(editor).to_be_focused()
+    assert not creations
+    editor.fill("Nueva carpeta")
+    page.keyboard.press("Enter")
+    expect(page.locator("#status")).to_have_class("status error")
+    expect(editor).to_have_value("Nueva carpeta")
+    editor.fill("Plan 2026")
+    with page.expect_response("**/api/list?*"):
+        page.keyboard.press("F5")
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+    expect(editor).to_be_focused()
+    page.keyboard.press("Enter")
+    plan = page.locator('#entries-body [data-entry-name="Plan 2026"]')
+    expect(plan).to_be_focused()
+    expect(plan).to_have_attribute("aria-selected", "true")
+    assert creations == [{"share": "Personal", "path": "Docs/Nueva carpeta"},
+                         {"share": "Personal", "path": "Docs/Plan 2026"}]
+    link = page.locator('.folder-link[data-drop-path="Docs/Plan 2026"]')
+    expect(link).to_be_visible()
+    page.keyboard.type("pri")
+    expect(page.locator('#entries-body [data-entry-name="Privado.txt"]')).to_be_focused()
+    expect(page.locator("#search-input")).to_have_value("")
+    link.click()
+    expect(rows.first).to_contain_text("vacía")
+    assert listings[-1] == ("Personal", "Docs/Plan 2026")
+    page.click('#status-views [data-view="icons"]')
+    page.keyboard.press("Control+Shift+n")
+    editor.fill("Imágenes")
+    page.keyboard.press("Enter")
+    expect(page.locator(".item-card.selected")).to_have_text("Imágenes")
+    assert creations[-1]["path"] == "Docs/Plan 2026/Imágenes"
+    page.click("#btn-up")
+    expect(page.locator(".item-card.selected")).to_have_text("Plan 2026")
+    page.keyboard.press("Control+Shift+n")
+    expect(page.locator(".item-card.selected")).to_have_count(1)
+    expect(page.locator(".folder-draft")).to_be_visible()
+    page.keyboard.press("Escape")
+    page.keyboard.type("nu")
+    expect(page.locator(".item-card.selected")).to_have_text("Nueva carpeta")
+    page.click('#status-views [data-view="details"]')
+    plan.click()
+    page.keyboard.press("F2")
+    editor.fill("Proyecto")
+    page.keyboard.press("Enter")
+    expect(link).to_have_count(0)
+    expect(page.locator('.folder-link[data-drop-path="Docs/Proyecto"]')).to_be_visible()
+    page.dblclick('#entries-body [data-entry-name="Proyecto"]')
+    expect(rows.first).to_contain_text("Imágenes")
+    page.keyboard.type("im")
+    expect(page.locator("#entries-body .selected")).to_have_attribute("data-entry-name", "Imágenes")
+    page.keyboard.press("Alt+ArrowLeft")
+    expect(page.locator("#entries-body .selected")).to_have_attribute("data-entry-name", "Proyecto")
+    personal.focus()
+    page.keyboard.press("F2")
+    expect(editor).to_have_count(0)
+
+    page.set_viewport_size({"width": 390, "height": 720})
+    page.click("#btn-nav")
+    expect(docs).to_be_visible()
+    docs.click(button="middle")
+    expect(page.get_by_role("tab")).to_have_count(2)
+    page.click('.folder-link[data-drop-path="Docs/Proyecto"]')
+    expect(page.locator("#btn-nav")).to_have_attribute("aria-expanded", "false")
+    expect(rows.first).to_contain_text("Imágenes")
+    page.click("#btn-logout")
+    login()
+    expect(page.locator(".folder-link")).to_have_count(0)
+
+    # A slow response must not overwrite a reopened branch. Showing the
+    # next group should keep the mobile pane open and reuse the listing.
+    for index in range(101):
+        name = f"Carpeta {index}"
+        tree["Personal", ""].append(name)
+        tree["Personal", name] = []
+    page.click('#entries-body [data-entry-name="Renamed"]')
+    page.click("#btn-nav")
+    delayed = []
+    page.route("**/api/list?*", lambda route: delayed.append(route), times=1)
+    personal.focus()
+    with page.expect_request("**/api/list?*"):
+        page.keyboard.press("ArrowRight")
+    page.keyboard.press("ArrowLeft")
+    page.keyboard.press("ArrowRight")
+    expect(page.locator(".folder-link")).to_have_count(100)
+    delayed.pop().fulfill(json={"entries": []})
+    # The pagination button is not a file-list target for destructive shortcuts.
+    dialogs = []
+    page.on("dialog", lambda dialog: dialogs.append(dialog.message))
+    more = page.locator(".more-folders")
+    more.focus()
+    page.keyboard.press("Delete")
+    page.keyboard.press("F2")
+    assert not dialogs
+    expect(editor).to_have_count(0)
+    count = len(listings)
+    more.click()
+    expect(page.locator(".folder-link")).to_have_count(102)
+    expect(page.locator(".folder-link").nth(100)).to_be_focused()
+    expect(docs).to_be_visible()
+    assert len(listings) == count
+    page.keyboard.press("Escape")
+    expect(page.locator("#btn-nav")).to_be_focused()
+
+    # Publish a directory after its destination branch has been expanded.
+    # The job completion must refresh that branch, not merely the active tab.
+    page.set_viewport_size({"width": 1200, "height": 780})
+    page.locator('#entries-body [data-entry-name="Renamed"]').click(button="right")
+    page.get_by_text("Copiar a…", exact=True).click()
+    page.fill("#copy-to-dir", "Docs")
+    page.click("#copy-submit")
+    expect(page.locator(".st-running")).to_be_visible()
+    page.click("#btn-close-jobs")
+    docs.focus()
+    page.keyboard.press("ArrowRight")
+    copied = page.locator('.folder-link[data-drop-share="Personal"][data-drop-path="Docs/Renamed"]')
+    expect(page.locator('#shares-list .folder-link[data-drop-path="Docs/Nueva carpeta"]')).to_be_visible()
+    expect(copied).to_have_count(0)
+    page.keyboard.press("ArrowLeft")
+    delayed = []
+    page.route("**/api/list?*", lambda route: delayed.append(route), times=1)
+    with page.expect_request("**/api/list?*"):
+        page.keyboard.press("ArrowRight")
+    tree["Personal", "Docs"].append("Renamed")
+    tree["Personal", "Docs/Renamed"] = ["Keep.txt"]
+    jobs[-1]["state"] = "done"
+    expect(copied).to_be_visible()
+    delayed.pop().fulfill(json={"entries": []})
+    page.wait_for_timeout(100)
+    expect(copied).to_be_visible()
+    expect(page.locator('#entries-body [data-entry-name="Renamed"]')).to_be_visible()
+
+    # Real drag and drop: moving within a share must not collapse the expanded
+    # destination even when the source parent contains that destination.
+    page.locator('.share-btn[data-share="Proyectos"]').focus()
+    page.keyboard.press("ArrowRight")
+    destination = page.locator('.folder-link[data-drop-share="Proyectos"][data-drop-path="Descargas"]')
+    destination.focus()
+    page.keyboard.press("ArrowRight")
+    expect(destination.locator("..").locator(".branch-toggle")).to_have_attribute("aria-expanded", "true")
+    with page.expect_response("**/api/rename"):
+        page.locator('#entries-body [data-entry-name="Alias"]').drag_to(destination)
+    assert renames[-1] == {"share": "Proyectos", "from": "Alias", "to": "Descargas/Alias"}
+    expect(page.locator('.folder-link[data-drop-share="Proyectos"][data-drop-path="Descargas/Alias"]')).to_be_visible()
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+
+    # Dropping onto another share copies rather than renames the source.
+    with page.expect_response("**/api/copy"):
+        page.locator('#entries-body [data-entry-name="Descargas"]').drag_to(docs)
+    tree["Personal", "Docs"].append("Descargas")
+    tree["Personal", "Docs/Descargas"] = ["Alias"]
+    tree["Personal", "Docs/Descargas/Alias"] = ["Keep.txt"]
+    jobs[-1]["state"] = "done"
+    expect(page.locator('.folder-link[data-drop-share="Personal"][data-drop-path="Docs/Descargas"]')).to_be_visible()
+    expect(page.locator('#entries-body [data-entry-name="Descargas"]')).to_be_visible()
+    expect(page.locator("#list-wrap")).to_have_attribute("aria-busy", "false")
+
+    # A failed refresh must discard all descendant expansions before reopening.
+    folder_copy = page.locator('.folder-link[data-drop-share="Personal"][data-drop-path="Docs/Descargas"]')
+    folder_copy.focus()
+    page.keyboard.press("ArrowRight")
+    child = page.locator('.folder-link[data-drop-share="Personal"][data-drop-path="Docs/Descargas/Alias"]')
+    expect(child).to_be_visible()
+    def docs_listing(url):
+        return "/api/list?" in url and parse_qs(urlparse(url).query).get("path") == ["Docs"]
+    page.route(docs_listing, lambda route: route.fulfill(status=502, json={}))
+    jobs.append({"id": "refresh-error", "kind": "dir", "state": "done",
+                 "to_share": "Personal", "to_path": "Docs/New"})
+    page.click("#btn-jobs")
+    expect(docs.locator("..").locator(".branch-toggle")).to_have_attribute("aria-expanded", "false")
+    page.unroute(docs_listing)
+    page.click("#btn-close-jobs")
+    docs.focus()
+    page.keyboard.press("ArrowRight")
+    expect(folder_copy).to_be_visible()
+    expect(child).to_have_count(0)
     if WASM:
         expect(page.locator("#wasm-note")).to_be_empty()
     assert not unexpected, unexpected

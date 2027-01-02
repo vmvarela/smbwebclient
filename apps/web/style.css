@@ -528,7 +528,7 @@ button.danger:hover:not(:disabled) { background: var(--error-soft); }
 
 .nav-pane {
   flex: 0 0 auto;
-  width: 222px;
+  width: clamp(230px, 20vw, 320px);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -545,9 +545,34 @@ button.danger:hover:not(:disabled) { background: var(--error-soft); }
 #server-toggle [data-icon="chevD"] svg { width: 13px; }
 #server-toggle[aria-expanded="false"] [data-icon="chevD"] { transform: rotate(-90deg); }
 .nav-item .icon { margin: 0; }
-@media (min-width: 921px) {
-  .nav-pane .share-btn { padding-left: 34px; }
+#btn-nav { display: none; }
+#shares-list ul { list-style: none; margin: 0; padding: 0; }
+.folder-row {
+  display: flex;
+  align-items: center;
+  position: relative;
+  padding-left: calc(12px + 16px * var(--level));
+  border-radius: 5px;
 }
+.folder-row:hover { background: var(--surface-hover); }
+.folder-row.active { background: var(--surface-press); }
+.folder-row .nav-item { flex: 1; min-width: 0; padding-left: 4px; gap: 8px; }
+.folder-row .nav-item:hover { background: transparent; }
+.folder-row .nav-item:only-child { padding-left: 26px; }
+.branch-toggle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink-dim);
+  width: 22px;
+  height: 28px;
+}
+.branch-toggle:hover:not(:disabled) { background: var(--border); color: var(--ink); }
+#shares-list .empty-msg, .more-folders { padding-left: 44px; font-size: 13px; }
+.more-folders { color: var(--accent); }
 #btn-trash { border-top: 1px solid var(--border); }
 .nav-pane h2 {
   margin: 0.1rem 0.4rem 0.5rem;
@@ -578,7 +603,7 @@ button.danger:hover:not(:disabled) { background: var(--error-soft); }
 .nav-item.active,
 .nav-item.active:hover { background: var(--surface-press); }
 
-.nav-item.active::before {
+.nav-item.active::before, .folder-row.active::before {
   content: "";
   position: absolute;
   left: 0;
@@ -660,6 +685,9 @@ button.danger:hover:not(:disabled) { background: var(--error-soft); }
 #details-wrap td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .file-table tbody td:not(:first-child) { color: var(--ink-dim); }
 .file-table tbody tr { scroll-margin-top: 34px; }
+.editing-name :is(.entry-name-cell span:last-child, .item-name) { visibility: hidden; }
+.folder-draft { pointer-events: none; }
+.folder-draft ~ .row-empty, .folder-draft ~ .grid-empty { display: none; }
 input.rename-editor {
   position: absolute;
   z-index: 3;
@@ -1053,13 +1081,22 @@ span[data-icon] { display: inline-flex; flex: 0 0 auto; }
 
 /* ── Narrow: nav pane collapses to icons ── */
 @media (max-width: 920px) {
+  #btn-nav { display: inline-flex; }
   .nav-pane { width: 60px; padding: 10px 6px; }
-  #pinned-list li { flex-direction: column; border-bottom: 1px solid var(--border); }
-  #server-toggle [data-icon="chevD"],
-  .nav-pane h2,
-  .nav-pane .share-name,
-  .nav-pane .share-type { display: none; }
-  .nav-pane .nav-label {
+  .nav-pane.nav-open + .main-pane { margin-left: 60px; }
+  .nav-pane.nav-open {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 35;
+    width: min(320px, 92vw);
+    box-shadow: var(--shadow-float);
+  }
+  .nav-pane:not(.nav-open) #pinned-list li { flex-direction: column; border-bottom: 1px solid var(--border); }
+  .nav-pane:not(.nav-open) :is(#server-toggle [data-icon="chevD"], h2, .share-name, .share-type, .branch-toggle, #shares-list ul) {
+    display: none;
+  }
+  .nav-pane:not(.nav-open) .folder-row { padding: 0; }
+  .nav-pane:not(.nav-open) .nav-label {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1067,8 +1104,8 @@ span[data-icon] { display: inline-flex; flex: 0 0 auto; }
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  .nav-item { justify-content: center; padding: 9px 0; }
-  .nav-toggle { justify-content: center; padding: 9px 0; }
+  .nav-pane:not(.nav-open) :is(.nav-item, .nav-toggle) { justify-content: center; padding: 9px 0; }
+  .nav-open .branch-toggle { width: 40px; height: 40px; }
   .search-box { width: 170px; }
 }
 
